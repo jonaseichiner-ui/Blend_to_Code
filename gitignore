@@ -1,0 +1,21 @@
+# Python
+__pycache__/
+*.py[cod]
+*$py.class
+.venv/
+venv/
+
+# Blender leftovers
+*.blend1
+*.blend2
+
+# Tooling / environment
+.cache/
+.env
+*.log
+.DS_Store
+Thumbs.db
+
+# Local conversion outputs
+*-output.py
+out.py
