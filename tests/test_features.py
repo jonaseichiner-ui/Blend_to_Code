@@ -1545,3 +1545,60 @@ def test_freestyle_warning(tmp_path):
     bpy.context.scene.render.use_freestyle = True
     _code, stats = convert(tmp_path)
     assert any("Freestyle" in w for w in stats["warnings"])
+
+
+def test_missing_settings_in_one_line(tmp_path):
+    """What an older version does not have is named once, in one line."""
+    new_scene()
+    cube()
+    code, _stats = convert(tmp_path)
+    assert code.count("\n_missing()") == 1
+    printed = run(code.replace("\n_missing()", """
+_set(bpy.context.scene, {'of_the_future': 1, 'render.of_the_future': 2})
+_set(bpy.context.scene, {'of_the_future': 1})
+_missing()"""))
+    lines = [x for x in printed.splitlines() if "skipped" in x]
+    assert len(lines) == 1, printed
+    assert lines[0].endswith("skipped: of_the_future, render.of_the_future")
+
+
+def test_empty_mesh_is_not_cut_off(tmp_path):
+    new_scene()
+    add("Empty", D.meshes.new("Empty"))
+    code, stats = convert(tmp_path)
+    assert "TRUNCATED" not in code
+    assert not stats["warnings"]
+    run(code)
+    assert len(ob("Empty").data.vertices) == 0
+
+
+def test_smooth_faces_and_material_slots(tmp_path):
+    new_scene()
+    obj = cube()
+    for name in ("A", "B"):
+        obj.data.materials.append(D.materials.new(name))
+    obj.data.materials.append(None)
+    for i, face in enumerate(obj.data.polygons):
+        face.use_smooth = bool(i % 2)
+        face.material_index = i % 3
+    code, _stats = convert(tmp_path)
+    run(code)
+    assert [f.use_smooth for f in ob().data.polygons] == [
+        bool(i % 2) for i in range(6)]
+    assert [f.material_index for f in ob().data.polygons] == [
+        i % 3 for i in range(6)]
+    assert [name_of(m) for m in ob().data.materials] == ["A", "B", None]
+
+
+def test_generated_image_is_not_missing(tmp_path):
+    """Blender makes such a picture itself, there is no file to pack."""
+    new_scene()
+    cube()
+    image = D.images.new("Grid", 8, 8)
+    image.generated_type = "UV_GRID"
+    image.use_fake_user = True
+    path = tmp_path / "scene.blend"
+    bpy.ops.wm.save_as_mainfile(filepath=str(path))
+    info = b2c.analyze_blend(path.read_bytes(), path.name)
+    assert info["images_count"] == 1
+    assert info["images_outside"] == 0

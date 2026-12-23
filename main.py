@@ -23996,6 +23996,7 @@ INDEX_HTML = r'''<!DOCTYPE html>
   .work.alone { grid-template-columns:minmax(0, 640px); justify-content:center; }
   .side { display:grid; gap:16px; }
   .go { position:sticky; bottom:12px; z-index:4; box-shadow:0 -10px 26px 4px var(--bg); }
+  .go::after { content:''; position:absolute; left:-1px; right:-1px; top:calc(100% + 1px); height:12px; background:var(--bg); }  /* no text below it */
   .card { background:var(--card); border:1px solid var(--line); border-radius:16px; padding:16px 18px; }
   .card-title { font-size:15px; font-weight:650; margin:0 0 10px; }
   .facts { display:grid; grid-template-columns:repeat(2, 1fr); gap:1px; margin:0 0 16px; border:1px solid var(--line); border-radius:11px; overflow:hidden; background:var(--line); }
@@ -24847,10 +24848,10 @@ INDEX_HTML = r'''<!DOCTYPE html>
     showReport(file.name, s, res.j.code.length);
     if (file === currentFiles[0]){
       var parts = [fmtSize(res.j.code.length)];
-      if (s.objects != null) parts.push(many(s.objects, 'object'));
-      if (s.meshes != null) parts.push(many(s.meshes, 'mesh'));
-      if (s.materials != null) parts.push(many(s.materials, 'material'));
-      if (s.vertices != null) parts.push(many(s.vertices, 'point'));
+      if (s.objects) parts.push(many(s.objects, 'object'));
+      if (s.meshes) parts.push(many(s.meshes, 'mesh'));
+      if (s.materials) parts.push(many(s.materials, 'material'));
+      if (s.vertices) parts.push(many(s.vertices, 'point'));
       if (s.declared_vertices != null && s.vertices != null && s.declared_vertices !== s.vertices) parts.push('reduced from ' + fmt(s.declared_vertices));
       if (s.truncated && !s.reduced) parts.push('some shapes were cut off');
       statsEl.textContent = parts.join(' · ');
