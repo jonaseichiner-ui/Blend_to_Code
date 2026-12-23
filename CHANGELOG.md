@@ -3,6 +3,24 @@
 All notable changes to this project are documented here.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
+## [1.10.0] - 2026-12-23
+
+The 3D viewer is now an editor:
+
+- Move: click an object, light, camera, empty or bone and drag it or its
+  arrows, or press G (then X, Y or Z for one axis, Esc to cancel). Bones that
+  hang on another one are turned instead. Locks and limits are respected, and
+  inverse kinematics, constraints and children follow.
+- Reset puts back what is selected, or everything.
+- The generated script contains what was moved and set in the viewer.
+  Animations of moved things are shifted as a whole.
+- The sliders are in a panel inside the viewer, like in Blender (N hides it).
+- Four display modes as in Blender: Wireframe, Solid, Material Preview and
+  Rendered. Rendered uses the lights with shadows, the color of the world and
+  the view transform of the scene.
+- Lights, cameras, empties and bones are drawn, bones with their own shapes
+  and colors.
+
 ## [1.9.0] - 2026-12-23
 
 3D viewer:

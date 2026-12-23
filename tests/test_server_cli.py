@@ -213,6 +213,20 @@ def test_preview_of_the_server(server):
     status, text = request(
         server, "GET", f"/api/preview/morph?id={scene['id']}&g=0&k=Open")
     assert status == 200 and set(json.loads(text)) == {"i", "d"}
+    # moving something, and the script with it
+    grip = {"grip": ["Cube", None], "pull": {"by": [1, 0, 0]}}
+    status, text = state(id=scene["id"], changes={}, **grip)
+    found = json.loads(text)
+    assert status == 200 and found["grip"]["at"][0] == pytest.approx(1)
+    assert state(id=scene["id"], changes={}, grip=["?", None])[0] in (200, 400)
+    status, text = request(server, "POST", "/api/edits",
+                           json.dumps(found["set"]).encode())
+    edits = json.loads(text)["id"]
+    codes = [json.loads(request(
+        server, "POST", "/api/parse" + query, path.read_bytes())[1])["code"]
+        for query in ("", "?edits=" + edits, "?edits=unknown")]
+    assert codes[0] == codes[2] != codes[1]
+    assert request(server, "POST", "/api/edits", b"[1")[0] == 400
     unknown = json.dumps(["OBJECT", "?", "location", 0])
     assert state(id=scene["id"], changes={unknown: 1})[0] == 200
     assert state(id=scene["id"], changes={"x": 1})[0] == 400
