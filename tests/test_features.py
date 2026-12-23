@@ -1121,6 +1121,64 @@ def build_armature_constraint():
         [[round(v, 4) for v in row] for row in ob("Held").matrix_world])
 
 
+def build_custom_property_sliders():
+    """Range, step, tooltip etc. of the sliders of custom properties."""
+    obj = cube()
+    settings = {
+        "Mouth": (0.25, dict(min=-1.0, max=2.0, soft_min=0.0, soft_max=1.0,
+                             description="It's open", default=0.5)),
+        "Angle": (0.5, dict(subtype="ANGLE", step=0.5, precision=1)),
+        "Zoom": (0.5, dict(subtype="FACTOR", min=0.0, max=1.0)),
+        "Teeth": (3, dict(min=0, max=32, step=2, default=4)),
+        "Fur": ([0.5, 0.25, 0.0], dict(min=0.0, max=1.0, subtype="COLOR",
+                                       default=[1.0, 0.0, 0.0])),
+        "Hat": (True, dict(default=True)),
+        "Note": ("a", dict(default="b", description="c")),
+        "Look": (3, dict(items=[("A", "Aa", "one", 0, 0),
+                                ("B", "Bb", "", 0, 3)]))}
+    for name, (value, ui) in settings.items():
+        obj[name] = value
+        obj.id_properties_ui(name).update(**ui)
+    obj["Plain"] = 1.0
+    return lambda: [ob().id_properties_ui(n).as_dict()
+                    for n in [*settings, "Plain"]]
+
+
+def build_constraint_spaces():
+    """Every space that a constraint can use, on a bone."""
+    data = D.armatures.new("Rig")
+    ob = D.objects.new("Rig", data)
+    bpy.context.collection.objects.link(ob)
+    bpy.context.view_layer.objects.active = ob
+    bpy.ops.object.mode_set(mode="EDIT")
+    for i, name in enumerate(("Target", "Owner")):
+        bone = data.edit_bones.new(name)
+        bone.head, bone.tail = (i, 0, 0), (i, i, 1)
+    bpy.ops.object.mode_set(mode="OBJECT")
+    for space in ("WORLD", "CUSTOM", "POSE", "LOCAL_WITH_PARENT", "LOCAL",
+                  "LOCAL_OWNER_ORIENT"):
+        con = ob.pose.bones["Owner"].constraints.new("COPY_ROTATION")
+        con.name = space
+        con.target, con.subtarget = ob, "Target"
+        con.target_space = space
+        if space != "LOCAL_OWNER_ORIENT":
+            con.owner_space = space
+        if space == "CUSTOM":
+            con.space_object, con.space_subtarget = ob, "Target"
+    return lambda: [
+        (c.name, c.owner_space, c.target_space, c.space_subtarget)
+        for c in D.objects["Rig"].pose.bones["Owner"].constraints]
+
+
+def build_registered_text():
+    """A script with a panel for a rig runs when the file is opened."""
+    for name in ("ui.py", "notes"):
+        text = D.texts.new(name)
+        text.write("import bpy")
+        text.use_module, text.use_fake_user = name == "ui.py", True
+    return lambda: [(t.name, t.use_module) for t in D.texts]
+
+
 def image_format(kind, depth):
     def build():
         settings = bpy.context.scene.render.image_settings
