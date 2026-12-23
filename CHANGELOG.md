@@ -3,6 +3,52 @@
 All notable changes to this project are documented here.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
+## [1.7.0] - 2026-12-22
+
+Changed behavior:
+
+- The web server listens on `127.0.0.1` only. Use `--host 0.0.0.0` for access
+  from other computers. Requests with a foreign `Host` or `Origin` are refused.
+- `zstandard` is no longer installed automatically; use `--install-zstandard`.
+  `BLEND2CODE_NO_AUTOINSTALL` has no effect any more.
+- `--save-blend` writes `NAME_rebuilt.blend`, never over the source file.
+- Unknown options and wrong values are errors (exit code 2). Options have
+  English names; the German ones still work.
+- Warnings, messages and comments in the generated code are in English.
+
+Fixed, generated code:
+
+- NURBS curves stopped the script with an error.
+- Embedded texts could break the script and lost lines starting with `#`.
+- Names of objects and files could insert code into the script.
+- Lost or wrong without a warning: smooth shading, edge data, modifier and
+  constraint settings, light power, size and spot angle, camera shift and depth
+  of field, empties, collection instances, text alignment, color ramps, node
+  settings, links between sockets with the same name, driver types, parenting
+  to bones and vertices, view layers, render and unit settings.
+- Images that are not packed keep their path and are loaded from it.
+- Data that is not converted (linked files, sounds, fonts, compositor ...) is
+  named in the warnings.
+- Settings are now read from tables made by `tools/generate_field_maps.py`
+  instead of guessed field names.
+- Files from Blender 2.4x to 2.7x: UV maps, faces, bone roll and renamed inputs
+  of the Principled BSDF.
+
+Fixed, converter:
+
+- The analysis (`--info`, web UI) counts packed images of current files and says
+  how many parts it could not read.
+- No temporary copies of the file are left behind; it is read in memory.
+- Damaged or incomplete zstd data gives an error instead of hanging.
+- The size limiter reads the file once, continues from the last result and
+  keeps more vertices. Reduced meshes have no duplicate faces any more.
+- Server: rejected uploads get a readable error, the upload limit covers all
+  requests, job IDs cannot be guessed.
+- Command line: `.blend1` files, output with any characters on Windows, clear
+  messages for unreadable files, no overwriting of the input file.
+
+Added: tests with Blender 4.2, 4.5 and 5.0 and a GitHub workflow that runs them.
+
 ## [1.6.0] - 2026-12-22
 
 - Multiprocessing: object extraction now runs in parallel worker

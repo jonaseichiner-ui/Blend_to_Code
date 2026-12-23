@@ -1,0 +1,41 @@
+name: tests
+
+on:
+  push:
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  python:
+    # without Blender: command line, server, decoder
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, windows-latest]
+        python: ["3.10", "3.12", "3.14"]
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: ${{ matrix.python }}
+      - run: pip install pytest
+      - run: python -m pytest tests
+
+  blender:
+    # convert, run the generated code in Blender, compare
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        bpy: ["4.2.*", "4.5.*", "5.0.*"]
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+      - run: sudo apt-get update && sudo apt-get install -y libegl1 libgl1 libsm6 libxi6 libxkbcommon0 libxxf86vm1 libxfixes3 libxrender1
+      - run: pip install pytest "bpy==${{ matrix.bpy }}"
+      - run: python -m pytest tests

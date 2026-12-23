@@ -10,10 +10,11 @@ result into any AI chat, or run it directly in Blender to rebuild your scene.
 No Blender installation is needed on the machine that runs the converter.
 
 Everything lives in a single file, `main.py`, with **zero required
-dependencies** (Python 3.10+ standard library only). One optional
-extra exists: on server start, a missing `zstandard` package is
-installed automatically via pip (faster decompression of modern
-`.blend` files; disable with `BLEND2CODE_NO_AUTOINSTALL=1`). Just run it:
+dependencies** (Python 3.10+ standard library only). Just run it:
+
+> **Run the generated code in a new Blender session.** It starts with
+> `bpy.ops.wm.read_factory_settings(use_empty=True)`, which closes the open
+> file: unsaved work is lost.
 
 ## Quick start
 
@@ -23,7 +24,15 @@ installed automatically via pip (faster decompression of modern
 python main.py             # starts the server and opens the browser
 python main.py 8010        # custom port
 python main.py --no-browser
+python main.py --host 0.0.0.0   # let other computers in the network use it
 ```
+
+The port can also be set with the environment variable `PORT`; a port on the
+command line wins. If the port is busy, one of the next 20 is used.
+
+By default the server listens on `127.0.0.1`, so only this computer can reach
+it, and requests from other websites are refused. There is no password: use
+`--host 0.0.0.0` only in a network you trust.
 
 Upload a `.blend` file → the analysis appears (version, objects, vertices,
 images, animation) together with an interactive 3D preview → pick a scope
@@ -35,8 +44,8 @@ and run it in Blender's Scripting workspace.
 ```bash
 python main.py scene.blend                                   # Everything scope → stdout
 python main.py scene.blend -o out.py                         # write to file
-python main.py scene.blend -o out.py --kompakt               # smallest .py
-python main.py scene.blend --rekonstruktiv --ohne-kommentare
+python main.py scene.blend -o out.py --compact               # smallest .py
+python main.py scene.blend --reconstruct --no-comments
 python main.py scene.blend --target-verts 20000 --weld
 python main.py scene.blend --max-output-mb 0                 # unlimited size
 python main.py scene.blend --info                            # JSON analysis only, no code
@@ -44,6 +53,10 @@ python main.py --benchmark                                   # system check repo
 python main.py --help
 python main.py --version
 ```
+
+`.blend1` backups work too. The earlier German option names (`--kompakt`,
+`--rekonstruktiv`, `--ohne-uvs`, …) are still accepted. The exit code is `1`
+if the conversion failed and `2` for wrong arguments.
 
 ## System check (benchmark)
 
@@ -67,7 +80,7 @@ not used.
 
 | Scope | What you get |
 |---|---|
-| **Everything** (max. detail) | Full geometry, no vertex cap — the lossless conversion. |
+| **Everything** (max. detail) | Full geometry, no vertex cap. The output-size limit of 25 MB still applies: larger scenes are reduced unless you set it to `0` (see below). |
 | **Chat-friendly** (~25k vertices) | Smart proportional reduction that preserves surface coverage and materials; sized for copying into AI chats. |
 | **Compact** (~6k vertices) | Geometry rows packed as zlib + Base64 — the smallest `.py` for a given vertex budget. |
 | **Reconstructive** | Primitives (cubes, cylinders, UV spheres, …) are detected and re-emitted as Blender primitive calls — by far the shortest code for primitive-based scenes. |
@@ -77,16 +90,16 @@ not used.
 | Web UI | CLI flag | Effect |
 |---|---|---|
 | Geometry | *(always on in CLI scopes)* | Include object geometry. |
-| Auto-reduce (smart) | `--ohne-auto-reduce` to disable | Proportional per-mesh vertex budget instead of cutting meshes off. |
+| Auto-reduce (smart) | `--no-auto-reduce` to disable | Proportional per-mesh vertex budget instead of cutting meshes off. |
 | Target vertices | `--target-verts N` | Hard vertex budget for the whole file. |
 | Weld duplicate vertices | `--weld` | Merge duplicate/near-duplicate vertices (material- and UV-aware). |
 | Animation & drivers | — | Actions, f-curves, drivers, shape-key animation. |
 | Material nodes | — | Rebuild material node trees (unknown/legacy node types are skipped with a comment). |
 | Script texts | — | Blender text datablocks. |
-| UV data | `--ohne-uvs` | Include UV layers. |
-| Embed images | `--ohne-bilder` | Embed packed images as Base64 (only packed images can be embedded). |
-| Comments | `--ohne-kommentare` | Emit section comments and a `# Quelldatei` header. |
-| Also save `.blend` when running | `--save-blend` | Generated code also saves the rebuilt file when executed. |
+| UV data | `--no-uvs` to disable | Include UV layers. |
+| Embed images | `--no-images` to disable | Embed packed images as Base64. Images that are not packed are loaded from their original path. |
+| Comments | `--no-comments` to disable | Write section comments. |
+| Also save `.blend` when running | `--save-blend` | The generated code also saves the scene as `NAME_rebuilt.blend` when it runs. |
 | Limit output to N MB | `--max-output-mb N` | Output-size limiter, default **25 MB** (`0` = unlimited). |
 
 Presets in the UI: **Default**, **Geometry only**, **Minimal (short)**.
@@ -94,20 +107,21 @@ Presets in the UI: **Default**, **Geometry only**, **Minimal (short)**.
 ### Output-size limiter
 
 The converter first tries your chosen settings at full quality. If the result
-exceeds the limit, it retries with proportionally reduced geometry, and — if
-that is still not enough — drops, in stages, embedded images → animation →
-node detail → texts. The stats panel reports how many attempts were needed
-and what was dropped, so the `.py` always fits and you always know what
-was traded away.
+exceeds the limit, the meshes are reduced in proportion. If that is not
+enough, embedded images, animation, node trees and texts are left out, in this
+order. The file is read only once; reducing large meshes takes a few seconds
+per mesh. The first warning and the stats panel say what was reduced or left
+out. If the code still does not fit, the warning says so.
 
 ## Features
 
 - **Direct `.blend` reading** via the vendored [tinyblend](https://github.com/GabeDube/tinyblend)
   SDNA parser — including modern **zstd-compressed** files (Blender 4.x/5.x)
   with a built-in pure-Python decoder. gzip and xz/LZMA variants (and BOM-prefixed
-  files) are handled too. Legacy files (e.g. Blender 2.79) work via DNA fallbacks.
-- **Geometry:** meshes with materials, UV layers, sharp edges and color
-  attributes; curves, font, point clouds, metaballs and lattices as anchors;
+  files) are handled too. Files back to Blender 2.4x can be read, with the gaps
+  listed under [limitations](#compatibility--limitations).
+- **Geometry:** meshes with materials, UV layers, smooth shading, sharp edges,
+  seams, creases and attributes; curves, font, point clouds, metaballs and lattices as anchors;
   collections; cameras and lights.
 - **Mesh data:** armatures with bones, constraints and custom properties;
   shape keys; vertex groups including shared meshes whose objects carry
@@ -128,7 +142,7 @@ was traded away.
   per-channel keyframes, drivers, animated shape keys.
 - **Parallel extraction:** on larger files the per-object extraction
   runs across all CPU cores in separate processes (results are merged
-  in original order — byte-identical output to serial extraction).
+  in original order, so the output is the same).
   Small files stay serial to avoid process overhead; disable any time
   with `BLEND2CODE_JOBS=0` or `--jobs 0`.
 - **Smart decimation:** when a mesh exceeds its vertex budget,
@@ -158,8 +172,20 @@ was traded away.
 
 ## Compatibility & limitations
 
-- Generated code targets the Blender 2.80+ Python API and is tested
-  against Blender 4.5 and 5.3.
+- The generated code is tested with Blender 4.2, 4.5 and 5.0 (see
+  [Development](#development)). A setting that your version does not have is
+  skipped and printed as `Not set: …`.
+- Not transferred, with a warning: data linked from other files, sounds, fonts,
+  movie clips, masks, brush and particle textures, light probes, hair curves,
+  the video sequencer and compositor nodes.
+- Also not transferred, with a warning: the item lists of simulation, repeat, bake
+  and menu switch nodes, F-Curve modifiers other than Cycles, the bone list of
+  Armature constraints and the point grids of NURBS surfaces.
+- Not transferred, without a warning: Multires levels, the layer selection of
+  Data Transfer, the vertex group of Explode, Spline IK joint bindings and the
+  texture space of meshes.
+- Files from before 2.5: animation is not read, and UV maps can be missing
+  (seen with a 2.41 file).
 - A few very old shader node types no longer exist in modern Blender and
   are skipped (noted in the generated code).
 - Physics *settings* are transferred; baked simulation caches are not.
@@ -168,7 +194,7 @@ was traded away.
   shape keys/drivers) — the generated code is the full fidelity path.
 - The whole source file is held in RAM during conversion; very large
   scenes (100 MB+) want a machine with plenty of memory (16–32 GB
-  recommended). Converting the 15 MB example above takes a few seconds.
+  recommended).
 
 ## Configuration (environment variables)
 
@@ -178,9 +204,11 @@ Safety limits can be tuned without code changes:
 |---|---|---|
 | `BLEND2CODE_MAX_INPUT_MB` | `1024` | Maximum accepted upload size (MB) in the web server. |
 | `BLEND2CODE_ANALYZE_MAX_VERTS` | `1500000` | Vertex budget for preview extraction during analysis. |
-| `BLEND2CODE_NO_AUTOINSTALL` | *(unset)* | Set to `1` to disable the automatic `zstandard` pip install on server start. |
+| `BLEND2CODE_MAX_UNPACKED_MB` | `8192` | Maximum size of a compressed file after unpacking. |
+| `PORT` | `8000` | Port of the web server. |
 | `BLEND2CODE_JOBS` | all cores | Worker processes for parallel object extraction on large files (`0`/`off` = serial; CLI: `--jobs N`). |
 | `BLEND2CODE_MP_MIN_BYTES` | `4000000` | Minimum file size for parallel extraction (below that, process overhead would dominate). |
+| `BLEND2CODE_MP_CONTEXT` | automatic | How worker processes start: `fork`, `spawn` or `forkserver`. |
 
 Example (larger machine, local use only):
 
@@ -191,10 +219,32 @@ BLEND2CODE_MAX_INPUT_MB=4096 BLEND2CODE_ANALYZE_MAX_VERTS=8000000 python main.py
 ## Requirements
 
 - Python 3.10+ — that's it. No packages required.
-- Optional, for faster zstd decompression: `zstandard` — installed
-  automatically via pip when the web server starts (or manually with
-  `pip install zstandard`). A pure-Python decoder is built in and used
-  automatically as fallback.
+- Optional, for faster reading of compressed files: `pip install zstandard`,
+  or start with `python main.py --install-zstandard`. Nothing is installed
+  without being asked. Without the package, a slower built-in decoder is used.
+
+## Development
+
+```bash
+pip install pytest
+pytest                      # command line, server and decoder
+
+pip install bpy==4.5.*      # needs the matching Python, 3.11 for 4.2 to 5.0
+pytest                      # also builds scenes, converts them and compares
+```
+
+The tests build scenes in Blender, convert the saved file, run the generated
+code and compare the settings of both scenes.
+
+The tables between `BEGIN GENERATED FIELD MAPS` and `END GENERATED FIELD MAPS`
+in `main.py` say which field of the file holds which property. Do not edit
+them by hand; `tools/generate_field_maps.py` finds them by changing one
+property at a time in Blender. To add a new Blender version:
+
+```bash
+python tools/generate_field_maps.py probe 50.json     # once per bpy version
+python tools/generate_field_maps.py write 50.json 45.json 42.json   # newest first
+```
 
 ## Credits
 
