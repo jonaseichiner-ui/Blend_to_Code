@@ -174,3 +174,58 @@ def test_syntax_check(server):
     for code, ok in (("a = 1", True), ("a = (", False)):
         _status, body = request(server, "POST", "/api/check", code.encode())
         assert json.loads(body)["ok"] is ok
+
+
+# ------------------------------------------------------ Sliders of the viewer
+@pytest.mark.parametrize("text, value", [
+    ("var * 2 + 1", 7), ("max(0, min(1, var))", 1), ("sin(pi / 2)", 1),
+    ("1 if var > 2 and not var == 5 else 0", 1), ("math.sqrt(var + 1)", 2),
+    ("clamp(var, 0, 2)", 2), ("-var ** 2", -9)])
+def test_driver_expressions(text, value):
+    assert b2c._Formula.value(text, {"var": 3.0}) == pytest.approx(value)
+
+
+@pytest.mark.parametrize("text", [
+    "__import__('os').getcwd()", "bpy.data", "var.__class__", "open('x')",
+    "[x for x in (1, 2)]", "9 ** 9 ** 9 ** 9", "unknown", "lambda: 1", "("])
+def test_driver_expressions_run_no_code(text):
+    with pytest.raises((ValueError, KeyError, TypeError, AttributeError,
+                        SyntaxError, ArithmeticError)):
+        b2c._Formula.value(text, {"var": 3.0})
+
+
+def test_preview_of_the_server(server):
+    path = ROOT / "tests" / "files" / "rig.blend"
+    status, text = request(server, "POST", "/api/analyze", path.read_bytes())
+    scene = json.loads(text)["scene_preview"]
+    assert status == 200 and scene["id"]
+
+    def state(**wish):
+        return request(server, "POST", "/api/preview/state",
+                       json.dumps(wish).encode())
+    status, text = state(id=scene["id"], frame=None, changes={})
+    assert status == 200 and set(json.loads(text)) == {
+        "items", "places", "bones", "keys"}
+    assert [c["n"] for c in scene["controls"]] == ["Mouth"]
+    wish = {scene["controls"][0]["id"][0]: 0.5}
+    status, text = state(id=scene["id"], frame=None, changes=wish)
+    assert status == 200 and json.loads(text)["keys"] == {"0": [0.5]}
+    status, text = request(
+        server, "GET", f"/api/preview/morph?id={scene['id']}&g=0&k=Open")
+    assert status == 200 and set(json.loads(text)) == {"i", "d"}
+    unknown = json.dumps(["OBJECT", "?", "location", 0])
+    assert state(id=scene["id"], changes={unknown: 1})[0] == 200
+    assert state(id=scene["id"], changes={"x": 1})[0] == 400
+    assert state(id="?", changes={})[0] == 404
+    for url in ("image?id=?&n=0", f"image?id={scene['id']}&n=999",
+                f"image?id={scene['id']}&n=-1", "morph?id=?&g=0&k=a",
+                f"morph?id={scene['id']}&g=999&k=a"):
+        assert request(server, "GET", "/api/preview/" + url)[0] == 404
+
+
+def test_added_texture(server):
+    status, text = request(server, "POST", "/api/texture", b"content",
+                           {"X-Filename": "Skin%201.PNG"})
+    key = json.loads(text)["id"]
+    assert status == 200
+    assert b2c._textures([key, "unknown"]) == {"skin 1.png": b"content"}

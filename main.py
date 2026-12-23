@@ -1016,20 +1016,24 @@ class BlenderFile(object):
 import sys
 import os
 import argparse
+import ast
 import base64
 import errno
 import gzip
+import hashlib
 import secrets
 import struct
 import math
+import operator
 import gc
 import json
 import threading
+import types
 import unicodedata
 import warnings
 from array import array
 
-__version__ = "1.8.0"
+__version__ = "1.9.0"
 
 warnings.filterwarnings("ignore")
 
@@ -2071,6 +2075,26 @@ def py_repr(v):
     if isinstance(v, bytes):
         return repr(cstr(v))
     return repr(str(v))
+
+
+class Props(dict):
+    """Custom properties; ui: name -> settings of the slider in Blender."""
+
+    def __init__(self, *args):
+        super().__init__(*args)
+        self.ui = {}
+
+
+# rna_subtype without the unit -> subtype of a custom property
+PROP_SUBTYPES = {
+    1: "FILE_PATH", 2: "DIR_PATH", 3: "FILE_NAME", 4: "BYTE_STRING",
+    6: "PASSWORD", 12: "PIXEL", 13: "UNSIGNED", 14: "PERCENTAGE",
+    15: "FACTOR", 16: "ANGLE", 17: "TIME", 18: "DISTANCE",
+    19: "DISTANCE_CAMERA", 20: "COLOR", 21: "TRANSLATION", 22: "DIRECTION",
+    23: "VELOCITY", 24: "ACCELERATION", 25: "MATRIX", 26: "EULER",
+    27: "QUATERNION", 28: "AXISANGLE", 29: "XYZ", 30: "COLOR_GAMMA",
+    31: "COORDINATES", 40: "LAYER", 41: "LAYER_MEMBER", 42: "POWER",
+    43: "TEMPERATURE"}
 
 
 def prop_repr(v):
@@ -4090,8 +4114,8 @@ FIELD_MAPS = {
         ('use', 'pd.deflect', 'v', None, 1),
     ),
     'CON/*': (
-        ('owner_space', 'ownspace', 'e', (0, {0: 'WORLD', 1: 'LOCAL', 2: 'POSE', 3: 'LOCAL_WITH_PARENT', 4: 'LOCAL_OWNER_ORIENT', 5: 'CUSTOM'}), 'WORLD'),
-        ('target_space', 'tarspace', 'e', (0, {0: 'WORLD', 1: 'LOCAL', 2: 'POSE', 3: 'LOCAL_WITH_PARENT', 4: 'LOCAL_OWNER_ORIENT', 5: 'CUSTOM'}), 'WORLD'),
+        ('owner_space', 'ownspace', 'e', (0, {0: 'WORLD', 1: 'LOCAL', 2: 'POSE', 3: 'LOCAL_WITH_PARENT', 6: 'LOCAL_OWNER_ORIENT', 5: 'CUSTOM'}), 'WORLD'),
+        ('target_space', 'tarspace', 'e', (0, {0: 'WORLD', 1: 'LOCAL', 2: 'POSE', 3: 'LOCAL_WITH_PARENT', 6: 'LOCAL_OWNER_ORIENT', 5: 'CUSTOM'}), 'WORLD'),
         ('space_object', 'space_object', 'r', None, None),
         ('space_subtarget', 'space_subtarget', 's', None, ''),
         ('mute', 'flag', 'b', (512, False), False),
@@ -4339,7 +4363,7 @@ FIELD_MAPS = {
         ('wrap_mode', 'data.shrinkMode', 'e', (0, {0: 'ON_SURFACE', 1: 'INSIDE', 2: 'OUTSIDE', 3: 'OUTSIDE_SURFACE', 4: 'ABOVE_SURFACE'}), 'ON_SURFACE'),
         ('distance', 'data.dist', 'v', None, 0.0),
         ('project_axis', 'data.projAxis', 'e', (0, {0: 'POS_X', 1: 'POS_Y', 2: 'POS_Z', 3: 'NEG_X', 4: 'NEG_Y', 5: 'NEG_Z'}), 'POS_Z'),
-        ('project_axis_space', 'data.projAxisSpace', 'e', (0, {0: 'WORLD', 1: 'LOCAL', 2: 'POSE', 3: 'LOCAL_WITH_PARENT', 4: 'LOCAL_OWNER_ORIENT', 5: 'CUSTOM'}), 'LOCAL'),
+        ('project_axis_space', 'data.projAxisSpace', 'e', (0, {0: 'WORLD', 1: 'LOCAL', 2: 'POSE', 3: 'LOCAL_WITH_PARENT', 6: 'LOCAL_OWNER_ORIENT', 5: 'CUSTOM'}), 'LOCAL'),
         ('project_limit', 'data.projLimit', 'v', None, 0.0),
         ('use_project_opposite', 'data.flag', 'b', (1, False), False),
         ('cull_face', 'data.flag', 'e', (24, {0: 'OFF', 8: 'FRONT', 16: 'BACK'}), 'OFF'),
@@ -9640,6 +9664,14 @@ PRINCIPLED_RENAMED = {
 
 # Helper functions for the generated script; only those in use are written.
 SCRIPT_HELPERS = {
+    "_slider": '''
+def _slider(owner, name, **settings):
+    """Range, tooltip etc. of a custom property."""
+    try:
+        owner.id_properties_ui(name).update(**settings)
+    except (AttributeError, TypeError, ValueError) as e:
+        print(f'Not set: slider of {owner!r}[{name!r}]: {e}')
+''',
     "_cycles": '''
 def _cycles(owner, group, props):
     """Settings of Cycles; enums are given by their number."""
@@ -11058,7 +11090,10 @@ def _m4_identity():
 
 
 def _m4_mul(A, B):
-    return tuple(tuple(sum(A[i][k] * B[k][j] for k in range(4)) for j in range(4)) for i in range(4))
+    (a, b, c, d), (e, f, g, h), (i, j, k, m), (n, o, p, q) = B
+    return tuple([(w * a + x * e + y * i + z * n, w * b + x * f + y * j + z * o,
+                   w * c + x * g + y * k + z * p, w * d + x * h + y * m + z * q)
+                  for w, x, y, z in A])
 
 
 def _m4_apply(M, v):
@@ -11369,7 +11404,7 @@ class BlendExporter:
         return result
 
     def _idprop_group(self, idfield):
-        result = {}
+        result = Props()
         root = safe_get(idfield, "properties")
         if root is None:
             return result
@@ -11468,6 +11503,10 @@ class BlendExporter:
                     sv = simple_scalar(p)
                     out[name] = sv if sv is not None else (
                         int_val(safe_get(data_obj, "val")) if data_obj else None)
+                if out is result and safe_get(prop, "ui_data") is not None:
+                    ui = self._idprop_ui(safe_get(prop, "ui_data"))
+                    if ui:
+                        result.ui[name] = ui
                 prop = safe_get(prop, "next")
 
         # the root is a group whose name depends on the version of Blender
@@ -11478,6 +11517,62 @@ class BlendExporter:
                 result.get("RNA_struct_idprops"), dict):
             return result["RNA_struct_idprops"]
         return result
+
+    def _idprop_ui(self, data):
+        """Range, tooltip etc. of a custom property, what is not default."""
+        kind, base = type(data).__name__[len("IDPropertyUIData"):], safe_get(
+            data, "base")
+        out = {}
+        if kind in ("Float", "Int"):
+            low, high = (-3.4028234663852886e+38, 3.4028234663852886e+38) \
+                if kind == "Float" else (-2147483648, 2147483647)
+            for name, usual in (("min", low), ("max", high),
+                                ("soft_min", low), ("soft_max", high),
+                                ("step", 1), ("precision", 3)):
+                value = safe_get(data, name)
+                if isinstance(value, (int, float)) and value != usual \
+                        and math.isfinite(value):
+                    out[name] = value
+        count = int_val(safe_get(data, "default_array_len"))
+        if kind in ("Float", "Int", "Bool") and count:
+            raw = self.reader.block_bytes(ptr_of(data, "default_array"))[1]
+            code = {"Float": "d", "Int": "i", "Bool": "?"}[kind]
+            size = struct.calcsize(code)
+            if raw is not None and len(raw) >= count * size:
+                values = list(struct.unpack_from(
+                    f"{self.reader.endian}{count}{code}", raw))
+                if any(values):
+                    out["default"] = values
+        elif kind in ("Float", "Int", "Bool"):
+            value = safe_get(data, "default_value")
+            if value and math.isfinite(value):
+                out["default"] = bool(value) if kind == "Bool" else value
+        elif kind == "String":
+            value = self._text_at(data, "default_value")
+            if value:
+                out["default"] = value
+        items = safe_get(data, "enum_items") if kind == "Int" else None
+        if items is not None and int_val(safe_get(data, "enum_items_num")):
+            items = items if isinstance(items, (list, tuple)) else [items]
+            out["items"] = [
+                (self._text_at(i, "identifier"), self._text_at(i, "name"),
+                 self._text_at(i, "description"), int_val(i.icon),
+                 int_val(i.value))
+                for i in items[:int_val(safe_get(data, "enum_items_num"))]]
+        text = self._text_at(base, "description")
+        if text:
+            out["description"] = text
+        number = int_val(safe_get(base, "rna_subtype"))
+        if number & 0xffff in PROP_SUBTYPES:
+            out["subtype"] = "TIME_ABSOLUTE" if number >> 16 == 7 \
+                else PROP_SUBTYPES[number & 0xffff]
+        return out
+
+    def _text_at(self, block, field):
+        """The text behind a char pointer."""
+        ptr = ptr_of(block, field) if block is not None else 0
+        raw = self.reader.block_bytes(ptr)[1] if ptr else None
+        return cstr(bytes(raw)) if raw is not None else ""
 
     # -- Mesh geometry --------------------------------------------------------
     def _layer_data_ptr(self, lay):
@@ -12134,7 +12229,8 @@ class BlendExporter:
             "vertex_groups": [], "vgroup_weights": [],
             "shape_keys": [], "color_attributes": [],
             "edges": None, "attributes": [],
-            "key_action": None, "key_drivers": [], "key_nla": [],
+            "key_name": None, "key_action": None, "key_drivers": [],
+            "key_nla": [],
             "active": self._active_layers(mesh), "fields": read_mapped("MESH", mesh) + texture_space(mesh),
             "idprops": self.extract_idprops(safe_get(mesh, "id")),
             "fake_user": has_fake_user(mesh),
@@ -12381,6 +12477,8 @@ class BlendExporter:
                 _kp = ptr_of(mesh, "key")
                 _kobj = self.reader.obj_from_addr(_kp) if _kp else None
                 _kadt = safe_get(_kobj, "adt") if _kobj is not None else None
+                info["key_name"] = obj_name(_kobj) if _kobj is not None \
+                    else None
                 if _kadt is not None:
                     if ptr_of(_kadt, "action"):
                         _aobj = self.reader.obj_from_addr(ptr_of(_kadt, "action"))
@@ -13494,7 +13592,8 @@ class BlendExporter:
                 ptr = ptr_of(tl, "line")
                 blk, bdata = self.reader.block_bytes(ptr)
                 lines.append(cstr(bdata) if bdata else "")
-        info = {"name": name, "content": "\n".join(lines)}
+        info = {"name": name, "content": "\n".join(lines),
+                "register": bool(int_val(safe_get(txt, "flags")) & 16)}
         self.texts[name] = info
         return info
 
@@ -13581,6 +13680,10 @@ class BlendExporter:
         }
         try:
             data = self._packed_data(img)
+            if not data and self.options.get("textures"):
+                # files that the user gave together with the .blend
+                data = self.options["textures"].get(re.split(
+                    r"[/\\]", info["filepath"])[-1].lower())
             if data:
                 info["packed"] = data
                 if data[:8] == b"\x89PNG\r\n\x1a\n" and len(data) >= 24:
@@ -15169,6 +15272,11 @@ class BlendExporter:
                     (ap if ready else self._late.append)(f"{var}[{k!r}] = {code}")
             elif v is not None:
                 ap(f"{var}[{k!r}] = {prop_repr(v)}")
+                ui = getattr(props, "ui", {}).get(k)
+                if ui:  # range and tooltip of the slider
+                    ap(f"_slider({var}, {k!r}, " + ", ".join(
+                        f"{n}={repr(x) if n == 'items' else prop_repr(x)}"
+                        for n, x in ui.items()) + ")")
 
     # -- Node trees -------------------------------------------------------
     @staticmethod
@@ -16846,7 +16954,10 @@ class BlendExporter:
             self.warn(f"{what} ({con['class']}) is not exported.")
             return
         ap(f"{var} = _new({owner}.constraints, {con['bpy_type']!r})")
-        self._emit_set(ap, var, [("name", con["name"])] + con["fields"], what)
+        # The spaces of bones can only be chosen when the bone is known
+        first = ("target", "subtarget", "space_object", "space_subtarget")
+        fields = sorted(con["fields"], key=lambda f: f[0] not in first)
+        self._emit_set(ap, var, [("name", con["name"])] + fields, what)
         if con["bpy_type"] == "CHILD_OF" and con.get("inverse_matrix"):
             self._emit_matrix(ap, f"{var}.inverse_matrix", con["inverse_matrix"])
         for i, fields in enumerate(con.get("targets") or ()):
@@ -17229,6 +17340,14 @@ class BlendExporter:
             for i, line in enumerate(lines):
                 ap("    " + repr(line + ("\n" if i < len(lines) - 1 else "")))
             ap(")")
+            if info.get("register"):
+                ap(f"_text_{ti}.use_module = True  # runs when the .blend is opened")
+                self.warn(
+                    f"The text '{name}' is a Python script that Blender runs "
+                    "when the file is opened (for example the panel with the "
+                    "sliders of a rig). The generated script contains it but "
+                    "does not run it: save the scene and open it again, or "
+                    "run the text in the Text Editor of Blender.")
             ap("")
 
     # -- Scene / world --------------------------------------------------------
@@ -17555,13 +17674,15 @@ def _fill_outlines(loops):
 class _Shape:
     """Geometry of one object while the preview is made. A tag is the
     material number * 2, + 1 for smooth faces. uvs and weights can be None."""
-    __slots__ = ("verts", "faces", "tags", "uvs", "weights", "lines", "sharp")
+    __slots__ = ("verts", "faces", "tags", "uvs", "weights", "lines", "sharp",
+                 "extra")
 
     def __init__(self, verts=(), faces=(), tags=()):
         self.verts, self.faces = list(verts), list(faces)
         self.tags = list(tags)
         self.uvs = self.weights = None
         self.lines, self.sharp = [], set()
+        self.extra = {}  # what the rows of uvs contain
 
     def add(self, verts, faces, tag):
         base = len(self.verts)
@@ -17686,9 +17807,14 @@ def _subdivide(shape, simple):
         new.tags += [shape.tags[f]] * n
         if new.uvs is not None:
             uv = shape.uvs[f]
-            c = (sum(u[0] for u in uv) / n, sum(u[1] for u in uv) / n)
-            half = [((uv[k][0] + uv[k - 1][0]) / 2,
-                     (uv[k][1] + uv[k - 1][1]) / 2) for k in range(n)]
+            if len(uv[0]) == 2:
+                c = (sum([u[0] for u in uv]) / n, sum([u[1] for u in uv]) / n)
+                half = [((uv[k][0] + uv[k - 1][0]) / 2,
+                         (uv[k][1] + uv[k - 1][1]) / 2) for k in range(n)]
+            else:
+                c = tuple([sum(v) / n for v in zip(*uv)])
+                half = [tuple([(a + b) / 2 for a, b in zip(
+                    uv[k], uv[k - 1])]) for k in range(n)]
             new.uvs += [[uv[k], half[(k + 1) % n], c, half[k]]
                         for k in range(n)]
     if shape.weights is not None:
@@ -17699,6 +17825,45 @@ def _subdivide(shape, simple):
                  for p in ((a, count + edges[a, b][0]),
                            (b, count + edges[a, b][0]))}
     new.lines = shape.lines
+    return new
+
+
+def _at_limit(shape):
+    """Where the vertices of a subdivided mesh would be after endless
+    further steps."""
+    verts, uses, sums = shape.verts, {}, [[0, 0.0, 0.0, 0.0]
+                                          for _ in shape.verts]
+    for face in shape.faces:
+        prev = face[-1]
+        for k, i in enumerate(face):
+            e = (i, prev) if i < prev else (prev, i)
+            uses[e] = uses.get(e, 0) + 1
+            prev, s, v = i, sums[i], verts[face[k - 2]]  # opposite corner
+            s[0] += 1
+            s[1] += v[0]
+            s[2] += v[1]
+            s[3] += v[2]
+    hard = {}
+    for (a, b), count in uses.items():
+        if count != 2 or (a, b) in shape.sharp:
+            hard.setdefault(a, []).append(verts[b])
+            hard.setdefault(b, []).append(verts[a])
+        for i, v in ((a, verts[b]), (b, verts[a])):
+            s = sums[i]
+            s[1] += 4 * v[0]
+            s[2] += 4 * v[1]
+            s[3] += 4 * v[2]
+    new = []
+    for i, (v, (n, x, y, z)) in enumerate(zip(verts, sums)):
+        ends = hard.get(i, ())
+        if len(ends) == 2:
+            v = tuple([(a + 4 * b + c) / 6 for a, b, c in zip(
+                ends[0], v, ends[1])])
+        elif len(ends) < 2 and n:
+            f = n * (n + 5)
+            v = ((n * n * v[0] + x) / f, (n * n * v[1] + y) / f,
+                 (n * n * v[2] + z) / f)
+        new.append(v)
     return new
 
 
@@ -17782,6 +17947,2431 @@ def _thinned(shape, limit):
     return new
 
 
+# -- Materials of the 3D preview -------------------------------------------
+class _Nodes:
+    """The nodes of a tree, or of a group inside another tree. Reroutes,
+    muted nodes and the walls of groups are invisible from outside."""
+
+    def __init__(self, tree, groups, parent=None, node=None):
+        self.groups, self.parent, self.node = groups, parent, node
+        self.nodes = {n["name"]: n for n in (tree or {}).get("nodes") or ()}
+        self.links = {(b, j): (a, i) for a, i, b, j in
+                      (tree or {}).get("links") or () if a in self.nodes}
+        self.inside = {}
+        self.depth = parent.depth + 1 if parent else 0
+
+    def input(self, node, *names):
+        """(value, None) or (None, (nodes, node, output)) of the first input
+        with such a name or identifier; (None, None) without one."""
+        for i, sock in enumerate(node["inputs"]):
+            if sock["name"] in names or sock["identifier"] in names:
+                return self.at(node, i)
+        return None, None
+
+    def at(self, node, i, depth=0):
+        link = self.links.get((node["name"], i))
+        if link is None or depth > 200:
+            value = node["inputs"][i].get("default")
+            return (0.0 if value is None else value), None
+        node, i = self.nodes[link[0]], link[1]
+        kind, fields = node["idname"], dict(node["fields"])
+        if kind == "NodeReroute" or fields.get("mute"):
+            if not node["inputs"]:
+                return 0.0, None
+            name = node["outputs"][i]["name"]
+            j = next((j for j, s in enumerate(node["inputs"])
+                      if s["name"] == name), None)
+            if j is None:  # the first one with something connected
+                j = next((j for j in range(len(node["inputs"]))
+                          if (node["name"], j) in self.links), 0)
+            return self.at(node, j, depth + 1)
+        if kind == "NodeGroupInput":
+            key = node["outputs"][i]["identifier"]
+            for j, sock in enumerate(self.node["inputs"] if self.node else ()):
+                if sock["identifier"] == key:
+                    return self.parent.at(self.node, j, depth + 1)
+            return 0.0, None
+        if kind == "ShaderNodeGroup" and self.depth < 20:
+            inner = self.group(node)
+            key = node["outputs"][i]["identifier"]
+            out = [n for n in inner.nodes.values()
+                   if n["idname"] == "NodeGroupOutput"]
+            out.sort(key=lambda n: not dict(n["fields"]).get(
+                "is_active_output"))
+            for j, sock in enumerate(out[0]["inputs"] if out else ()):
+                if sock["identifier"] == key:
+                    return inner.at(out[0], j, depth + 1)
+            return 0.0, None
+        return None, (self, node, i)
+
+    def group(self, node):
+        if node["name"] not in self.inside:
+            self.inside[node["name"]] = _Nodes(
+                self.groups.get(node["group"]), self.groups, self, node)
+        return self.inside[node["name"]]
+
+    def surface(self):
+        """What is connected to the active output of a material."""
+        out = [n for n in self.nodes.values()
+               if n["idname"] == "ShaderNodeOutputMaterial"]
+        out.sort(key=lambda n: (dict(n["fields"]).get("target") == "CYCLES",
+                                not dict(n["fields"]).get("is_active_output")))
+        return self.input(out[0], "Surface")[1] if out else None
+
+
+GLSL = {  # name: (needs, code); the noise is that of Blender
+    "hash": ((), """
+uint rot(uint x, int k){ return (x << k) | (x >> (32 - k)); }
+uint mixed(uint a, uint b, uint c){
+ c ^= b; c -= rot(b, 14); a ^= c; a -= rot(c, 11); b ^= a; b -= rot(a, 25);
+ c ^= b; c -= rot(b, 16); a ^= c; a -= rot(c, 4); b ^= a; b -= rot(a, 14);
+ c ^= b; c -= rot(b, 24); return c; }
+uint hash3(ivec3 k){ uint s = 0xdeadbeefu + 25u;
+ return mixed(s + uint(k.x), s + uint(k.y), s + uint(k.z)); }
+float chance(vec3 p){ uvec3 u = floatBitsToUint(p); uint s = 0xdeadbeefu + 25u;
+ return float(mixed(s + u.x, s + u.y, s + u.z)) / 4294967295.0; }
+vec3 chance3(vec3 p){ return vec3(chance(p), chance(p.yzx + 17.0), chance(p.zxy + 43.0)); }
+float chance2(float a, float b){ uint s = 0xdeadbeefu + 21u;
+ return float(mixed(s + floatBitsToUint(a), s + floatBitsToUint(b), s)) / 4294967295.0; }
+vec3 away(float seed){ return 100.0 + 100.0 * vec3(chance2(seed, 0.0), chance2(seed, 1.0), chance2(seed, 2.0)); }
+"""),
+    "noise": (("hash",), """
+float slope(ivec3 k, vec3 p){ uint h = hash3(k) & 15u;
+ float u = h < 8u ? p.x : p.y, w = (h == 12u || h == 14u) ? p.x : p.z, v = h < 4u ? p.y : w;
+ return ((h & 1u) != 0u ? -u : u) + ((h & 2u) != 0u ? -v : v); }
+float perlin(vec3 p){ vec3 c = floor(p), f = p - c, w = f*f*f*(f*(f*6.0 - 15.0) + 10.0); ivec3 k = ivec3(c);
+ vec4 a, b; for (int i = 0; i < 4; i++){ ivec3 o = ivec3(i & 1, i >> 1, 0);
+  a[i] = slope(k + o, f - vec3(o)); o.z = 1; b[i] = slope(k + o, f - vec3(o)); }
+ a = mix(a, b, w.z); vec2 q = mix(a.xy, a.zw, w.y); return 0.982 * mix(q.x, q.y, w.x); }
+float fbm(vec3 p, float detail, float rough, float lac, bool norm){
+ float scale = 1.0, amp = 1.0, most = 0.0, sum = 0.0; detail = clamp(detail, 0.0, 15.0); int n = int(detail);
+ for (int i = 0; i <= n; i++){ sum += perlin(scale * p) * amp; most += amp; amp *= clamp(rough, 0.0, 1.0); scale *= lac; }
+ float rest = detail - float(n), two = sum + perlin(scale * p) * amp;
+ return norm ? mix(0.5 * sum / most, 0.5 * two / (most + amp), rest) + 0.5 : mix(sum, two, rest); }
+vec3 warped(vec3 p, float d){ return d == 0.0 ? p : p + d * vec3(perlin(p + away(0.0)), perlin(p + away(1.0)), perlin(p + away(2.0))); }
+"""),
+    # how much of each side a box projection shows
+    "boxed": ((), """
+vec3 boxed(float b){
+ vec3 n = abs(facing); n /= n.x + n.y + n.z; float l = 0.5 * (1.0 + b);
+ if (n.x > l * (n.x + n.y) && n.x > l * (n.x + n.z)) return vec3(1, 0, 0);
+ if (n.y > l * (n.x + n.y) && n.y > l * (n.y + n.z)) return vec3(0, 1, 0);
+ if (n.z > l * (n.x + n.z) && n.z > l * (n.y + n.z)) return vec3(0, 0, 1);
+ if (b <= 0.0) return vec3(1, 0, 0);
+ vec3 m = clamp((n / (n + n.yzx) - 0.5 * (1.0 - b)) / b, 0.0, 1.0);
+ if (n.z < (1.0 - l) * (n.x + n.y)) return vec3(m.x, 1.0 - m.x, 0);
+ if (n.x < (1.0 - l) * (n.y + n.z)) return vec3(0, m.y, 1.0 - m.y);
+ if (n.y < (1.0 - l) * (n.x + n.z)) return vec3(1.0 - m.z, 0, m.z);
+ return ((2.0 - l) * n + (l - 1.0)) / (2.0 * l - 1.0);
+}
+"""),
+    "voronoi": (("hash",), """
+float far(vec3 d, int kind, float e){ d = abs(d); return kind == 0 ? length(d) : kind == 1 ? d.x + d.y + d.z
+ : kind == 2 ? max(d.x, max(d.y, d.z)) : pow(pow(d.x, e) + pow(d.y, e) + pow(d.z, e), 1.0 / e); }
+vec4 voronoi(vec3 p, int feature, int kind, float e, float smooth_, float random, out vec3 col, bool flat_){
+ vec3 c = floor(p), f = p - c, at = vec3(0), at2 = vec3(0); float one = 8.0, two = 8.0; col = vec3(0); vec3 col2 = vec3(0);
+ int z0 = flat_ ? 0 : 1; float h = -1.0;
+ for (int z = -z0; z <= z0; z++) for (int y = -1; y <= 1; y++) for (int x = -1; x <= 1; x++){
+  vec3 o = vec3(x, y, z), r = chance3(c + o); vec3 q = o + r * random; if (flat_) q.z = f.z;
+  float d = far(q - f, kind, e);
+  if (feature == 2){ float s = max(smooth_, 0.0001), t = h < 0.0 ? 1.0 : smoothstep(0.0, 1.0, 0.5 + 0.5 * (one - d) / s);
+   float k = s * t * (1.0 - t); one = mix(one, d, t) - k; col = mix(col, r, t); at = mix(at, q, t); h = 0.0; }
+  else if (d < one){ two = one; at2 = at; col2 = col; one = d; at = q; col = r; }
+  else if (d < two){ two = d; at2 = q; col2 = r; } }
+ if (feature == 1){ one = two; at = at2; col = col2; }
+ if (feature == 3){ float near = 8.0;
+  for (int z = -z0; z <= z0; z++) for (int y = -1; y <= 1; y++) for (int x = -1; x <= 1; x++){
+   vec3 o = vec3(x, y, z), q = o + chance3(c + o) * random; if (flat_) q.z = f.z;
+   vec3 a = at - f, b = q - f; if (dot(b - a, b - a) > 0.0001) near = min(near, dot((a + b) / 2.0, normalize(b - a))); }
+  one = near; }
+ return vec4(at + c, one); }
+"""),
+    "checker": ((), """
+float checker(vec3 p){ p = (p + 0.000001) * 0.999999; ivec3 i = abs(ivec3(floor(p))) % 2; return (i.x == i.y) == (i.z == 1) ? 1.0 : 0.0; }
+"""),
+    "magic": ((), """
+vec3 magic(vec3 p, float scale, float turn, int depth){ p = mod(p * scale, 6.283185307);
+ float x = sin((p.x + p.y + p.z) * 5.0), y = cos((-p.x + p.y - p.z) * 5.0), z = -cos((-p.x - p.y + p.z) * 5.0);
+ if (depth > 0){ x *= turn; y *= turn; z *= turn; y = -cos(x - y + z) * turn; }
+ if (depth > 1) x = cos(x - y - z) * turn; if (depth > 2) z = sin(-x - y - z) * turn; if (depth > 3) x = -cos(-x + y - z) * turn;
+ if (depth > 4) y = -sin(-x + y + z) * turn; if (depth > 5) y = -cos(-x + y + z) * turn; if (depth > 6) x = cos(x + y + z) * turn;
+ if (depth > 7) z = sin(x + y - z) * turn; if (depth > 8) x = -cos(-x - y + z) * turn; if (depth > 9) y = -sin(x - y + z) * turn;
+ if (turn != 0.0){ turn *= 2.0; x /= turn; y /= turn; z /= turn; } return vec3(0.5 - x, 0.5 - y, 0.5 - z); }
+"""),
+    "brick": (("hash",), """
+vec2 brick(vec3 p, float size, float smooth_, float bias, float wide, float high, float off, float off_n, float sq, float sq_n){
+ float row = floor(p.y / high), shift = 0.0;
+ if (off_n > 0.0 && sq_n > 0.0){ wide *= mod(row, sq_n) != 0.0 ? 1.0 : sq; shift = mod(row, off_n) != 0.0 ? 0.0 : wide * off; }
+ float n = floor((p.x + shift) / wide), x = p.x + shift - wide * n, y = p.y - high * row;
+ float tint = clamp(fract(sin(dot(vec2(n, row), vec2(12.9898, 78.233))) * 43758.5453) + bias, 0.0, 1.0);
+ float edge = min(min(x, y), min(wide - x, high - y));
+ return vec2(edge >= size ? 0.0 : smooth_ == 0.0 ? 1.0 : (edge = 1.0 - edge / size, edge < smooth_ ? smoothstep(0.0, smooth_, edge) : 1.0), tint); }
+"""),
+    "hsv": ((), """
+vec3 toHSV(vec3 c){ float v = max(c.r, max(c.g, c.b)), d = v - min(c.r, min(c.g, c.b)), h = 0.0; if (d <= 0.0) return vec3(0.0, 0.0, v);
+ h = c.r == v ? (c.g - c.b) / d : c.g == v ? 2.0 + (c.b - c.r) / d : 4.0 + (c.r - c.g) / d; return vec3(fract(h / 6.0), d / max(v, 1e-9), v); }
+vec3 fromHSV(vec3 c){ return c.z * mix(vec3(1), clamp(abs(fract(c.x + vec3(1.0, 0.6666667, 0.3333333)) * 6.0 - 3.0) - 1.0, 0.0, 1.0), c.y); }
+vec3 toHSL(vec3 c){ vec3 h = toHSV(c); float l = h.z * (1.0 - h.y / 2.0); return vec3(h.x, l <= 0.0 || l >= 1.0 ? 0.0 : (h.z - l) / min(l, 1.0 - l), l); }
+vec3 fromHSL(vec3 c){ float v = c.z + c.y * min(c.z, 1.0 - c.z); return fromHSV(vec3(c.x, v <= 0.0 ? 0.0 : 2.0 * (1.0 - c.z / v), v)); }
+"""),
+    "blend": (("hsv",), """
+vec3 blend(int kind, float f, vec3 a, vec3 b){ vec3 r = b, h, k;
+ if (kind == 1) r = a * b; else if (kind == 2) r = a + b; else if (kind == 3) r = a - b;
+ else if (kind == 4) r = vec3(b.r != 0.0 ? a.r / b.r : a.r, b.g != 0.0 ? a.g / b.g : a.g, b.b != 0.0 ? a.b / b.b : a.b);
+ else if (kind == 5) r = min(a, b); else if (kind == 6) r = abs(a - b); else if (kind == 7) r = max(a, b);
+ else if (kind == 8) r = 1.0 - (1.0 - a) * (1.0 - b);
+ else if (kind == 9) r = mix(2.0 * a * b, 1.0 - 2.0 * (1.0 - a) * (1.0 - b), step(0.5, a));
+ else if (kind == 10){ h = toHSV(b); if (h.y == 0.0) r = a; else { k = toHSV(a); r = fromHSV(vec3(h.x, k.yz)); } }
+ else if (kind == 11){ k = toHSV(a); r = k.y == 0.0 ? a : fromHSV(vec3(k.x, toHSV(b).y, k.z)); }
+ else if (kind == 12) r = fromHSV(vec3(toHSV(a).xy, toHSV(b).z));
+ else if (kind == 13){ h = toHSV(b); r = h.y == 0.0 ? a : fromHSV(vec3(h.xy, toHSV(a).z)); }
+ else if (kind == 15) r = (1.0 - a) * b * a + a * (1.0 - (1.0 - b) * (1.0 - a));
+ else if (kind == 16) r = a + 2.0 * (b - 0.5);
+ else if (kind == 17) r = a + b - 2.0 * a * b;
+ else if (kind == 18) r = vec3(a.r < 1.0 ? b.r >= 1.0 ? 1.0 : min(1.0, a.r / (1.0 - b.r)) : 1.0, 0, 0);
+ return mix(a, r, f); }
+"""),
+    "turn": ((), """
+vec3 turn(vec3 v, vec3 axis, float a){ float l = length(axis); if (l == 0.0) return v; axis /= l;
+ return v * cos(a) + cross(axis, v) * sin(a) + axis * dot(axis, v) * (1.0 - cos(a)); }
+vec3 euler(vec3 v, vec3 r){ return turn(turn(turn(v, vec3(1, 0, 0), r.x), vec3(0, 1, 0), r.y), vec3(0, 0, 1), r.z); }
+vec3 uneuler(vec3 v, vec3 r){ return turn(turn(turn(v, vec3(0, 0, 1), -r.z), vec3(0, 1, 0), -r.y), vec3(1, 0, 0), -r.x); }
+"""),
+}
+BLEND_KINDS = {n: i for i, n in enumerate(
+    "MIX MULTIPLY ADD SUBTRACT DIVIDE DARKEN DIFFERENCE LIGHTEN SCREEN "
+    "OVERLAY HUE SATURATION VALUE COLOR _ SOFT_LIGHT LINEAR_LIGHT "
+    "EXCLUSION".split())}
+GLSL_MATH = {
+    "ADD": "{0} + {1}", "SUBTRACT": "{0} - {1}", "MULTIPLY": "{0} * {1}",
+    "DIVIDE": "({1} != 0.0 ? {0} / {1} : 0.0)",
+    "MULTIPLY_ADD": "{0} * {1} + {2}",
+    "POWER": "({0} >= 0.0 ? pow({0}, {1}) : mod({1}, 2.0) == 0.0 ? "
+             "pow(-{0}, {1}) : -pow(-{0}, {1}))",
+    "LOGARITHM": "({0} > 0.0 && {1} > 0.0 ? log({0}) / log({1}) : 0.0)",
+    "SQRT": "sqrt(max({0}, 0.0))", "INVERSE_SQRT": "inversesqrt(max({0}, 1e-9))",
+    "ABSOLUTE": "abs({0})", "EXPONENT": "exp({0})", "MINIMUM": "min({0}, {1})",
+    "MAXIMUM": "max({0}, {1})", "LESS_THAN": "({0} < {1} ? 1.0 : 0.0)",
+    "GREATER_THAN": "({0} > {1} ? 1.0 : 0.0)", "SIGN": "sign({0})",
+    "COMPARE": "(abs({0} - {1}) <= max({2}, 1e-5) ? 1.0 : 0.0)",
+    "SMOOTH_MIN": "min({0}, {1})", "SMOOTH_MAX": "max({0}, {1})",
+    "ROUND": "floor({0} + 0.5)", "FLOOR": "floor({0})", "CEIL": "ceil({0})",
+    "TRUNC": "trunc({0})", "FRACT": "fract({0})",
+    "MODULO": "({1} != 0.0 ? {0} - {1} * trunc({0} / {1}) : 0.0)",
+    "FLOORED_MODULO": "({1} != 0.0 ? mod({0}, {1}) : 0.0)",
+    "WRAP": "({1} != {2} ? {2} + mod({0} - {2}, {1} - {2}) : {2})",
+    "SNAP": "({1} != 0.0 ? floor({0} / {1}) * {1} : 0.0)",
+    "PINGPONG": "({1} != 0.0 ? abs(fract(({0} - {1}) / (2.0 * {1})) * 2.0 "
+                "* {1} - {1}) : 0.0)",
+    "SINE": "sin({0})", "COSINE": "cos({0})", "TANGENT": "tan({0})",
+    "ARCSINE": "asin(clamp({0}, -1.0, 1.0))",
+    "ARCCOSINE": "acos(clamp({0}, -1.0, 1.0))", "ARCTANGENT": "atan({0})",
+    "ARCTAN2": "({0} == 0.0 && {1} == 0.0 ? 0.0 : atan({0}, {1}))",
+    "SINH": "sinh({0})", "COSH": "cosh({0})", "TANH": "tanh({0})",
+    "RADIANS": "radians({0})", "DEGREES": "degrees({0})"}
+GLSL_VECTORS = {
+    "ADD": "{0} + {1}", "SUBTRACT": "{0} - {1}", "MULTIPLY": "{0} * {1}",
+    "DIVIDE": "{0} / max(abs({1}), vec3(1e-9)) * (1.0 - 2.0 * vec3(lessThan({1}, vec3(0))))",
+    "MULTIPLY_ADD": "{0} * {1} + {2}", "CROSS_PRODUCT": "cross({0}, {1})",
+    "PROJECT": "(dot({1}, {1}) > 0.0 ? dot({0}, {1}) / dot({1}, {1}) * {1} : vec3(0))",
+    "REFLECT": "reflect({0}, normalize({1} + 1e-12))",
+    "REFRACT": "refract({0}, normalize({1} + 1e-12), {s})",
+    "FACEFORWARD": "faceforward({0}, {1}, {2})", "SCALE": "{0} * {s}",
+    "NORMALIZE": "(dot({0}, {0}) > 0.0 ? normalize({0}) : vec3(0))",
+    "ABSOLUTE": "abs({0})", "POWER": "pow(max({0}, 0.0), {1})", "SIGN": "sign({0})",
+    "MINIMUM": "min({0}, {1})", "MAXIMUM": "max({0}, {1})",
+    "FLOOR": "floor({0})", "CEIL": "ceil({0})", "FRACTION": "fract({0})",
+    "MODULO": "{0} - {1} * trunc({0} / ({1} + 1e-12))",
+    "WRAP": "{2} + mod({0} - {2}, {1} - {2} + 1e-12)",
+    "SNAP": "floor({0} / ({1} + 1e-12)) * {1}",
+    "SINE": "sin({0})", "COSINE": "cos({0})", "TANGENT": "tan({0})",
+    "DOT_PRODUCT": "dot({0}, {1})", "DISTANCE": "distance({0}, {1})",
+    "LENGTH": "length({0})"}
+
+
+class _Glsl:
+    """A material as code for the graphics card of the viewer: a function
+    that returns color, glow, opacity, metallic and roughness."""
+
+    IMAGES = 12  # a fragment shader has at least 16
+
+    def __init__(self, preview, nodes):
+        self.preview, self.nodes = preview, nodes
+        self.lines, self.known, self.used = [], {}, {}
+        self.numbers, self.images, self.uvs, self.colors = [], [], [], []
+        self.cutout = self.generated = False
+        self.patterns = False  # more than plain values
+
+    def build(self):
+        """dict for the viewer, None if plain values are enough."""
+        found = self.nodes.surface()
+        if found is None:
+            return None
+        result = self.shader(found)
+        if not self.patterns or len(self.lines) > 1500:
+            return None
+        code = "".join(self.used.values()) + "S surface(){\n " + \
+            "\n ".join(self.lines) + f"\n return {result};\n}}\n"
+        out = {"code": code, "k": [round(v, 6) for v in self.numbers],
+               "i": self.images, "u": self.uvs, "v": self.colors[:1]}
+        if self.cutout:
+            out["cut"] = 1
+        if self.generated:
+            out["gen"] = 1
+        return out
+
+    # -- Pieces of code ----------------------------------------------------
+    def need(self, *names):
+        for name in names:
+            if name not in self.used:
+                needs, code = GLSL[name]
+                self.need(*needs)
+                self.used[name] = code.lstrip()
+
+    def number(self, value):
+        """A value from the file. It is not part of the code, so materials
+        that only differ in values share one program."""
+        try:
+            value = float(value)
+        except (TypeError, ValueError):
+            value = 0.0
+        if not math.isfinite(value) or abs(value) > 1e30:
+            value = math.copysign(1e30, value) if value == value else 0.0
+        if len(self.numbers) >= 384:
+            text = f"{value:.7g}"
+            return f"({text})" if set(text) & set(".e") else f"({text}.0)"
+        self.numbers.append(value)
+        n = len(self.numbers) - 1
+        return f"K[{n >> 2}].{'xyzw'[n & 3]}"
+
+    def let(self, kind, code):
+        name = f"v{len(self.lines)}"
+        self.lines.append(f"{kind} {name} = {code};")
+        return name
+
+    @staticmethod
+    def turned(kind, code, wanted):
+        """Code of one type as another: f number, v vector, c color."""
+        if (kind == "f") == (wanted == "f"):
+            return code
+        if wanted != "f":
+            return f"vec3({code})"
+        return f"dot({code}, vec3(0.2126, 0.7152, 0.0722))" if kind == "c" \
+            else f"dot({code}, vec3(0.3333333))"
+
+    def value(self, value, wanted):
+        if isinstance(value, (tuple, list)):
+            value = (list(value) + [0.0] * 3)[:3]
+            code = "vec3(" + ", ".join(map(self.number, value)) + ")"
+            return self.turned("c" if wanted == "f" else "v", code, wanted)
+        return self.turned("f", self.number(
+            value if isinstance(value, (int, float)) else 0.0), wanted)
+
+    def get(self, nodes, node, wanted, *names, default=0.0):
+        """Code for an input of a node."""
+        value, found = nodes.input(node, *names)
+        if found is None:
+            return self.value(default if value is None else value, wanted)
+        return self.turned(*self.output(found), wanted)
+
+    def linked(self, nodes, node, *names):
+        return nodes.input(node, *names)[1] is not None
+
+    def output(self, found):
+        """(type, code) of an output."""
+        nodes, node, i = found
+        key = id(nodes), node["name"], i
+        if key not in self.known:
+            self.known[key] = "f", "0.5"  # guards against circles
+            self.patterns |= node["idname"] not in ("ShaderNodeRGB",
+                                                    "ShaderNodeValue")
+            fields = dict(node["fields"])
+            method = getattr(self, "n_" + node["idname"].replace(
+                "ShaderNode", ""), self.unknown)
+            kind, code = method(nodes, node, fields,
+                                node["outputs"][i])
+            self.known[key] = kind, self.let(
+                "float" if kind == "f" else "vec3", code)
+        return self.known[key]
+
+    def unknown(self, nodes, node, fields, out):
+        found = [self.get(nodes, node, "c", s["identifier"])
+                 for s in node["inputs"] if s.get("type") == 2]
+        self.preview.note("nodes of some materials", node["idname"].replace(
+            "ShaderNode", ""))
+        return "c", f"({' + '.join(found)}) / {len(found)}.0" if found \
+            else "vec3(0.5)"
+
+    # -- Shaders -----------------------------------------------------------
+    def shader(self, found, depth=0):
+        """Name of a variable with the surface."""
+        if found is None or depth > 50:
+            return self.let("S", "S(vec3(0), vec3(0), 1.0, 0.0, 0.5)")
+        nodes, node, _i = found
+        key = id(nodes), node["name"], "shader"
+        if key in self.known:
+            return self.known[key]
+        kind = node["idname"].replace("ShaderNode", "")
+
+        def get(wanted, *names, default=0.0):
+            return self.get(nodes, node, wanted, *names, default=default)
+        if kind in ("MixShader", "AddShader"):
+            a, b = [self.shader(nodes.at(node, i)[1], depth + 1)
+                    for i, s in enumerate(node["inputs"])
+                    if s.get("type") == 3 or s["name"] == "Shader"][:2]
+            if kind == "AddShader":
+                code = f"addS({a}, {b})"
+            else:
+                if self.linked(nodes, node, "Fac", "Factor") and any(
+                        "Transparent" in n["idname"]
+                        for n in nodes.nodes.values()):
+                    self.cutout = True
+                code = f"mixS({a}, {b}, {get('f', 'Fac', 'Factor')})"
+        elif kind in ("BsdfPrincipled", "EeveeSpecular"):
+            c = get("c", "Base Color")
+            if self.linked(nodes, node, "Alpha"):
+                self.cutout = True
+            a = get("f", "Alpha", default=1.0) \
+                if kind == "BsdfPrincipled" else \
+                f"1.0 - {get('f', 'Transparency')}"
+            a += " * (1.0 - 0.7 * " + get("f", "Transmission Weight",
+                                          "Transmission") + ")"
+            e = get("c", "Emission Color", "Emission", "Emissive Color") + \
+                " * " + (get("f", "Emission Strength", default=1.0))
+            code = f"S({c}, {e}, {a}, {get('f', 'Metallic')}, " \
+                f"{get('f', 'Roughness', default=0.5)})"
+        elif kind in ("Emission", "Background"):
+            code = f"S(vec3(0), {get('c', 'Color')} * " \
+                f"{get('f', 'Strength', default=1.0)}, 1.0, 0.0, 1.0)"
+        elif kind in ("BsdfTransparent", "Holdout"):
+            code = "S(vec3(1), vec3(0), 0.0, 0.0, 1.0)"
+        elif nodes.input(node, "Color") == (None, None):
+            code = "S(vec3(0.5), vec3(0), 1.0, 0.0, 0.5)"
+        else:
+            glass = kind in ("BsdfGlass", "BsdfRefraction")
+            shiny = kind in ("BsdfGlossy", "BsdfAnisotropic", "BsdfMetallic")
+            code = f"S({get('c', 'Color', 'Base Color')}, vec3(0), " \
+                f"{'0.35' if glass else '1.0'}, " \
+                f"{'1.0' if shiny else '0.0'}, " \
+                f"{get('f', 'Roughness', default=0.8)})"
+        self.known[key] = self.let("S", code)
+        return self.known[key]
+
+    def n_ShaderToRGB(self, nodes, node, fields, out):
+        s = self.shader(nodes.input(node, "Shader")[1])
+        if out["name"] == "Alpha":
+            return "f", f"{s}.a"
+        self.patterns = True  # light for cartoon shading
+        return "c", f"{s}.c * lit() + {s}.g"
+
+    # -- Input -------------------------------------------------------------
+    def uv(self, name=""):
+        name = name or ""
+        if name not in self.uvs:
+            if len(self.uvs) >= 2:
+                self.preview.note("materials with more than two UV maps", name)
+                return "vec3(U0, 0.0)"
+            self.uvs.append(name)
+        self.patterns = True
+        return f"vec3(U{self.uvs.index(name)}, 0.0)"
+
+    def attribute(self, name):
+        self.patterns = True
+        if name not in self.colors:
+            self.colors.append(name)
+        return "color"
+
+    def n_TexCoord(self, nodes, node, fields, out):
+        name = out["name"]
+        if name == "UV":
+            return "v", self.uv()
+        self.patterns = True
+        self.generated |= name == "Generated"
+        return "v", {"Generated": "(rest - low) / size", "Normal": "normal",
+                     "Object": "rest", "Camera": "vec3(0, 0, -length(at))",
+                     "Window": "vec3(gl_FragCoord.xy / 1000.0, 0.0)",
+                     "Reflection": "reflect(-ray(), normal)"}.get(
+                         name, "vec3(0)")
+
+    def n_UVMap(self, nodes, node, fields, out):
+        return "v", self.uv(fields.get("uv_map"))
+
+    def n_NewGeometry(self, nodes, node, fields, out):
+        name = out["name"]
+        self.patterns = True
+        if name in ("Backfacing", "Pointiness", "Random Per Island"):
+            return "f", {"Backfacing": "gl_FrontFacing ? 0.0 : 1.0"}.get(
+                name, "0.5")
+        return "v", {"Position": "at + eye", "Incoming": "ray()",
+                     "Parametric": "vec3(0)"}.get(name, "normal")
+
+    def n_Attribute(self, nodes, node, fields, out):
+        name = fields.get("attribute_name") or ""
+        if fields.get("attribute_type", "GEOMETRY") == "GEOMETRY" and name:
+            if name in self.preview.uv_names:
+                return "v", self.uv(name)
+            if name in self.preview.color_names:
+                if out["name"] == "Alpha":
+                    return "f", "1.0"
+                code = self.attribute(name)
+                return ("f", f"dot({code}, vec3(0.3333333))") \
+                    if out["name"] == "Fac" else ("c", code)
+        return ("f", "0.0") if out["name"] in ("Fac", "Alpha") else (
+            "c", "vec3(0)")
+
+    def n_VertexColor(self, nodes, node, fields, out):
+        if out["name"] == "Alpha":
+            return "f", "1.0"
+        return "c", self.attribute(fields.get("layer_name") or "")
+
+    def n_ObjectInfo(self, nodes, node, fields, out):
+        return {"Color": ("c", "vec3(1)"), "Location": ("v", "vec3(0)"),
+                "Alpha": ("f", "1.0")}.get(out["name"], ("f", "0.5"))
+
+    def n_RGB(self, nodes, node, fields, out):
+        return "c", self.value(out["default"] or (0.5,) * 3, "c")
+
+    def n_Value(self, nodes, node, fields, out):
+        return "f", self.value(out["default"] or 0.0, "f")
+
+    def n_LightPath(self, nodes, node, fields, out):
+        return "f", "1.0" if out["name"] == "Is Camera Ray" else "0.0"
+
+    def n_CameraData(self, nodes, node, fields, out):
+        return ("v", "-ray()") if "Vector" in out["name"] else (
+            "f", "length(at)")
+
+    def n_Fresnel(self, nodes, node, fields, out):
+        self.patterns = True
+        r = self.get(nodes, node, "f", "IOR", default=1.5)
+        return "f", f"mix(pow(({r} - 1.0) / ({r} + 1.0), 2.0), 1.0, " \
+            "pow(1.0 - abs(dot(normal, ray())), 5.0))"
+
+    def n_LayerWeight(self, nodes, node, fields, out):
+        self.patterns = True
+        b = self.get(nodes, node, "f", "Blend", default=0.5)
+        if out["name"] == "Facing":
+            return "f", f"1.0 - pow(abs(dot(normal, ray())), clamp({b}, " \
+                f"0.0, 0.99999) < 0.5 ? 2.0 * clamp({b}, 0.0, 0.99999) : " \
+                f"0.5 / (1.0 - clamp({b}, 0.0, 0.99999)))"
+        return "f", f"mix(pow({b} / (2.0 - {b}), 2.0), 1.0, " \
+            "pow(1.0 - abs(dot(normal, ray())), 5.0))"
+
+    def n_Bump(self, nodes, node, fields, out):
+        return "v", "normal"
+    n_NormalMap = n_Bevel = n_Tangent = n_Bump
+
+    def n_Normal(self, nodes, node, fields, out):
+        return ("f", "1.0") if out["name"] == "Dot" else ("v", "normal")
+
+    def n_AmbientOcclusion(self, nodes, node, fields, out):
+        return ("c", self.get(nodes, node, "c", "Color")) \
+            if out["name"] == "Color" else ("f", "1.0")
+
+    # -- Textures ----------------------------------------------------------
+    def place(self, nodes, node, uv=False):
+        """Coordinates of a texture; without a link the usual ones."""
+        self.patterns = True
+        if self.linked(nodes, node, "Vector"):
+            return self.get(nodes, node, "v", "Vector")
+        if uv:
+            return self.uv()
+        self.generated = True
+        return "((rest - low) / size)"
+
+    def n_TexImage(self, nodes, node, fields, out):
+        alpha = out["name"] == "Alpha"
+        name = getattr(fields.get("image"), "name", None)
+        image = self.preview.image(name)
+        if image is None:
+            return ("f", "1.0") if alpha else ("c", "vec3(0)")
+        p = self.place(nodes, node, True)
+        way = fields.get("projection", "FLAT")
+        if way != "FLAT" and not self.linked(nodes, node, "Vector"):
+            self.generated = True
+            p = "((rest - low) / size)"
+        if image not in self.images:
+            if len(self.images) >= self.IMAGES:
+                self.preview.note("materials with many images", name)
+                return ("f", "1.0") if alpha else ("c", "vec3(0.5)")
+            self.images.append(image)
+        n = self.images.index(image)
+        key = id(nodes), node["name"], "texel"
+        if key not in self.known:
+            edge = {"EXTEND": 1, "CLIP": 2, "MIRROR": 3}.get(
+                fields.get("extension"), 0)
+            if way == "BOX":
+                b = self.get(nodes, node, "f", "", default=float(
+                    fields.get("projection_blend") or 0.0))
+                self.need("boxed")
+                p = self.let("vec3", p)
+                w = self.let("vec3", f"boxed(clamp({b}, 0.0, 1.0))")
+                s = self.let("vec3", "step(vec3(0), facing)")
+                code = " + ".join([
+                    f"{w}.{axis} * image(t{n}, vec2(mix({p}.{u}, 1.0 - "
+                    f"{p}.{u}, {side}), {p}.{v}), {edge})"
+                    for axis, u, v, side in (
+                        ("x", "y", "z", f"1.0 - {s}.x"),
+                        ("y", "x", "z", f"{s}.y"),
+                        ("z", "y", "x", f"{s}.z"))])
+            else:
+                if way != "FLAT":
+                    edge += 4  # the picture meets itself at a seam
+                    p = self.let("vec3", f"{p} * 2.0 - 1.0")
+                    p = f"vec2(0.5 - atan({p}.x, {p}.y) / 6.2831853, " + (
+                        f"{p}.z * 0.5 + 0.5)" if way == "TUBE" else
+                        f"1.0 - acos(clamp({p}.z / max(length({p}), 1e-9), "
+                        "-1.0, 1.0)) / 3.1415927)")
+                else:
+                    p = f"{p}.xy"
+                code = f"image(t{n}, {p}, {edge})"
+            self.known[key] = self.let("vec4", code)
+        texel = self.known[key]
+        if alpha:
+            return "f", f"{texel}.a"
+        info = self.preview.exp.images.get(name) or {}
+        return "c", f"coded({texel}.rgb)" if (info.get("colorspace") or "")\
+            .lower() in ("non-color", "raw", "linear", "generic data") \
+            else f"{texel}.rgb"
+
+    def n_TexEnvironment(self, nodes, node, fields, out):
+        return "c", "vec3(0.5)"
+    n_TexSky = n_TexEnvironment
+
+    def scaled(self, nodes, node, fields, prefix=""):
+        """Coordinates times the scale, in as many dimensions as set."""
+        size = fields.get(f"{prefix}_dimensions", "3D")
+        s = self.get(nodes, node, "f", "Scale", default=5.0)
+        if size == "1D":
+            return f"vec3({self.get(nodes, node, 'f', 'W')}, 0, 0) * {s}"
+        p = self.let("vec3", f"{self.place(nodes, node)} * {s}")
+        if size == "2D":
+            return f"vec3({p}.xy, 0.0)"
+        if size == "4D":
+            return f"({p} + vec3(3.7, 1.3, 2.9) * " \
+                f"{self.get(nodes, node, 'f', 'W')} * {s})"
+        return p
+
+    def n_TexNoise(self, nodes, node, fields, out):
+        self.need("noise")
+        self.patterns = True
+        p = self.scaled(nodes, node, fields, "noise")
+        p = self.let("vec3", f"warped({p}, " + self.get(
+            nodes, node, "f", "Distortion") + ")")
+        # Musgrave textures of older files have a dimension instead
+        rough = self.get(nodes, node, "f", "Roughness", default=0.5) \
+            if self.linked(nodes, node, "Roughness") or nodes.input(
+                node, "Dimension")[0] is None else "pow(2.0, -" + \
+            self.get(nodes, node, "f", "Dimension") + ")"
+        lac = self.get(nodes, node, "f", "Lacunarity", default=2.0)
+        detail = self.get(nodes, node, "f", "Detail", default=2.0)
+        norm = "false" if fields.get("normalize") is False else "true"
+
+        def fbm(q):
+            return f"fbm({q}, {detail}, {rough}, {lac}, {norm})"
+        if out["name"] == "Color":
+            return "c", f"vec3({fbm(p)}, {fbm(p + ' + away(3.0)')}, " \
+                f"{fbm(p + ' + away(4.0)')})"
+        return "f", fbm(p)
+
+    def n_TexVoronoi(self, nodes, node, fields, out):
+        self.need("voronoi")
+        self.patterns = True
+        key = id(nodes), node["name"], "cell"
+        if key not in self.known:
+            p = self.scaled(nodes, node, fields, "voronoi")
+            col = self.let("vec3", "vec3(0)")
+            feature = {"F2": 1, "SMOOTH_F1": 2, "DISTANCE_TO_EDGE": 3}.get(
+                fields.get("feature"), 0)
+            kind = {"MANHATTAN": 1, "CHEBYCHEV": 2, "MINKOWSKI": 3}.get(
+                fields.get("distance"), 0)
+            flat = str(fields.get("voronoi_dimensions") in ("1D", "2D"))
+            self.known[key] = col, self.let(
+                "vec4", f"voronoi({p}, {feature}, {kind}, "
+                f"{self.get(nodes, node, 'f', 'Exponent', default=0.5)}, "
+                f"{self.get(nodes, node, 'f', 'Smoothness', default=1.0)}, "
+                f"{self.get(nodes, node, 'f', 'Randomness', default=1.0)}, "
+                f"{col}, {flat.lower()})")
+        col, cell = self.known[key]
+        if out["name"] == "Color":
+            return "c", col
+        if out["name"] == "Position":
+            s = self.get(nodes, node, "f", "Scale", default=5.0)
+            return "v", f"{cell}.xyz / max({s}, 1e-9)"
+        return "f", f"{cell}.w"
+
+    def n_TexWhiteNoise(self, nodes, node, fields, out):
+        self.need("hash")
+        self.patterns = True
+        w = self.get(nodes, node, "f", "W")
+        p = f"vec3({w}, 0, 0)" if fields.get("noise_dimensions") == "1D" \
+            else self.get(nodes, node, "v", "Vector") + (
+                f" + {w}" if fields.get("noise_dimensions") == "4D" else "")
+        return ("c", f"chance3({p})") if out["name"] == "Color" else (
+            "f", f"chance({p})")
+
+    def n_TexWave(self, nodes, node, fields, out):
+        self.need("noise")
+        p = self.let("vec3", self.scaled(nodes, node, {}) +
+                     " * 0.999999 + 0.000001")
+        if fields.get("wave_type") == "RINGS":
+            way = fields.get("rings_direction", "X")
+            n = "length({0}{1})".format(p, {
+                "X": ".yz", "Y": ".xz", "Z": ".xy"}.get(way, "")) + " * 20.0"
+        else:
+            way = fields.get("bands_direction", "X")
+            n = f"({p}.x + {p}.y + {p}.z) * 10.0" if way == "DIAGONAL" \
+                else f"{p}.{way.lower()} * 20.0"
+        n = self.let("float", f"{n} + " + self.get(
+            nodes, node, "f", "Phase Offset"))
+        d = self.get(nodes, node, "f", "Distortion")
+        n = self.let("float", f"{n} + ({d} == 0.0 ? 0.0 : {d} * (fbm({p} * "
+                     + self.get(nodes, node, "f", "Detail Scale", default=1.0)
+                     + ", " + self.get(nodes, node, "f", "Detail", default=2.0)
+                     + ", " + self.get(nodes, node, "f", "Detail Roughness",
+                                       default=0.5)
+                     + ", 2.0, true) * 2.0 - 1.0))")
+        code = {"SAW": f"fract({n} / 6.2831853)",
+                "TRI": f"abs({n} / 6.2831853 - floor({n} / 6.2831853 + 0.5))"
+                       " * 2.0"}.get(fields.get("wave_profile"),
+                                     f"0.5 + 0.5 * sin({n} - 1.5707963)")
+        return "f", code
+
+    def n_TexChecker(self, nodes, node, fields, out):
+        self.need("checker")
+        f = f"checker({self.scaled(nodes, node, {})})"
+        if out["name"] != "Color":
+            return "f", f
+        return "c", f"mix({self.get(nodes, node, 'c', 'Color2')}, " \
+            f"{self.get(nodes, node, 'c', 'Color1')}, {f})"
+
+    def n_TexGradient(self, nodes, node, fields, out):
+        p = self.let("vec3", self.place(nodes, node))
+        ball = f"max(0.999999 - length({p}), 0.0)"
+        return "f", "clamp({}, 0.0, 1.0)".format({
+            "QUADRATIC": f"pow(max({p}.x, 0.0), 2.0)",
+            "EASING": f"smoothstep(0.0, 1.0, {p}.x)",
+            "DIAGONAL": f"({p}.x + {p}.y) * 0.5",
+            "RADIAL": f"atan({p}.y, {p}.x) / 6.2831853 + 0.5",
+            "QUADRATIC_SPHERE": f"{ball} * {ball}", "SPHERICAL": ball}.get(
+                fields.get("gradient_type"), f"{p}.x"))
+
+    def n_TexMagic(self, nodes, node, fields, out):
+        self.need("magic")
+        code = f"magic({self.place(nodes, node)}, " \
+            f"{self.get(nodes, node, 'f', 'Scale', default=5.0)}, " \
+            f"{self.get(nodes, node, 'f', 'Distortion', default=1.0)}, " \
+            f"{int_val(fields.get('turbulence_depth'), 2)})"
+        return ("c", code) if out["name"] == "Color" else (
+            "f", f"dot({code}, vec3(0.3333333))")
+
+    def n_TexBrick(self, nodes, node, fields, out):
+        self.need("brick")
+        key = id(nodes), node["name"], "brick"
+        if key not in self.known:
+            values = [self.get(nodes, node, "f", n, default=d) for n, d in (
+                ("Mortar Size", .02), ("Mortar Smooth", .1), ("Bias", 0.0),
+                ("Brick Width", .5), ("Row Height", .25))] + [
+                self.number(fields.get(n, d)) for n, d in (
+                    ("offset", .5), ("offset_frequency", 2),
+                    ("squash", 1.0), ("squash_frequency", 2))]
+            self.known[key] = self.let("vec2", "brick(" + ", ".join(
+                [self.scaled(nodes, node, {}), *values]) + ")")
+        found = self.known[key]
+        if out["name"] != "Color":
+            return "f", f"{found}.x"
+        a, b, m = (self.get(nodes, node, "c", n)
+                   for n in ("Color1", "Color2", "Mortar"))
+        return "c", f"mix(mix({a}, {b}, {found}.y), {m}, {found}.x)"
+
+    # -- Colors ------------------------------------------------------------
+    def n_Mix(self, nodes, node, fields, out):
+        kind = fields.get("data_type", "FLOAT")
+        end = {"VECTOR": "Vector", "RGBA": "Color",
+               "ROTATION": "Rotation"}.get(kind, "Float")
+        t = {"VECTOR": "v", "RGBA": "c", "ROTATION": "v"}.get(kind, "f")
+        a, b = (self.get(nodes, node, t, f"{n}_{end}") for n in "AB")
+        if kind == "VECTOR" and fields.get("factor_mode") == "NON_UNIFORM":
+            f = self.get(nodes, node, "v", "Factor_Vector", default=0.5)
+        else:
+            f = self.get(nodes, node, "f", "Factor_Float", default=0.5)
+        if fields.get("clamp_factor") is not False:
+            f = f"clamp({f}, 0.0, 1.0)"
+        if t == "c":
+            return self.blended(fields.get("blend_type", "MIX"), f, a, b,
+                                fields.get("clamp_result"))
+        return t, f"mix({a}, {b}, {f})"
+
+    def n_MixRGB(self, nodes, node, fields, out):
+        f = f"clamp({self.get(nodes, node, 'f', 'Fac')}, 0.0, 1.0)"
+        return self.blended(
+            fields.get("blend_type", "MIX"), f, self.get(
+                nodes, node, "c", "Color1"), self.get(
+                    nodes, node, "c", "Color2"), fields.get("use_clamp"))
+
+    def blended(self, how, f, a, b, clamp):
+        if how in ("COLOR_DODGE", "DODGE", "BURN", "COLOR_BURN"):
+            code = f"mix({a}, " + (
+                f"clamp({a} / max(1.0 - {b}, 1e-6), 0.0, 1.0)" if "DODGE" in
+                how else f"clamp(1.0 - (1.0 - {a}) / max({b}, 1e-6), 0.0, "
+                "1.0)") + f", {f})"
+        elif how == "MIX" or how not in BLEND_KINDS:
+            code = f"mix({a}, {b}, {f})"
+        else:
+            self.need("blend")
+            code = f"blend({BLEND_KINDS[how]}, {f}, {a}, {b})"
+        return "c", f"clamp({code}, 0.0, 1.0)" if clamp else code
+
+    def n_ValToRGB(self, nodes, node, fields, out):
+        ramp = node.get("ramp") or {}
+        stops = sorted(ramp.get("stops") or [(0.0, (0, 0, 0, 1)),
+                                             (1.0, (1, 1, 1, 1))])[:32]
+        alpha = out["name"] == "Alpha"
+        f = self.let("float", self.get(nodes, node, "f", "Fac", "Factor"))
+
+        def shown(c):
+            return self.number(c[3]) if alpha else self.value(c[:3], "c")
+        code, how = shown(stops[0][1]), ramp.get("interpolation")
+        kind = "float" if alpha else "vec3"
+        for (p, _c), (q, c) in zip(stops, stops[1:]):
+            if how == "CONSTANT":
+                t = f"step({self.number(q)}, {f})"
+            elif q - p < 1e-6:
+                t = f"step({self.number(q)}, {f})"
+            else:
+                t = f"clamp(({f} - {self.number(p)}) / {self.number(q - p)}" \
+                    ", 0.0, 1.0)"
+                if how in ("EASE", "B_SPLINE"):
+                    t = f"smoothstep(0.0, 1.0, {t})"
+            code = self.let(kind, f"mix({code}, {shown(c)}, {t})")
+        return ("f" if alpha else "c"), code
+
+    def curve(self, points, x):
+        """A curve of a curve mapping as a chain of straight pieces."""
+        points = sorted((p[0], p[1]) for p in points or ((0, 0), (1, 1)))
+        if len(points) < 2:
+            points = [(0.0, points[0][1]), (1.0, points[0][1])]
+        # through the points with a smooth slope, as Blender does by default
+        n = len(points)
+        ways = [(b[1] - a[1]) / max(b[0] - a[0], 1e-6)
+                for a, b in zip(points, points[1:])]
+        slopes = [ways[0]] + [(a + b) / 2 if a * b > 0 else 0.0
+                              for a, b in zip(ways, ways[1:])] + [ways[-1]]
+        fine = [points[0]]
+        for k in range(n - 1):
+            (x0, y0), (x1, y1) = points[k], points[k + 1]
+            w = x1 - x0
+            for i in range(1, 5) if n > 2 else (4,):
+                t = i / 4
+                fine.append((x0 + w * t, (2*t**3 - 3*t**2 + 1) * y0
+                             + (t**3 - 2*t**2 + t) * w * slopes[k]
+                             + (3*t**2 - 2*t**3) * y1
+                             + (t**3 - t**2) * w * slopes[k + 1]))
+        code, last = self.number(fine[0][1]), fine[0]
+        for p in fine[1:]:
+            code += f" + {self.number(p[1] - last[1])} * clamp(({x} - " \
+                f"{self.number(last[0])}) / " \
+                f"{self.number(max(p[0] - last[0], 1e-6))}, 0.0, 1.0)"
+            last = p
+        return self.let("float", code)
+
+    def n_RGBCurve(self, nodes, node, fields, out):
+        curves = node.get("curves") or []
+        c = self.let("vec3", self.get(nodes, node, "c", "Color"))
+        plain = [(0.0, 0.0), (1.0, 1.0)]
+        parts = []
+        for i, a in enumerate("rgb"):
+            x = f"{c}.{a}"
+            for k in (3, i):  # first the curve for all channels
+                if k < len(curves) and [p[:2] for p in curves[k]] != plain:
+                    x = self.curve(curves[k], x)
+            parts.append(x)
+        f = self.get(nodes, node, "f", "Fac", "Factor", default=1.0)
+        return "c", f"mix({c}, vec3({', '.join(parts)}), {f})"
+
+    def n_VectorCurve(self, nodes, node, fields, out):
+        curves = node.get("curves") or []
+        c = self.let("vec3", self.get(nodes, node, "v", "Vector"))
+        return "v", "vec3(" + ", ".join(
+            self.curve(curves[i], f"{c}.{a}") if i < len(curves)
+            else f"{c}.{a}" for i, a in enumerate("xyz")) + ")"
+
+    def n_FloatCurve(self, nodes, node, fields, out):
+        x = self.let("float", self.get(nodes, node, "f", "Value"))
+        curves = node.get("curves") or [None]
+        f = self.get(nodes, node, "f", "Factor", default=1.0)
+        return "f", f"mix({x}, {self.curve(curves[0], x)}, {f})"
+
+    def n_HueSaturation(self, nodes, node, fields, out):
+        self.need("hsv")
+        c = self.let("vec3", self.get(nodes, node, "c", "Color"))
+        h = self.let("vec3", f"toHSV({c})")
+        get = self.get
+        return "c", f"mix({c}, max(fromHSV(vec3(fract({h}.x + " \
+            f"{get(nodes, node, 'f', 'Hue', default=0.5)} + 0.5), clamp(" \
+            f"{h}.y * {get(nodes, node, 'f', 'Saturation', default=1.0)}, " \
+            f"0.0, 1.0), {h}.z * " \
+            f"{get(nodes, node, 'f', 'Value', default=1.0)})), 0.0), " \
+            f"{get(nodes, node, 'f', 'Fac', 'Factor', default=1.0)})"
+
+    def n_BrightContrast(self, nodes, node, fields, out):
+        k = self.get(nodes, node, "f", "Contrast")
+        return "c", f"max({self.get(nodes, node, 'c', 'Color')} * (1.0 + " \
+            f"{k}) + {self.get(nodes, node, 'f', 'Bright', 'Brightness')}" \
+            f" - {k} * 0.5, 0.0)"
+
+    def n_Gamma(self, nodes, node, fields, out):
+        return "c", f"pow(max({self.get(nodes, node, 'c', 'Color')}, 0.0), " \
+            f"vec3({self.get(nodes, node, 'f', 'Gamma', default=1.0)}))"
+
+    def n_Invert(self, nodes, node, fields, out):
+        c = self.let("vec3", self.get(nodes, node, "c", "Color"))
+        f = self.get(nodes, node, "f", "Fac", "Factor", default=1.0)
+        return "c", f"mix({c}, 1.0 - {c}, {f})"
+
+    def n_RGBToBW(self, nodes, node, fields, out):
+        return "f", self.get(nodes, node, "f", "Color") if not self.linked(
+            nodes, node, "Color") else self.turned(
+                "c", self.get(nodes, node, "c", "Color"), "f")
+
+    def n_Blackbody(self, nodes, node, fields, out):
+        t = self.get(nodes, node, "f", "Temperature", default=1500.0)
+        t = self.let("float", f"clamp({t} / 100.0, 10.0, 200.0)")
+        return "c", f"pow(vec3({t} < 66.0 ? 1.0 : 1.2929 * pow({t} - 60.0, " \
+            f"-0.1332), clamp({t} < 66.0 ? 0.3901 * log({t}) - 0.6318 : " \
+            f"1.1299 * pow({t} - 60.0, -0.0755), 0.0, 1.0), clamp({t} < 20.0" \
+            f" ? 0.0 : {t} < 66.0 ? 0.5432 * log({t} - 10.0) - 1.1963 : 1.0" \
+            ", 0.0, 1.0)), vec3(2.2))"
+
+    def n_CombineColor(self, nodes, node, fields, out):
+        code = "vec3(" + ", ".join(
+            self.get(nodes, node, "f", *names) for names in (
+                ("Red", "R", "H", "X"), ("Green", "G", "S", "Y"),
+                ("Blue", "B", "V", "Z"))) + ")"
+        mode = fields.get("mode", "RGB")
+        if mode != "RGB":
+            self.need("hsv")
+            code = f"from{mode}({code})"
+        return "c", code
+    n_CombineRGB = n_CombineColor
+
+    def n_CombineHSV(self, nodes, node, fields, out):
+        return self.n_CombineColor(nodes, node, {"mode": "HSV"}, out)
+
+    def n_CombineXYZ(self, nodes, node, fields, out):
+        return "v", self.n_CombineColor(nodes, node, {}, out)[1]
+
+    def n_SeparateColor(self, nodes, node, fields, out):
+        i = next((i for i, o in enumerate(node["outputs"])
+                  if o["identifier"] == out["identifier"]), 0)
+        code, mode = self.get(nodes, node, "c", "Color", "Image", "Vector"), \
+            fields.get("mode", "RGB")
+        if mode != "RGB":
+            self.need("hsv")
+            code = f"to{mode}({code})"
+        return "f", f"({code}).{'xyz'[min(i, 2)]}"
+    n_SeparateRGB = n_SeparateXYZ = n_SeparateColor
+
+    def n_SeparateHSV(self, nodes, node, fields, out):
+        return self.n_SeparateColor(nodes, node, {"mode": "HSV"}, out)
+
+    # -- Numbers and vectors -----------------------------------------------
+    def each(self, nodes, node, wanted, kind):
+        """The inputs of a type in their order."""
+        return [self.let("float" if wanted == "f" else "vec3", self.get(
+            nodes, node, wanted, s["identifier"]))
+            for s in node["inputs"] if s.get("type") == kind]
+
+    def n_Math(self, nodes, node, fields, out):
+        values = self.each(nodes, node, "f", 0) + ["0.0"] * 3
+        code = GLSL_MATH.get(fields.get("operation", "ADD"),
+                             "{0}").format(*values)
+        return "f", f"clamp({code}, 0.0, 1.0)" if fields.get(
+            "use_clamp") else code
+
+    def n_VectorMath(self, nodes, node, fields, out):
+        how = fields.get("operation", "ADD")
+        values = self.each(nodes, node, "v", 1) + ["vec3(0)"] * 3
+        scale = self.get(nodes, node, "f", "Scale", default=1.0)
+        code = GLSL_VECTORS.get(how, "{0}").format(*values, s=scale)
+        number = how in ("DOT_PRODUCT", "DISTANCE", "LENGTH")
+        return ("f" if number else "v"), code
+
+    def n_Mapping(self, nodes, node, fields, out):
+        self.need("turn")
+        kind = fields.get("vector_type", "POINT")
+        p = self.get(nodes, node, "v", "Vector")
+        # settings of the node itself before Blender 2.81
+        loc, rot, size = (self.get(nodes, node, "v", n, default=d)
+                          for n, d in (("Location", 0.0), ("Rotation", 0.0),
+                                       ("Scale", 1.0)))
+        if kind == "TEXTURE":
+            return "v", f"uneuler({p} - {loc}, {rot}) / {size}"
+        if kind == "NORMAL":
+            return "v", f"normalize(euler({p} / {size}, {rot}) + 1e-12)"
+        return "v", f"euler({p} * {size}, {rot})" + (
+            f" + {loc}" if kind == "POINT" else "")
+
+    def n_VectorRotate(self, nodes, node, fields, out):
+        self.need("turn")
+        kind = fields.get("rotation_type", "AXIS_ANGLE")
+        p, c = (self.get(nodes, node, "v", n) for n in ("Vector", "Center"))
+        sign = "-" if fields.get("invert") else ""
+        if kind == "EULER_XYZ":
+            r = self.get(nodes, node, "v", "Rotation")
+            return "v", f"{'un' if sign else ''}euler({p} - {c}, {r}) + {c}"
+        axis = {"X_AXIS": "vec3(1, 0, 0)", "Y_AXIS": "vec3(0, 1, 0)",
+                "Z_AXIS": "vec3(0, 0, 1)"}.get(kind) or self.get(
+                    nodes, node, "v", "Axis", default=(0, 0, 1))
+        return "v", f"turn({p} - {c}, {axis}, " \
+            f"{sign}{self.get(nodes, node, 'f', 'Angle')}) + {c}"
+
+    def n_VectorTransform(self, nodes, node, fields, out):
+        return "v", self.get(nodes, node, "v", "Vector")
+
+    def n_MapRange(self, nodes, node, fields, out):
+        if fields.get("data_type") == "FLOAT_VECTOR":
+            t, names = "v", ("Vector", "From_Min_FLOAT3", "From_Max_FLOAT3",
+                             "To_Min_FLOAT3", "To_Max_FLOAT3")
+        else:
+            t, names = "f", ("Value", "From Min", "From Max", "To Min",
+                             "To Max")
+        x, a, b, c, d = (self.get(nodes, node, t, n, default=v)
+                         for n, v in zip(names, (0.0, 0.0, 1.0, 0.0, 1.0)))
+        one = "vec3(1)" if t == "v" else "1.0"
+        w = self.let("vec3" if t == "v" else "float", f"{b} - {a}")
+        k = f"({x} - {a}) / " + (
+            f"({w} + 1e-12)" if t == "v" else f"({w} == 0.0 ? 1e30 : {w})")
+        how = fields.get("interpolation_type", "LINEAR")
+        if how in ("SMOOTHSTEP", "SMOOTHERSTEP"):
+            k = f"smoothstep(0.0, 1.0, {k})"
+        elif how == "STEPPED":
+            n = self.get(nodes, node, "f", "Steps", default=4.0)
+            k = f"floor({k} * ({n} + 1.0)) / max({n}, 1e-6)"
+        if fields.get("clamp") is not False:
+            k = f"clamp({k}, 0.0 * {one}, {one})"
+        return t, f"{c} + ({d} - {c}) * ({k})"
+
+    def n_Clamp(self, nodes, node, fields, out):
+        x, a, b = (self.get(nodes, node, "f", n, default=d) for n, d in (
+            ("Value", 1.0), ("Min", 0.0), ("Max", 1.0)))
+        if fields.get("clamp_type") == "RANGE":
+            return "f", f"clamp({x}, min({a}, {b}), max({a}, {b}))"
+        return "f", f"min(max({x}, {a}), {b})"
+
+
+def _split(M):
+    """Location, rotation matrix and scale of a matrix."""
+    cols = [(M[0][c], M[1][c], M[2][c]) for c in (0, 1, 2)]
+    size = [math.sqrt(_dot(c, c)) for c in cols]
+    if _dot(_cross(cols[0], cols[1]), cols[2]) < 0:
+        size = [-s for s in size]
+    x, y, z = [tuple([v / s for v in c]) if abs(s) > 1e-12 else e
+               for c, s, e in zip(cols, size, (
+                   (1.0, 0.0, 0.0), (0.0, 1.0, 0.0), (0.0, 0.0, 1.0)))]
+    return (M[0][3], M[1][3], M[2][3]), (
+        (x[0], y[0], z[0], 0.0), (x[1], y[1], z[1], 0.0),
+        (x[2], y[2], z[2], 0.0), (0.0, 0.0, 0.0, 1.0)), size
+
+
+def _join(loc, R, scale):
+    return tuple([(R[i][0] * scale[0], R[i][1] * scale[1],
+                   R[i][2] * scale[2], loc[i]) for i in (0, 1, 2)]) + (
+        (0.0, 0.0, 0.0, 1.0),)
+
+
+def _m4_euler(R, mode, near=None):
+    """Angles of a rotation matrix in the order of a mode number, of the two
+    solutions the one that is closest to near."""
+    order = _EULER_AXES.get(mode, "XYZ")
+    i, j, k = ["XYZ".index(a) for a in order]
+    s = 1.0 if order in ("XYZ", "YZX", "ZXY") else -1.0
+    c = math.hypot(R[i][i], R[j][i])
+    if c > 1e-6:
+        a = (math.atan2(s * R[k][j], R[k][k]), math.atan2(-s * R[k][i], c),
+             math.atan2(s * R[j][i], R[i][i]))
+    else:
+        a = (math.atan2(-s * R[j][k], R[j][j]),
+             math.atan2(-s * R[k][i], c), 0.0)
+    b = (a[0] + math.pi, math.pi - a[1], a[2] + math.pi)
+    best = None
+    for angles in (a, b):
+        out = [0.0] * 3
+        for axis, v in zip((i, j, k), angles):
+            want = near[axis] if near else 0.0
+            out[axis] = v - 2 * math.pi * round((v - want) / (2 * math.pi))
+        far = sum([abs(v - w) for v, w in zip(out, near or (0, 0, 0))])
+        if best is None or far < best[0] - 1e-6:
+            best = far, out
+    return best[1]
+
+
+def _m4_quat(R):
+    t = R[0][0] + R[1][1] + R[2][2]
+    if t > 0:
+        s = 2 * math.sqrt(t + 1.0)
+        return (s / 4, (R[2][1] - R[1][2]) / s, (R[0][2] - R[2][0]) / s,
+                (R[1][0] - R[0][1]) / s)
+    i = max((0, 1, 2), key=lambda a: R[a][a])
+    j, k = (i + 1) % 3, (i + 2) % 3
+    s = 2 * math.sqrt(max(1e-18, 1.0 + R[i][i] - R[j][j] - R[k][k]))
+    q = [(R[k][j] - R[j][k]) / s, 0.0, 0.0, 0.0]
+    q[1 + i], q[1 + j], q[1 + k] = s / 4, (R[j][i] + R[i][j]) / s, (
+        R[k][i] + R[i][k]) / s
+    return tuple(q)
+
+
+def _m4_blend(A, B, f):
+    """Between two matrices: location, rotation and scale on their own."""
+    if f >= 1.0:
+        return B
+    if f <= 0.0:
+        return A
+    (la, ra, sa), (lb, rb, sb) = _split(A), _split(B)
+    p, q = _m4_quat(ra), _m4_quat(rb)
+    d = sum([x * y for x, y in zip(p, q)])
+    if d < 0:
+        q, d = tuple([-v for v in q]), -d
+    if d > 0.9999:
+        a, b = 1 - f, f
+    else:
+        t = math.acos(d)
+        a, b = math.sin((1 - f) * t) / math.sin(t), math.sin(
+            f * t) / math.sin(t)
+    return _join([x + (y - x) * f for x, y in zip(la, lb)],
+                 _quat_mat([x * a + y * b for x, y in zip(p, q)]),
+                 [x + (y - x) * f for x, y in zip(sa, sb)])
+
+
+def _facing(line, up):
+    """Rotation whose Y axis is the line and whose X axis looks up."""
+    y = _way(line)
+    if not y:
+        return None
+    x = _way(_sub(up, [_dot(up, y) * c for c in y]))
+    if not x:
+        return None
+    z = _cross(x, y)
+    return tuple([(x[i], y[i], z[i], 0.0) for i in (0, 1, 2)]) + (
+        (0.0, 0.0, 0.0, 1.0),)
+
+
+def _eigen(A):
+    """[(value, vector)] of a symmetric matrix (Jacobi's method)."""
+    size = range(len(A))
+    V = [[float(i == j) for j in size] for i in size]
+    pairs = [(p, q) for p in size for q in size if p < q]
+    for _ in range(20):
+        if sum([abs(A[p][q]) for p, q in pairs]) \
+                <= 1e-15 * sum([abs(A[i][i]) for i in size]):
+            break
+        for p, q in pairs:
+            if A[p][q] == 0.0:
+                continue
+            a = 0.5 * math.atan2(2 * A[p][q], A[q][q] - A[p][p])
+            c, s = math.cos(a), math.sin(a)
+            for M in (A, V):
+                for row in M:
+                    row[p], row[q] = (c * row[p] - s * row[q],
+                                      s * row[p] + c * row[q])
+            for k in size:
+                A[p][k], A[q][k] = (c * A[p][k] - s * A[q][k],
+                                    s * A[p][k] + c * A[q][k])
+    return [(A[i][i], [row[i] for row in V]) for i in size]
+
+
+def _damped(J, e, norm, weights, root_of, limit):
+    """Change of each angle that leads towards the goal e. J: a column for
+    each angle."""
+    step, rows = [0.0] * len(J), list(zip(*J))
+    for square, u in _eigen([[sum(map(operator.mul, a, b)) for b in rows]
+                             for a in rows]):
+        w = math.sqrt(max(0.0, square))
+        if w <= 1e-6:
+            continue
+        v = [sum(map(operator.mul, c, u)) / w for c in J]
+        alpha = sum(map(operator.mul, u, e)) / w
+        N = sum([math.sqrt(_dot(u[k:k + 3], u[k:k + 3]))
+                 for k in range(0, len(u), 3)])
+        M = sum([abs(a) * n for a, n in zip(v, norm)]) / w
+        gamma = limit * min(1.0, N / M) if M else limit
+        most = max([abs(a * alpha) * r for a, r in zip(v, root_of)])
+        damp = gamma / most if gamma < most else 1.0
+        for k, a in enumerate(v):
+            step[k] += 0.8 * min(1.0, damp / weights[k]) * a * alpha
+    step = [a * w for a, w in zip(step, weights)]
+    most = max(map(abs, step))
+    return [a * limit / (limit + most) for a in step] \
+        if most > limit else step
+
+
+def _fix(J, e, norm, k, by):
+    """Take an angle that has reached its limit out of the equations."""
+    for n, v in enumerate(J[k]):
+        e[n] -= v * by
+    J[k], norm[k] = [0.0] * len(e), 0.0
+
+
+def _twist(R):
+    """Angle of the rotation around the bone."""
+    return 2 * math.atan2(R[0][2] - R[2][0], R[0][0] + R[1][1] + R[2][2] + 1)
+
+
+class _Joint:
+    """A bone of an IK chain: which ways it can turn, and how far."""
+
+    def __init__(self, rest, basis, gap, size, fields, stretch):
+        self.rest, self.gap, self.size, self.long = rest, gap, size, size
+        self.free = [i for i in (0, 1, 2)
+                     if not fields.get("lock_ik_" + "xyz"[i])]
+        self.weights = [1.0 - min(0.999, max(0.0, float(fields.get(
+            "ik_stiffness_" + "xyz"[i]) or 0.0))) for i in self.free]
+        self.limits = {}
+        for i in self.free:
+            if fields.get("use_ik_limit_" + "xyz"[i]):
+                low, high = [max(-math.pi, min(math.pi, float(fields.get(
+                    f"ik_{side}_" + "xyz"[i], bound))))
+                    for side, bound in (("min", -math.pi), ("max", math.pi))]
+                if low <= high:
+                    self.limits[i] = low, high
+        pull = float(fields.get("ik_stretch") or 0.0)
+        self.slides = bool(stretch and pull > 0.0 and size > 0.0)
+        if self.slides:
+            self.weights.append(max(0.001, min(1.0, pull * pull)))
+        self.locked, self.held = set(), {}
+        self.kind = len(self.free) if self.free != [0, 2] else "swing"
+        self.angles = {}
+        if self.kind == "swing":
+            basis = _m4_mul(basis, self.around(1, -_twist(basis)))
+        elif self.kind in (1, 2):
+            B = basis
+            if 1 in self.free:
+                self.angles[1] = _twist(basis)
+                B = _m4_mul(basis, self.around(1, -self.angles[1]))
+            for i in self.free:
+                if i != 1:
+                    self.angles[i] = self.angle(
+                        B if self.kind == 2 else basis, i)
+            basis = self.turned(self.angles)
+        self.basis = self.next = basis
+        self.new, self.new_long = dict(self.angles), size
+
+    @staticmethod
+    def around(axis, angle):
+        return _axisangle_mat([float(i == axis) for i in (0, 1, 2)], angle)
+
+    @staticmethod
+    def angle(R, axis):
+        if math.hypot(R[0][0], R[0][1]) > 1e-15:
+            return -math.atan2(R[1][2], R[2][2]) if axis == 0 \
+                else -math.atan2(R[0][1], R[0][0])
+        return -math.atan2(-R[2][1], R[1][1]) if axis == 0 else 0.0
+
+    def turned(self, angles):
+        M = _m4_identity()
+        for i in (0, 2, 1):
+            if i in angles:
+                M = _m4_mul(M, self.around(i, angles[i]))
+        return M
+
+    def axes(self, R):
+        """The axes in the armature, one for each angle."""
+        columns = [tuple([R[r][c] for r in (0, 1, 2)]) for c in (0, 1, 2)]
+        if self.kind != 2:
+            return [columns[i] for i in self.free]
+        s, c = math.sin(self.angles[1]), math.cos(self.angles[1])
+        return [columns[1] if i == 1 else tuple([
+            (c * x + s * z) if i == 0 else (c * z - s * x)
+            for x, z in zip(columns[0], columns[2])]) for i in self.free]
+
+    def move(self, step, total):
+        """Try a step. Returns (number, changes) for each limit it hits."""
+        hits, n = [], len(self.free)
+        if self.slides and n not in self.locked:
+            self.new_long = self.long + step[n] * total
+            if self.new_long < 0.001:
+                self.new_long = 0.001
+                hits.append((n, {n: (0.001 - self.long) / total}))
+        if self.kind in (1, 2):
+            for k, i in enumerate(self.free):
+                if k in self.locked:
+                    continue
+                self.new[i] = self.angles[i] + step[k]
+                if i in self.limits:
+                    a = max(self.limits[i][0], min(
+                        self.limits[i][1], self.new[i]))
+                    if a != self.new[i]:
+                        self.new[i] = a
+                        hits.append((k, {k: a - self.angles[i]}))
+            return hits
+        if not n or len([k for k in self.locked if k < n]) == n:
+            return hits
+        w = [0.0, 0.0, 0.0]
+        for k, i in enumerate(self.free):
+            w[i] = step[k]
+        far = math.sqrt(_dot(w, w))
+        R = _m4_mul(self.basis, _axisangle_mat(w, far)) \
+            if far > 1e-12 else self.basis
+        if self.kind == "swing":
+            R = _m4_mul(R, self.around(1, -_twist(R)))
+        self.next = R
+        if not self.limits:
+            return hits
+        half = 2.0 * (1.0 + R[1][1])
+        half = 1.0 / math.sqrt(half) if half > 1e-12 else 0.0
+        at = {0: R[2][1] * half, 1: _twist(R), 2: -R[0][1] * half}
+        at.update(self.held)
+        if self.kind == "swing" and len(self.limits) == 1:
+            at[0] = at[2] = 0.0  # Blender does not look at the angle here
+        clamped = set()
+        if 1 in self.limits:
+            a = max(self.limits[1][0], min(self.limits[1][1], at[1]))
+            if a != at[1]:
+                at[1] = a
+                clamped.add(1)
+        side = {i: [math.sin(v / 2) for v in self.limits[i]]
+                for i in (0, 2) if i in self.limits}
+        if len(side) == 2:
+            x, z = at[0], at[2]
+            X, Z = [abs(side[i][at[i] > 0]) for i in (0, 2)]
+            if X < 1e-10 or Z < 1e-10:
+                x, z = min(X, abs(x)), min(Z, abs(z))
+            elif (x / X) ** 2 + (z / Z) ** 2 > 1.0:
+                k = 1.0 / math.sqrt((x / X) ** 2 + (z / Z) ** 2)
+                x, z = abs(x) * k, abs(z) * k
+            x, z = [math.copysign(a, at[i]) for a, i in ((x, 0), (z, 2))]
+            if abs(x - at[0]) + abs(z - at[2]) > 1e-15:
+                at[0], at[2] = x, z
+                clamped |= {0, 2}
+        else:
+            for i, (low, high) in side.items():
+                a = max(low, min(high, at[i]))
+                if a != at[i]:
+                    at[i] = a
+                    clamped.add(i)
+        if clamped or self.held:
+            s = math.hypot(at[0], at[2])
+            swing = _axisangle_mat((at[0], 0.0, at[2]), 2 * math.asin(
+                min(1.0, s))) if s > 1e-12 else _m4_identity()
+            self.next = R = swing if self.kind == "swing" else _m4_mul(
+                swing, self.around(1, at[1]))
+        if clamped:
+            D = _m4_mul(_m4_inv(self.basis), R)
+            d = (D[2][1] - D[1][2], D[0][2] - D[2][0], D[1][0] - D[0][1])
+            size = math.sqrt(_dot(d, d))
+            turn = math.acos(max(-1.0, min(1.0, (
+                D[0][0] + D[1][1] + D[2][2] - 1) / 2)))
+            if size > 1e-12:
+                d = [v * turn / size for v in d]
+            by = {k: d[i] for k, i in enumerate(self.free)}
+            self.at = at
+            hits += [(k, by) for k, i in enumerate(self.free)
+                     if i in clamped and k not in self.locked]
+        return hits
+
+    def lock(self, k):
+        """Fix an angle at its limit; returns the numbers of all fixed."""
+        found = [k]
+        if k < len(self.free) and self.kind in (3, "swing"):
+            sides = (1,) if self.free[k] == 1 else (0, 2)
+            found = [n for n, i in enumerate(self.free) if i in sides]
+            self.held.update({i: self.at[i] for i in sides})
+        self.locked.update(found)
+        return found
+
+    def apply(self):
+        self.locked, self.held = set(), {}
+        self.long = self.new_long
+        if self.kind in (1, 2):
+            self.angles = dict(self.new)
+            self.next = self.turned(self.angles)
+        self.basis = self.next
+
+
+def _way(v):
+    """Direction of a vector, None if it has none."""
+    return _unit(v, None)
+
+
+def _m4_turn(a, b, around=(1.0, 0.0, 0.0)):
+    """Shortest rotation from one direction to another."""
+    a, b = _way(a), _way(b)
+    if a is None or b is None:
+        return _m4_identity()
+    axis, c = _cross(a, b), max(-1.0, min(1.0, _dot(a, b)))
+    if _dot(axis, axis) < 1e-18:
+        return _m4_identity() if c > 0 else _axisangle_mat(around, math.pi)
+    return _axisangle_mat(axis, math.acos(c))
+
+
+def _turned(M, R):
+    """Rotate a matrix around its own location."""
+    p = (M[0][3], M[1][3], M[2][3])
+    return _m4_mul(_m4_move(p), _m4_mul(R, _m4_mul(
+        _m4_move((-p[0], -p[1], -p[2])), M)))
+
+
+class _Formula:
+    """Expressions of drivers: numbers, names, calculations and the usual
+    functions. Other code from a file is never run."""
+
+    OPS = {"Add": lambda a, b: a + b, "Sub": lambda a, b: a - b,
+           "Mult": lambda a, b: a * b, "Div": lambda a, b: a / b,
+           "Mod": lambda a, b: a % b, "FloorDiv": lambda a, b: a // b,
+           "Pow": lambda a, b: float(a) ** float(b),
+           "Eq": lambda a, b: a == b, "NotEq": lambda a, b: a != b,
+           "Lt": lambda a, b: a < b, "LtE": lambda a, b: a <= b,
+           "Gt": lambda a, b: a > b, "GtE": lambda a, b: a >= b}
+    FUNCTIONS = {**{n: getattr(math, n) for n in (
+        "acos", "asin", "atan", "atan2", "ceil", "cos", "degrees", "exp",
+        "fabs", "floor", "fmod", "hypot", "log", "log10", "radians", "sin",
+        "sqrt", "tan", "tanh", "sinh", "cosh", "trunc")},
+        "abs": abs, "min": min, "max": max, "round": round, "int": int,
+        "float": float, "bool": bool, "pow": lambda a, b: float(a) ** float(b),
+        "clamp": lambda v, a=0.0, b=1.0: max(a, min(b, v)),
+        "lerp": lambda a, b, t: a + (b - a) * t,
+        "smoothstep": lambda a, b, v: (lambda t: t * t * (3 - 2 * t))(
+            max(0.0, min(1.0, (v - a) / (b - a)))) if a != b else 0.0}
+    CONSTANTS = {"pi": math.pi, "e": math.e, "tau": math.tau}
+    _known = {}
+
+    @classmethod
+    def value(cls, text, names):
+        if text not in cls._known:
+            if len(cls._known) > 5000:
+                cls._known.clear()
+            cls._known[text] = ast.parse(text.strip() or "0", mode="eval").body
+        return float(cls._of(cls._known[text], names))
+
+    @classmethod
+    def _of(cls, node, names):
+        def of(n):
+            return cls._of(n, names)
+        kind = type(node).__name__
+        if kind == "Constant" and isinstance(node.value, (int, float)):
+            return float(node.value)
+        if kind == "Name":
+            return names[node.id] if node.id in names \
+                else cls.CONSTANTS[node.id]
+        if kind == "BinOp":
+            return cls.OPS[type(node.op).__name__](of(node.left),
+                                                   of(node.right))
+        if kind == "UnaryOp":
+            v = of(node.operand)
+            return {"USub": lambda: -v, "UAdd": lambda: v,
+                    "Not": lambda: not v}[type(node.op).__name__]()
+        if kind == "BoolOp":
+            v = 0.0
+            for n in node.values:
+                v = of(n)
+                if bool(v) == (type(node.op).__name__ == "Or"):
+                    break
+            return v
+        if kind == "Compare":
+            a = of(node.left)
+            for op, n in zip(node.ops, node.comparators):
+                b = of(n)
+                if not cls.OPS[type(op).__name__](a, b):
+                    return False
+                a = b
+            return True
+        if kind == "IfExp":
+            return of(node.body) if of(node.test) else of(node.orelse)
+        if kind in ("Tuple", "List"):
+            return [of(n) for n in node.elts]
+        if kind == "Call" and not node.keywords:
+            name = getattr(node.func, "id", None) or (
+                node.func.attr if getattr(getattr(
+                    node.func, "value", None), "id", "") == "math" else None)
+            return cls.FUNCTIONS[name](*map(of, node.args))
+        if kind == "Attribute" and getattr(node.value, "id", "") == "math":
+            return cls.CONSTANTS[node.attr]
+        raise ValueError(kind)
+
+
+def _tidy_path(path):
+    """Data path with one kind of quotes and without the number at its end."""
+    path = re.sub(r"\['((?:[^'\\]|\\.)*)'\]", r'["\1"]', path or "")
+    m = re.match(r"(.*\S)\[(\d+)\]$", path)
+    if m:
+        return m.group(1), int(m.group(2))
+    m = re.match(r"(.*(?:location|scale|rotation_euler))\.([xyz])$", path)
+    if m:
+        return m.group(1), "xyz".index(m.group(2))
+    return path, 0
+
+
+_BONE_PATH = re.compile(r'pose\.bones\["((?:[^"\\]|\\.)*)"\](.*)$')
+_KEY_PATH = re.compile(r'key_blocks\["((?:[^"\\]|\\.)*)"\]\.value$')
+_PROP_PATH = re.compile(r'\["((?:[^"\\]|\\.)*)"\]$')
+_CON_PATH = re.compile(r'\.?constraints\["((?:[^"\\]|\\.)*)"\]\.(\w+)$')
+
+
+def _plain(text):
+    return re.sub(r"\\(.)", r"\1", text)
+
+
+def _quoted(name):
+    return name.replace("\\", "\\\\").replace('"', '\\"')
+
+
+class _Motion:
+    """Where everything is at a frame and with changed sliders. Properties
+    are (kind of owner, name, path, number); a change goes before a driver,
+    a driver before an animation, all of them before the saved value."""
+
+    CHANNELS = {"location": ("loc", (0.0, 0.0, 0.0)),
+                "scale": ("size", (1.0, 1.0, 1.0)),
+                "rotation_euler": ("eul", (0.0, 0.0, 0.0)),
+                "rotation_quaternion": ("quat", (1.0, 0.0, 0.0, 0.0))}
+    OBJECT_CHANNELS = {"location": ("loc", (0.0, 0.0, 0.0)),
+                       "scale": ("scale", (1.0, 1.0, 1.0)),
+                       "rotation_euler": ("rot", (0.0, 0.0, 0.0)),
+                       "rotation_quaternion": ("quat", (1.0, 0.0, 0.0, 0.0)),
+                       "delta_location": ("dloc", (0.0, 0.0, 0.0)),
+                       "delta_rotation_euler": ("drot", (0.0, 0.0, 0.0)),
+                       "delta_scale": ("dsize", (1.0, 1.0, 1.0))}
+
+    def __init__(self, preview, frame=None, changes=None):
+        self.p, self.frame, self.changes = preview, frame, changes or {}
+        self.saved = frame is None and not self.changes
+        self.values, self.busy = {}, set()
+        self.worlds, self.bones, self.chains = {}, {}, {}
+        # paths that may differ from the saved value
+        self.touched = set()
+        if not self.saved:
+            self.touched.update([k[:3] for k in preview.drivers],
+                                [k[:3] for k in self.changes])
+
+    # -- Properties ------------------------------------------------------
+    def read(self, kind, name, path, index=0):
+        key = (kind, name, path, index)
+        if key in self.values:
+            return self.values[key]
+        if key in self.changes:
+            value = self.changes[key]
+        else:
+            value = self.p.stored(*key)
+            self.values[key] = value  # guards against circles
+            if self.frame is not None:
+                keys = (self.p.channels(kind, name).get(path) or {}).get(index)
+                if keys:
+                    value = _eval_fcurve_keys(keys, self.frame)
+            driver = None if self.saved else self.p.drivers.get(key)
+            if driver:
+                # as saved, unless something changes the driver
+                found, before = self.driven(driver), self.p.base.driven(driver)
+                if found is not None and (
+                        before is None or abs(found - before) > 1e-7):
+                    value = found
+        self.values[key] = value
+        return value
+
+    def channel(self, kind, name, path, saved):
+        if (kind, name, path) not in self.touched and (
+                self.frame is None
+                or path not in self.p.channels(kind, name)):
+            return saved
+        out = []
+        for i, v in enumerate(saved):
+            found = self.read(kind, name, path, i)
+            out.append(v if found is None else float(found))
+        return out
+
+    def driven(self, driver):
+        """Value of a driver, None if it cannot be calculated."""
+        key = "driver", id(driver)
+        if key in self.values:
+            return self.values[key]
+        self.values[key] = None
+        names, value = {"frame": self.now()}, None
+        try:
+            for var in driver["variables"]:
+                names[var["name"]] = float(self.variable(var))
+            kind = driver["type_int"]
+            inputs = [names[v["name"]] for v in driver["variables"]]
+            if kind == 1:
+                value = _Formula.value(driver["expression"], names)
+            elif inputs:
+                value = {0: sum(inputs) / len(inputs), 2: sum(inputs),
+                         3: min(inputs), 4: max(inputs)}.get(kind)
+            curve = driver["curve"]
+            if curve.get("mute"):
+                value = None
+            elif value is not None:
+                value = self.mapped(curve, value)
+        except (ValueError, KeyError, TypeError, SyntaxError, IndexError,
+                ArithmeticError, RecursionError, AttributeError):
+            value = None
+            self.p.note("some drivers", driver["rna_path"][:60])
+        self.values[key] = value if value is not None and math.isfinite(
+            value) else None
+        return self.values[key]
+
+    @staticmethod
+    def mapped(curve, value):
+        """The curve of a driver changes its result."""
+        keys = curve.get("keys")
+        if keys:
+            first, last = keys[0], keys[-1]
+            if curve.get("linear_extend") and len(keys) > 1 and not (
+                    first["frame"] <= value <= last["frame"]):
+                a, b = (first, keys[1]) if value < first["frame"] else (
+                    last, keys[-2])
+                handle = a.get("hl" if value < first["frame"] else "hr")
+                if a.get("ipo") == 2 and handle and abs(
+                        handle[0] - a["frame"]) > 1e-9:
+                    slope = (handle[1] - a["value"]) / (
+                        handle[0] - a["frame"])
+                else:
+                    slope = (b["value"] - a["value"]) / (
+                        (b["frame"] - a["frame"]) or 1.0)
+                value = a["value"] + slope * (value - a["frame"])
+            else:
+                value = _eval_fcurve_keys(keys, value)
+        for mod in curve.get("modifiers") or ():
+            if mod[0] == "GENERATOR" and len(mod) > 2 and not keys:
+                value = sum([c * value ** i for i, c in enumerate(mod[2])])
+        return value
+
+    def now(self):
+        return float(self.p.now if self.frame is None else self.frame)
+
+    def variable(self, var):
+        """Value of an input of a driver."""
+        targets, kind = var["targets"], var["type_int"]
+        if kind in (0, 4):
+            if kind == 4 or not targets:
+                if (targets[0]["data_path"] if targets else "").startswith(
+                        "frame_current"):
+                    return self.now()
+                raise ValueError("no target")
+            key = self.p.property_of(targets[0])
+            value = self.read(*key) if key else None
+            if key and value is None and (
+                    key[0], key[2]) == ("SCENE", "frame_current"):
+                return self.now()
+            if value is None:
+                raise ValueError("unknown property")
+            return value
+        if kind == 3:
+            t = targets[0]
+            return self.transform(t["id_name"], t["pchan_name"],
+                                  t["transChan"], t["flag"],
+                                  t["rotation_mode"])
+        a, b = [self.target_matrix(t["id_name"], t["pchan_name"],
+                                   t["flag"]) for t in targets[:2]]
+        if kind == 2:
+            return math.dist(*[[M[i][3] for i in (0, 1, 2)] for M in (a, b)])
+        p, q = _m4_quat(_split(a)[1]), _m4_quat(_split(b)[1])
+        return 2 * math.acos(min(1.0, abs(sum(
+            [x * y for x, y in zip(p, q)]))))
+
+    def target_matrix(self, name, bone, flag):
+        """Matrix that a driver sees: in the world, or in local space with
+        or without constraints."""
+        info = self.p.objects[name]
+        if bone and bone in self.p.bone_table(name):
+            if not flag & 4:
+                return _m4_mul(self.world(name), self.bone(name, bone))
+            if flag & 8:
+                return self.local_of(name, bone, self.bone(name, bone))
+            return self.basis(name, bone)
+        if not flag & 4:
+            return self.world(name)
+        if flag & 8 and info.get("constraints"):
+            return _m4_mul(_m4_inv(self.parent_of(info)), self.world(name))
+        return self.local(info)
+
+    def transform(self, name, bone, channel, flag, mode):
+        info = self.p.objects[name]
+        entry = (info.get("pose") or {}).get(bone) if bone else None
+        own = int_val((entry or info).get("rotmode"), 1)
+        M = self.target_matrix(name, bone, flag)
+        loc, R, scale = _split(M)
+        if channel < 3:
+            return loc[channel]
+        if 6 <= channel <= 9:
+            if channel == 9:
+                return abs(scale[0] * scale[1] * scale[2]) ** (1 / 3)
+            return abs(scale[channel - 6])
+        axis = 0 if channel == 10 else channel - 2  # W, X, Y, Z
+        if mode in (7, 8, 9, 10):
+            q = _m4_quat(R)
+            if mode == 7:
+                return q[axis]
+            twist = mode - 7
+            angle = 2 * math.atan2(q[twist], q[0])
+            if axis in (0, twist):
+                return angle
+            n = math.hypot(q[0], q[twist]) or 1.0
+            back = _quat_mat([q[0] / n if i == 0 else (
+                -q[i] / n if i == twist else 0.0) for i in range(4)])
+            s = _m4_quat(_m4_mul(R, back))
+            return 2 * math.asin(max(-1.0, min(1.0, s[axis])))
+        if axis == 0:
+            return 0.0
+        near = None
+        if mode == 0:
+            mode = own if own > 0 else 1
+            if own > 0 and flag & 4:
+                near = self.channel(
+                    "OBJECT", name, f'pose.bones["{_quoted(bone)}"].'
+                    "rotation_euler", entry.get("eul") or (0, 0, 0)
+                ) if entry else self.channel(
+                    "OBJECT", name, "rotation_euler", _v3(
+                        info.get("rot"), (0, 0, 0)))
+        return _m4_euler(R, mode, near)[axis - 1]
+
+    # -- Objects ---------------------------------------------------------
+    def local(self, info):
+        def value(path):
+            key, default = self.OBJECT_CHANNELS[path]
+            saved = info.get(key) or default
+            if len(default) == 3:
+                saved = _v3(saved, default)
+            return self.channel("OBJECT", info["name"], path, saved)
+        mode = int_val(info.get("rotmode"), 1)
+        euler, quat, angle = (0, 0, 0), (1, 0, 0, 0), (0, 0, 1, 0)
+        if mode > 0:
+            euler = [a + b for a, b in zip(value("rotation_euler"), value(
+                "delta_rotation_euler"))]
+        elif mode == 0:
+            quat = value("rotation_quaternion")
+        else:
+            angle = self.channel(
+                "OBJECT", info["name"], "rotation_axis_angle",
+                [info.get("rot_angle") or 0.0,
+                 *_v3(info.get("rot_axis"), (0, 1, 0))])
+        R = _m4_rotation(mode, euler, quat, angle[1:], angle[0])
+        if mode <= 0 and ("OBJECT", info["name"],
+                          "rotation_euler") in self.touched:
+            R = _m4_mul(R, _m4_rotation(1, self.extra_turn(
+                info["name"], "rotation_euler"), None, None, 0))
+        M = _m4_mul(_m4_move([a + b for a, b in zip(
+            value("location"), value("delta_location"))]), R)
+        return _m4_scaled(M, [a * b for a, b in zip(
+            value("scale"), value("delta_scale"))])
+
+    def extra_turn(self, name, path):
+        """Rotation by a slider of something that has no angles itself."""
+        return [self.changes.get(("OBJECT", name, path, i), 0.0)
+                for i in (0, 1, 2)]
+
+    def parent_of(self, info, depth=0):
+        """Matrix that the local matrix of an object is multiplied with."""
+        parent = info.get("parent_name")
+        if parent not in self.p.objects:
+            return _m4_identity()
+        P = self.world(parent, depth + 1)
+        kind = int_val(info.get("parent_type"))
+        if kind == 7:
+            P = _m4_mul(P, self.bone_tail(parent, info.get("parent_bone")))
+        elif kind in (5, 6):
+            P = _m4_mul(P, self.p._on_vertices(parent, (
+                info.get("parent_vertices") or ())[:1 if kind == 5 else 3]))
+        return _m4_mul(P, _m4_dna(info.get("parentinv")) or _m4_identity())
+
+    def world(self, name, depth=0):
+        """World matrix of an object."""
+        info = self.p.objects.get(name)
+        if info is None or depth > 100:
+            return _m4_identity()
+        if name in self.worlds:
+            return self.worlds[name]
+        if self.frame is not None and not self.p._moves(name) \
+                and not self.changes:
+            return self.p.base.world(name)
+        P = self.parent_of(info, depth) if info.get(
+            "parent_name") else None
+        M = self.local(info)
+        if P is not None:
+            M = _m4_mul(P, M)
+        self.worlds[name] = M  # guards against circles
+        for con in info.get("constraints") or ():
+            M = self.constrained(con, M, name, None)
+        self.worlds[name] = M
+        return M
+
+    def hidden(self, name):
+        return ("OBJECT", name, "hide_viewport", 0) in self.p.drivers and \
+            bool(self.read("OBJECT", name, "hide_viewport"))
+
+    # -- Bones -----------------------------------------------------------
+    def bone_tail(self, name, bone):
+        """Where an object hangs that has a bone as its parent."""
+        item = self.p.bone_table(name).get(bone)
+        if item is None:
+            return _m4_identity()
+        P = self.bone(name, bone)
+        if item["flag"] & 8388608:  # relative to the rest position
+            return _m4_mul(P, _m4_inv(self.p._rest(item)))
+        return _m4_mul(P, _m4_move(
+            (0.0, math.dist(item["head"], item["tail"]), 0.0)))
+
+    def basis(self, rig, bone):
+        """Matrix of the channels of a bone, without constraints."""
+        entry = (self.p.objects[rig].get("pose") or {}).get(bone) or {}
+        first = f'pose.bones["{_quoted(bone)}"].'
+
+        def value(path):
+            key, default = self.CHANNELS[path]
+            return self.channel("OBJECT", rig, first + path,
+                                entry.get(key) or default)
+        mode = int_val(entry.get("rotmode"))
+        euler, quat, angle = (0, 0, 0), (1, 0, 0, 0), (0, 0, 1, 0)
+        if mode > 0:
+            euler = value("rotation_euler")
+        elif mode == 0:
+            quat = value("rotation_quaternion")
+        else:
+            angle = self.channel("OBJECT", rig, first + "rotation_axis_angle",
+                                 [entry.get("rotangle") or 0.0,
+                                  *(entry.get("rotaxis") or (0, 1, 0))])
+        R = _m4_rotation(mode, euler, quat, angle[1:], angle[0])
+        if mode <= 0 and ("OBJECT", rig,
+                          first + "rotation_euler") in self.touched:
+            R = _m4_mul(R, _m4_rotation(1, self.extra_turn(
+                rig, first + "rotation_euler"), None, None, 0))
+        return _m4_scaled(_m4_mul(_m4_move(value("location")), R),
+                          value("scale"))
+
+    def _frame_of(self, rig, bone, parent=None):
+        """Matrix of a bone without own movement: (place, rotation)."""
+        item = self.p.bone_table(rig)[bone]
+        rest, up = self.p._rest(item), item.get("parent")
+        if up not in self.p.bone_table(rig):
+            return rest, rest
+        up_rest = self.p._rest(self.p.bone_table(rig)[up])
+        P = parent or self.bone(rig, up)
+        offset = _m4_mul(_m4_inv(up_rest), rest)
+        full, turn = _m4_mul(P, offset), P
+        fields = self.p.fields_of(item)
+        keep = fields.get("inherit_scale", "FULL")
+        if keep in ("NONE", "NONE_LEGACY", "AVERAGE") or \
+                fields.get("use_inherit_rotation") is False:
+            _loc, R, size = _split(P)
+            if fields.get("use_inherit_rotation") is False:
+                R = up_rest
+            if keep in ("NONE", "NONE_LEGACY"):
+                size = (1.0, 1.0, 1.0)
+            elif keep == "AVERAGE":
+                size = [abs(size[0] * size[1] * size[2]) ** (1 / 3)] * 3
+            turn = _join((0.0, 0.0, 0.0), R, size)
+            return full, _m4_mul(turn, offset)
+        return full, full
+
+    def posed(self, rig, bone, parent=None):
+        """Matrix of a bone with its channels and constraints, but not as a
+        part of an IK chain."""
+        place, turn = self._frame_of(rig, bone, parent)
+        B = self.basis(rig, bone)
+        M = _m4_mul(turn, B)
+        move = (B[0][3], B[1][3], B[2][3])
+        if self.p.fields_of(self.p.bone_table(rig)[bone]).get(
+                "use_local_location") is False:
+            up = self.p.bone_table(rig)[bone].get("parent")
+            back = self.p._rest(self.p.bone_table(rig)[bone])
+            if up in self.p.bone_table(rig):
+                back = _m4_mul(_m4_inv(self.p._rest(
+                    self.p.bone_table(rig)[up])), back)
+            move = _m4_apply(_m4_inv(_split(back)[1]), move)
+        at = _m4_apply(place, move)
+        M = tuple([M[i][:3] + (at[i],) for i in (0, 1, 2)]) + (M[3],)
+        entry = (self.p.objects[rig].get("pose") or {}).get(bone) or {}
+        for con in entry.get("constraints") or ():
+            if con.get("bpy_type") != "IK":
+                M = self.constrained(con, M, rig, bone, place)
+        return M
+
+    def raw(self, rig, bone):
+        key = rig, bone
+        if key not in self.chains:
+            chain = self.p.chain_of(rig).get(bone)
+            if chain:
+                self.chains[key] = None
+                for name, M in self.reach(rig, *chain).items():
+                    if self.p.chain_of(rig).get(name) is chain:
+                        self.chains[rig, name] = M
+            if self.chains.get(key) is None:
+                self.chains[key] = self.posed(rig, bone)
+        return self.chains[key]
+
+    def bone(self, rig, bone):
+        """Matrix of a posed bone in the space of the armature."""
+        key = rig, bone
+        if key in self.bones:
+            return self.bones[key]
+        info = self.p.objects[rig]
+        item, saved = self.p.bone_table(rig)[bone], self.p.saved_bone(
+            rig, bone)
+        if self.p.at_rest(info):
+            M = self.p._rest(item)
+        elif self.saved and saved:
+            M = saved
+        elif key in self.busy:
+            return saved or self.p._rest(item)
+        else:
+            self.busy.add(key)
+            try:
+                M = self.raw(rig, bone)
+                if not self.saved and saved:
+                    M = _m4_mul(M, self.p.correction(rig, bone))
+            finally:
+                self.busy.discard(key)
+        self.bones[key] = M
+        return M
+
+    def local_of(self, rig, bone, M):
+        return _m4_mul(_m4_inv(self._frame_of(rig, bone)[0]), M)
+
+    def reach(self, rig, owner, con, names):
+        """Bones of an IK chain, tip first in names: {name: matrix}."""
+        mats, parent = {}, None
+        for name in names[::-1]:
+            mats[name] = parent = self.posed(rig, name, parent)
+        fields = self.p.fields_of(con)
+        influence = self.influence(con, rig, owner)
+        target = self.goal(fields, "target", "subtarget")
+        if target is None or influence <= 0 or fields.get("mute"):
+            return mats
+        back = _m4_inv(self.world(rig))
+        goal = _m4_mul(back, target)
+        order, table = names[::-1], self.p.bone_table(rig)
+        points = [tuple([mats[n][i][3] for i in (0, 1, 2)]) for n in order]
+        tip = table[order[-1]]
+        points.append(_m4_apply(mats[order[-1]], (
+            0.0, math.dist(tip["head"], tip["tail"]), 0.0)))
+        pole = self.goal(fields, "pole_target", "pole_subtarget")
+        # with a pole the result is mixed, without one the goal
+        end = [goal[i][3] for i in (0, 1, 2)]
+        if pole is None:
+            end = [a + (b - a) * influence for a, b in zip(points[-1], end)]
+        hold = None
+        if fields.get("use_rotation") and len(order) > 1:
+            hold = _split(goal)[1]
+            if pole is None:
+                hold = _m4_blend(
+                    _split(mats[order[-1]])[1], hold, influence)
+        turns = [_split(mats[n])[1] for n in order]
+        root, first = points[0], _m4_identity()
+        if pole is not None:
+            # the X axis of the first bone, moved by the pole angle, looks
+            # to the pole when the solver starts
+            a = float(fields.get("pole_angle") or 0.0)
+            look = _m4_mul(back, pole)
+            look = _sub([look[i][3] for i in (0, 1, 2)], root)
+            side = [turns[0][i][0] * math.cos(a) + turns[0][i][2]
+                    * math.sin(a) for i in (0, 1, 2)]
+            F = _facing(_sub(points[-1], root), side)
+            G = _facing(_sub(end, root), look)
+            if F and G:
+                first = _m4_mul(G, _m4_inv(F))
+        pose = self.p.objects[rig].get("pose") or {}
+        joints, above = [], None
+        for i, name in enumerate(order):
+            item, up = table[name], table[order[i - 1]] if i else table.get(
+                table[name].get("parent"))
+            rest = _split(self.p._rest(item))[1]
+            if up:
+                rest = _m4_mul(_m4_inv(_split(self.p._rest(up))[1]), rest)
+            if above is None and up:
+                above = _split(self.raw(rig, up["name"]))[1]
+            R = above or _m4_identity()
+            if i:  # the way from the end of the last bone
+                gap = _m4_apply(_m4_inv(R), _sub(points[i], _m4_apply(
+                    mats[order[i - 1]], (0.0, math.dist(
+                        up["head"], up["tail"]), 0.0))))
+            else:
+                gap, base = (0.0, 0.0, 0.0), _m4_mul(first, R)
+            size = math.dist(item["head"], item["tail"]) * math.sqrt(
+                sum([mats[name][k][1] ** 2 for k in (0, 1, 2)]))
+            joints.append(_Joint(
+                rest, _m4_mul(_m4_inv(_m4_mul(R, rest)), turns[i]), gap,
+                size, dict((pose.get(name) or {}).get("fields") or ()),
+                fields.get("use_stretch", True)))
+            above = turns[i]
+        new, now = self.bent(joints, base, root, tuple(end), hold)
+        out = {}
+        for i, name in enumerate(order):
+            M = _m4_mul(_m4_mul(now[i], _m4_inv(turns[i])), mats[name])
+            k = joints[i].long / joints[i].size if joints[i].slides else 1.0
+            out[name] = tuple([tuple([v * k for v in M[r][:3]]) + (new[i][r],)
+                               for r in (0, 1, 2)]) + (M[3],)
+        if pole is not None and influence < 1.0:
+            before = after = done = None
+            for name in order:
+                a, b = mats[name], out[name]
+                if done is None:
+                    c = _m4_blend(a, b, influence)
+                else:
+                    c = _m4_mul(done, _m4_blend(
+                        _m4_mul(_m4_inv(before), a),
+                        _m4_mul(_m4_inv(after), b), influence))
+                before, after, done = a, b, c
+                out[name] = c
+        return out
+
+    @staticmethod
+    def bent(joints, base, root, goal, hold=None):
+        """Places and rotations of the bones of a chain with its end moved
+        to the goal, with the steps of Blender's solver ("selectively damped
+        least squares"): between several poses that reach the goal, it is
+        the way there that decides. hold = rotation that the last bone must
+        get."""
+        limit = math.pi / 4
+        total = sum([j.size + math.sqrt(_dot(j.gap, j.gap))
+                     for j in joints]) or 1.0
+        clamp = 1.0 / (2 * sum([1 + j.slides for j in joints]))
+        want = [tuple([hold[r][c] for r in (0, 1, 2)])
+                for c in (0, 1, 2)] if hold else ()
+        change = 1.0
+        for count in range(501):
+            R, at, new, turns = base, root, [], []
+            for j in joints:
+                at = tuple([a + b for a, b in zip(at, _m4_apply(R, j.gap))])
+                R = _m4_mul(_m4_mul(R, j.rest), j.basis)
+                new.append(at)
+                turns.append(R)
+                at = tuple([at[r] + R[r][1] * j.long for r in (0, 1, 2)])
+            if count == 500 or count > 11 and change < 1e-3:
+                break
+            e = [v / total for v in _sub(goal, at)]
+            far = math.sqrt(_dot(e, e))
+            if far > clamp:
+                e = [v * clamp / far for v in e]
+            if hold:
+                turn = [_cross([R[r][c] for r in (0, 1, 2)], want[c])
+                        for c in (0, 1, 2)]
+                e += [0.5 * sum(v) for v in zip(*turn)]
+            J, weights, first = [], [], []
+            for j, R, q in zip(joints, turns, new):
+                first.append(len(J))
+                arm = [v / total for v in _sub(at, q)]
+                for axis in j.axes(R):
+                    J.append(list(_cross(axis, arm)) + list(axis if hold
+                                                            else ()))
+                if j.slides:
+                    J.append([R[r][1] for r in (0, 1, 2)] + [0.0] * (
+                        3 if hold else 0))
+                weights += j.weights
+            root_of = [math.sqrt(w) for w in weights]
+            J = [[v * w for v in c] for c, w in zip(J, root_of)]
+            norm = [sum([math.sqrt(_dot(c[k:k + 3], c[k:k + 3]))
+                         for k in range(0, len(c), 3)]) for c in J]
+            change = 0.0
+            while J:
+                step = _damped(J, e, norm, weights, root_of, limit)
+                # limits: the angles that hit one are fixed, one by one
+                least, chosen, fixed = 1e10, None, False
+                for j, k in zip(joints, first):
+                    for i, d in j.move(step[k:k + len(j.weights)], total):
+                        if abs(d[i]) < 1e-10 or abs(d[i]) < least:
+                            if abs(d[i]) >= 1e-10:
+                                least, chosen = abs(d[i]), (j, k, i, d)
+                                continue
+                            fixed = True
+                            for n in j.lock(i):
+                                _fix(J, e, norm, k + n, d[n])
+                if chosen:
+                    j, k, i, d = chosen
+                    for n in j.lock(i):
+                        _fix(J, e, norm, k + n, d[n])
+                    change = max(change, least)
+                elif not fixed:
+                    break
+            if not J:
+                break
+            for j, k in zip(joints, first):
+                j.apply()
+                for i in range(len(j.weights)):
+                    change = max(change, abs(step[k + i]) * (
+                        100.0 if j.slides and i == len(j.weights) - 1
+                        else 1.0))
+        return new, turns
+
+    # -- Constraints -----------------------------------------------------
+    def influence(self, con, name, bone):
+        fields = self.p.fields_of(con)
+        first = f'pose.bones["{_quoted(bone)}"].' if bone else ""
+        path = f'{first}constraints["{_quoted(con["name"])}"].'
+        for prop in ("mute", "enabled"):
+            if ("OBJECT", name, path + prop) in self.touched:
+                off = self.read("OBJECT", name, path + prop)
+                if off is not None and bool(off) == (prop == "mute"):
+                    return 0.0
+            elif fields.get(prop) is (prop == "mute"):
+                return 0.0
+        value = self.channel("OBJECT", name, path + "influence",
+                             [fields.get("influence", 1.0)])[0]
+        return max(0.0, min(1.0, float(value)))
+
+    def goal(self, fields, target, subtarget, head_tail=0.0):
+        """World matrix of the target of a constraint."""
+        name = getattr(fields.get(target), "name", None)
+        if name not in self.p.objects:
+            return None
+        M, bone = self.world(name), fields.get(subtarget)
+        table = self.p.bone_table(name)
+        if bone and bone in table:
+            M = _m4_mul(M, self.bone(name, bone))
+            if head_tail:
+                item = table[bone]
+                M = _m4_mul(M, _m4_move((0.0, head_tail * math.dist(
+                    item["head"], item["tail"]), 0.0)))
+        return M
+
+    def base_of(self, space, name, bone, place, fields, owner=None):
+        """Matrix that leads from a space of a constraint to the world."""
+        info = self.p.objects[name]
+        if space == "CUSTOM":
+            return self.goal(fields, "space_object",
+                             "space_subtarget") or _m4_identity()
+        if not bone:
+            return self.parent_of(info) if space.startswith("LOCAL") \
+                else _m4_identity()
+        if space == "WORLD":
+            return _m4_identity()
+        W = self.world(name)
+        if space == "LOCAL_WITH_PARENT":
+            return _m4_mul(W, self.p._rest(self.p.bone_table(name)[bone]))
+        if space.startswith("LOCAL"):
+            return _m4_mul(W, place or self._frame_of(name, bone)[0])
+        return W
+
+    def constrained(self, con, M, name, bone, place=None):
+        """Matrix of an object, or of a bone in its armature, after a
+        constraint."""
+        kind, fields = con.get("bpy_type"), self.p.fields_of(con)
+        step = getattr(self, "_c_" + str(kind).lower(), None)
+        if step is None:
+            self.p.note(str(kind).replace("_", " ").capitalize()
+                        + " constraints", name)
+            return M
+        influence = self.influence(con, name, bone)
+        if influence <= 0:
+            return M
+        W = self.world(name) if bone else _m4_identity()
+        own = fields.get("owner_space", "WORLD")
+        if kind == "ACTION":
+            own = "LOCAL"
+        base = self.base_of(own, name, bone, place, fields)
+        A = _m4_mul(_m4_inv(base), _m4_mul(W, M))
+        T = None
+        if "target" in fields:
+            T = self.goal(fields, "target", "subtarget",
+                          float(fields.get("head_tail") or 0.0))
+            tname, tbone = fields["target"], fields.get("subtarget")
+            tname = getattr(tname, "name", None)
+            if T is not None:
+                if tbone not in self.p.bone_table(tname):
+                    tbone = None
+                space = fields.get("target_space", "WORLD")
+                T = _m4_mul(_m4_inv(self.base_of(
+                    space, tname, tbone, None, fields)), T)
+                if space == "LOCAL_OWNER_ORIENT" and tbone and bone:
+                    D = _split(_m4_mul(_m4_inv(self.p._rest(
+                        self.p.bone_table(tname)[tbone])), self.p._rest(
+                            self.p.bone_table(name)[bone])))[1]
+                    turn = _m4_mul(_m4_inv(D), _m4_mul(_split(T)[1], D))
+                    T = _m4_mul(_m4_inv(D), _m4_mul(T, D))
+                    T = _join(_split(T)[0], turn, _split(T)[2])
+        if T is None and kind not in (
+                "LIMIT_LOCATION", "LIMIT_ROTATION", "LIMIT_SCALE",
+                "ARMATURE", "ACTION"):
+            return M
+        B = step(fields, A, T, con, name, bone)
+        if B is None:
+            return M
+        out = _m4_mul(base, B)
+        if influence < 1.0:
+            out = _m4_blend(_m4_mul(W, M), out, influence)
+        return _m4_mul(_m4_inv(W), out)
+
+    @staticmethod
+    def _order(fields, key="euler_order"):
+        return DRIVER_ROTATION_MAP.index(fields.get(key, "AUTO")) or 1
+
+    def _c_limit_location(self, f, A, T, *_):
+        loc, R, size = _split(A)
+        loc = [self._limited(f, v, a, "use_min_", "use_max_")
+               for v, a in zip(loc, "xyz")]
+        return _join(loc, R, size)
+
+    @staticmethod
+    def _limited(f, v, axis, low, high):
+        if f.get(low + axis):
+            v = max(v, float(f.get("min_" + axis) or 0.0))
+        if f.get(high + axis):
+            v = min(v, float(f.get("max_" + axis) or 0.0))
+        return v
+
+    def _c_limit_scale(self, f, A, T, *_):
+        loc, R, size = _split(A)
+        return _join(loc, R, [self._limited(f, v, a, "use_min_", "use_max_")
+                              for v, a in zip(size, "xyz")])
+
+    def _c_limit_rotation(self, f, A, T, *_):
+        loc, R, size = _split(A)
+        mode = self._order(f)
+        turn = [self._limited(f, v, a, "use_limit_", "use_limit_")
+                for v, a in zip(_m4_euler(R, mode), "xyz")]
+        return _join(loc, _m4_rotation(mode, turn, None, None, 0), size)
+
+    def _c_copy_location(self, f, A, T, *_):
+        loc = [A[i][3] for i in (0, 1, 2)]
+        for i, a in enumerate("xyz"):
+            if f.get("use_" + a) is not False:
+                v = -T[i][3] if f.get("invert_" + a) else T[i][3]
+                loc[i] = v + (loc[i] if f.get("use_offset") else 0.0)
+        return tuple([A[i][:3] + (loc[i],) for i in (0, 1, 2)]) + (A[3],)
+
+    def _c_copy_rotation(self, f, A, T, *_):
+        loc, R, size = _split(A)
+        mix, mode = f.get("mix_mode", "REPLACE"), self._order(f)
+        other = _split(T)[1]
+        free = all(f.get("use_" + a) is not False for a in "xyz")
+        turned = any(f.get("invert_" + a) for a in "xyz")
+        if not (mix == "REPLACE" and free and not turned):
+            old = _m4_euler(R, mode)
+            new = _m4_euler(other, mode, old if mix == "REPLACE" else None)
+            for i, a in enumerate("xyz"):
+                if f.get("use_" + a) is False:
+                    new[i] = old[i] if mix == "REPLACE" else 0.0
+                elif f.get("invert_" + a):
+                    new[i] = -new[i]
+            if mix == "ADD":
+                new = [a + b for a, b in zip(old, new)]
+            other = _m4_rotation(mode, new, None, None, 0)
+            if mix == "BEFORE":
+                other = _m4_mul(other, R)
+            elif mix in ("AFTER", "OFFSET"):
+                other = _m4_mul(R, other)
+        return _join(loc, other, size)
+
+    def _c_copy_scale(self, f, A, T, *_):
+        loc, R, size = _split(A)
+        other = [abs(v) ** float(f.get("power", 1.0)) for v in _split(T)[2]]
+        if f.get("use_make_uniform"):
+            other = [(other[0] * other[1] * other[2]) ** (1 / 3)] * 3
+        for i, a in enumerate("xyz"):
+            if f.get("use_" + a) is not False:
+                size[i] = other[i] if not f.get("use_offset") else (
+                    size[i] + other[i] - 1 if f.get("use_add")
+                    else size[i] * other[i])
+        return _join(loc, R, size)
+
+    @staticmethod
+    def _mixed_matrix(mix, A, B):
+        if mix == "REPLACE":
+            return B
+        if mix.startswith("BEFORE"):
+            A, B = B, A
+        if mix.endswith("_SPLIT"):
+            (la, ra, sa), (lb, rb, sb) = _split(A), _split(B)
+            return _join([x + y for x, y in zip(la, lb)], _m4_mul(ra, rb),
+                         [x * y for x, y in zip(sa, sb)])
+        if mix.endswith("_FULL"):
+            return _m4_mul(A, B)
+        ra, sa = _split(A)[1:]
+        lb, rb, sb = _split(B)
+        return _join(_m4_apply(A, lb), _m4_mul(ra, rb),
+                     [x * y for x, y in zip(sa, sb)])
+
+    def _c_copy_transforms(self, f, A, T, *_):
+        return self._mixed_matrix(f.get("mix_mode", "REPLACE"), A, T)
+
+    def _c_child_of(self, f, A, T, con, name, bone):
+        back = _m4_dna(con.get("inverse_matrix")) or _m4_identity()
+        if bone and f.get("owner_space") == "POSE" and f.get(
+                "target_space", "WORLD") == "WORLD":
+            T = _m4_mul(_m4_inv(self.world(name)), T)
+        return _m4_mul(T, _m4_mul(back, A))
+
+    def _c_armature(self, f, A, T, con, name, bone):
+        total, out = 0.0, [[0.0] * 4 for _ in range(3)]
+        for target in con.get("targets") or ():
+            t = dict(target)
+            rig = getattr(t.get("target"), "name", None)
+            if rig not in self.p.objects or t.get(
+                    "subtarget") not in self.p.bone_table(rig):
+                continue
+            W, w = self.world(rig), float(t.get("weight") or 0.0)
+            D = _m4_mul(_m4_mul(W, _m4_mul(
+                self.bone(rig, t["subtarget"]), _m4_inv(self.p._rest(
+                    self.p.bone_table(rig)[t["subtarget"]])))), _m4_inv(W))
+            total += w
+            for r in (0, 1, 2):
+                for c in range(4):
+                    out[r][c] += w * D[r][c]
+        if total <= 0:
+            return None
+        return _m4_mul(tuple([tuple([v / total for v in r]) for r in out]) + (
+            (0.0, 0.0, 0.0, 1.0),), A)
+
+    def _c_limit_distance(self, f, A, T, *_):
+        a, t = [[m[i][3] for i in (0, 1, 2)] for m in (A, T)]
+        d, limit = math.dist(a, t), float(f.get("distance") or 0.0)
+        mode = f.get("limit_mode", "LIMITDIST_INSIDE")
+        if d < 1e-9 or (mode.endswith("INSIDE") and d <= limit) or (
+                mode.endswith("OUTSIDE") and d >= limit):
+            return None
+        return tuple([A[i][:3] + (t[i] + (a[i] - t[i]) * limit / d,)
+                      for i in (0, 1, 2)]) + (A[3],)
+
+    @staticmethod
+    def _axis(text):
+        return "XYZ".index(text[-1]), -1.0 if "NEGATIVE" in text else 1.0
+
+    def _c_damped_track(self, f, A, T, *_):
+        i, sign = self._axis(f.get("track_axis", "TRACK_Y"))
+        old = tuple([A[r][i] * sign for r in (0, 1, 2)])
+        want = tuple([T[r][3] - A[r][3] for r in (0, 1, 2)])
+        return _turned(A, _m4_turn(old, want, _way(
+            [A[r][(i + 1) % 3] for r in (0, 1, 2)]) or (1.0, 0.0, 0.0)))
+
+    def _c_locked_track(self, f, A, T, *_):
+        i, sign = self._axis(f.get("track_axis", "TRACK_Y"))
+        k, _s = self._axis(f.get("lock_axis", "LOCK_Z"))
+        lock = _way([A[r][k] for r in (0, 1, 2)])
+        if i == k or lock is None:
+            return None
+        u, v = [_way(_sub(d, [_dot(d, lock) * c for c in lock])) for d in (
+            tuple([A[r][i] * sign for r in (0, 1, 2)]),
+            tuple([T[r][3] - A[r][3] for r in (0, 1, 2)]))]
+        if not u or not v:
+            return None
+        return _turned(A, _axisangle_mat(lock, math.atan2(
+            _dot(_cross(u, v), lock), _dot(u, v))))
+
+    def _c_track_to(self, f, A, T, *_):
+        i, sign = self._axis(f.get("track_axis", "TRACK_NEGATIVE_Z"))
+        k, _s = self._axis(f.get("up_axis", "UP_Y"))
+        loc, _r, size = _split(A)
+        want = _way([T[r][3] - loc[r] for r in (0, 1, 2)])
+        up = tuple([T[r][2] for r in (0, 1, 2)]) if f.get(
+            "use_target_z") else (0.0, 0.0, 1.0)
+        if want is None or i == k:
+            return None
+        up = _way(_sub(up, [_dot(up, want) * c for c in want]))
+        if up is None:
+            up = _way(_cross(want, (1.0, 0.0, 0.0))) or (0.0, 1.0, 0.0)
+        cols = [None] * 3
+        cols[i], cols[k] = tuple([sign * c for c in want]), up
+        j = 3 - i - k
+        cols[j] = _cross(cols[(j + 1) % 3], cols[(j + 2) % 3])
+        return _join(loc, tuple([tuple([c[r] for c in cols]) + (0.0,)
+                                 for r in (0, 1, 2)]) + (
+            (0.0, 0.0, 0.0, 1.0),), size)
+
+    def _c_stretch_to(self, f, A, T, con, name, bone):
+        B = self._c_damped_track({"track_axis": "TRACK_Y"}, A, T)
+        loc, R, size = _split(B)
+        rest = float(f.get("rest_length") or 0.0)
+        far = math.dist(loc, [T[r][3] for r in (0, 1, 2)])
+        if rest <= 0:  # the length that it had when the file was saved
+            key = "length", name, bone, con["name"]
+            if self is self.p.base:
+                self.values.setdefault(key, far / (size[1] or 1.0))
+            elif key not in self.p.base.values:
+                self.p.base.raw(name, bone) if bone else \
+                    self.p.base.world(name)
+            rest = self.p.base.values.get(key) or 0.0
+        if rest <= 0 or far <= 0:
+            return B
+        long = far / rest
+        wide = abs(size[1] / long) ** float(f.get("bulge", 1.0))
+        volume = f.get("volume", "VOLUME_XZX")
+        x = {"VOLUME_XZX": math.sqrt(wide), "VOLUME_X": wide}.get(volume, 1.0)
+        z = {"VOLUME_XZX": math.sqrt(wide), "VOLUME_Z": wide}.get(volume, 1.0)
+        return _join(loc, R, (size[0] * x, long, size[2] * z))
+
+    def _c_transform(self, f, A, T, *_):
+        ends = {"LOCATION": "", "ROTATION": "_rot", "SCALE": "_scale"}
+        source = f.get("map_from", "LOCATION")
+        loc, R, size = _split(T)
+        values = {"LOCATION": loc, "SCALE": size}.get(source)
+        if values is None:
+            mode = DRIVER_ROTATION_MAP.index(
+                f.get("from_rotation_mode", "AUTO"))
+            values = _m4_euler(R, mode if 0 < mode < 7 else 1)
+        rest = 1.0 if source == "SCALE" else 0.0
+        parts = []
+        for v, a in zip(values, "xyz"):
+            low = float(f.get(f"from_min_{a}{ends[source]}", rest))
+            high = float(f.get(f"from_max_{a}{ends[source]}", rest))
+            t = (v - low) / (high - low) if high != low else 0.0
+            parts.append(t if f.get("use_motion_extrapolate")
+                         else max(0.0, min(1.0, t)))
+        to = f.get("map_to", "LOCATION")
+        rest, new = 1.0 if to == "SCALE" else 0.0, []
+        for a, other in zip("xyz", "XYZ"):
+            t = parts["XYZ".index(f.get(f"map_to_{a}_from", other))]
+            low = float(f.get(f"to_min_{a}{ends[to]}", rest))
+            new.append(low + t * (float(f.get(
+                f"to_max_{a}{ends[to]}", rest)) - low))
+        loc, R, size = _split(A)
+        if to == "LOCATION":
+            if f.get("mix_mode", "ADD") == "ADD":
+                new = [a + b for a, b in zip(loc, new)]
+            return _join(new, R, size)
+        if to == "SCALE":
+            if f.get("mix_mode_scale", "REPLACE") == "MULTIPLY":
+                new = [a * b for a, b in zip(size, new)]
+            return _join(loc, R, new)
+        mode, mix = self._order(f, "to_euler_order"), f.get(
+            "mix_mode_rot", "ADD")
+        if mix == "ADD":
+            new = [a + b for a, b in zip(_m4_euler(R, mode), new)]
+        turn = _m4_rotation(mode, new, None, None, 0)
+        if mix in ("BEFORE", "AFTER"):
+            turn = _m4_mul(turn, R) if mix == "BEFORE" else _m4_mul(R, turn)
+        return _join(loc, turn, size)
+
+    def _c_action(self, f, A, T, con, name, bone):
+        action = self.p.actions.get(getattr(f.get("action"), "name", None))
+        low, high = float(f.get("min") or 0.0), float(f.get("max") or 0.0)
+        if f.get("use_eval_time"):
+            t = float(f.get("eval_time") or 0.0)
+        elif T is None or high == low:
+            return None
+        else:
+            kind, axis = f.get("transform_channel", "LOCATION_X").split("_")
+            loc, R, size = _split(T)
+            v = {"LOCATION": loc, "SCALE": size}.get(kind) or [
+                math.degrees(a) for a in _m4_euler(R, 1)]
+            t = (v["XYZ".index(axis)] - low) / (high - low)
+        first = int_val(f.get("frame_start"))
+        frame = first + max(0.0, min(1.0, t)) * (
+            int_val(f.get("frame_end")) - first)
+        found = {}
+        start = f'pose.bones["{_quoted(bone)}"].' if bone else ""
+        for curve in (action or {}).get("fcurves") or ():
+            path, prop = curve["rna_path"], curve["rna_path"][len(start):]
+            if path == start + prop and prop in self.CHANNELS \
+                    and curve.get("keys"):
+                values = found.setdefault(prop, list(self.CHANNELS[prop][1]))
+                i = int_val(curve.get("array_index"))
+                if i < len(values):
+                    values[i] = _eval_fcurve_keys(sorted(
+                        curve["keys"], key=lambda k: k["frame"]), frame)
+        if not found:
+            return None
+        info = self.p.objects[name]
+        entry = (info.get("pose") or {}).get(bone) if bone else info
+        mode = int_val((entry or {}).get("rotmode"))
+        if "rotation_quaternion" in found:
+            mode = 0
+        elif "rotation_euler" in found:
+            mode = max(mode, 1)
+        R = _m4_rotation(mode, found.get("rotation_euler", (0, 0, 0)),
+                         found.get("rotation_quaternion", (1, 0, 0, 0)),
+                         (0, 1, 0), 0.0)
+        B = _m4_scaled(_m4_mul(_m4_move(found.get("location", (0, 0, 0))), R),
+                       found.get("scale", (1, 1, 1)))
+        return self._mixed_matrix(f.get("mix_mode", "AFTER"), A, B)
+
+
 class ScenePreview:
     """What the 3D viewer of the web UI shows: the visible geometry of the
     current scene with materials, textures and movement. Modifiers, curves
@@ -17790,6 +20380,7 @@ class ScenePreview:
 
     MAX_FACES = 1000000
     MAX_ITEMS = 60000
+    MAX_BENT = 400000  # vertices of an object that sliders can bend
     # these do not change the shape
     MINOR = {"WELD", "TRIANGULATE", "WEIGHTED_NORMAL", "NORMAL_EDIT",
              "UV_PROJECT", "UV_WARP", "COLLISION", "DATA_TRANSFER",
@@ -17797,7 +20388,7 @@ class ScenePreview:
              "VERTEX_WEIGHT_PROXIMITY"}
 
     def __init__(self, exp):
-        self.exp = exp
+        self.exp, self.meshes = exp, exp.meshes
         self.objects = {o["name"]: o for o in exp.objects_info}
         scenes = exp.scenes_info or [{}]
         self.scene = next((s for s in scenes if s.get("current")), scenes[0])
@@ -17807,9 +20398,22 @@ class ScenePreview:
         self.geoms, self._geom_of = [], {}
         self.looks, self._look_of = [], {}
         self.images, self._image_of = [], {}
+        self.codes, self.files = [], []  # shaders, contents of the images
+        self.uv_names = {n for m in exp.meshes.values()
+                         for n, _uv in m.get("uv_layers") or ()}
+        self.color_names = {c["name"] for m in exp.meshes.values()
+                            for c in m.get("color_attributes") or ()}
         self.items, self.frames = [], []
-        self._worlds, self._moving = {}, {}
-        self._poses, self._channels = {}, {}
+        self._moving, self._channels, self._following = {}, {}, {}
+        self._tables, self._fields, self._chains = {}, {}, {}
+        self._corrections, self._motions = {}, {}
+        self.actions = exp.actions
+        self.now = int_val(self.scene.get("frame_current"), 1)
+        self.drivers = self._all_drivers()
+        self.base = _Motion(self)
+        self.lock = threading.RLock()
+        self.sources, self.skins, self.controls = [], {}, []
+        self._shapes = {}  # number of a geometry -> positions before bones
 
     def note(self, what, name):
         self.notes.setdefault(what, {})[name] = True
@@ -17839,7 +20443,8 @@ class ScenePreview:
         # without information about the scene: everything
         return [n for n in names or self.objects if n in self.objects
                 and n not in hidden
-                and not self.objects[n].get("hide_viewport")]
+                and (not self.objects[n].get("hide_viewport")
+                     or ("OBJECT", n, "hide_viewport", 0) in self.drivers)]
 
     def _curves_of(self, info):
         """Animated channels of an object: {path: {index: keys}}."""
@@ -17851,20 +20456,120 @@ class ScenePreview:
                 if slot and fc.get("slot") not in (None, 0, slot):
                     continue
                 if fc.get("keys") and not fc.get("mute"):
-                    out.setdefault(fc["rna_path"], {})[
+                    out.setdefault(_tidy_path(fc["rna_path"])[0], {})[
                         int(fc.get("array_index") or 0)] = sorted(
                             fc["keys"], key=lambda k: k["frame"])
             self._channels[name] = out
         return self._channels[name]
 
-    @staticmethod
-    def _animated(channels, path, values, frame):
-        values = list(values)
-        if frame is not None:
-            for i, keys in (channels.get(path) or {}).items():
-                if i < len(values):
-                    values[i] = _eval_fcurve_keys(keys, frame)
-        return values
+    # -- Properties --------------------------------------------------------
+    def fields_of(self, thing):
+        """Fields of a bone or a constraint as a dictionary."""
+        if id(thing) not in self._fields:
+            self._fields[id(thing)] = dict(thing.get("fields") or ())
+        return self._fields[id(thing)]
+
+    def _all_drivers(self):
+        """{(kind of owner, name, path, number): driver} of everything whose
+        effect the preview can show."""
+        out, self.key_owner = {}, {}
+
+        def add(kind, name, drivers):
+            for driver in drivers or ():
+                path, _i = _tidy_path(driver["rna_path"])
+                out[kind, name, path, int_val(driver["array_index"])] = driver
+        for info in self.objects.values():
+            add("OBJECT", info["name"], info.get("drivers"))
+        for name, mesh in self.exp.meshes.items():
+            if mesh.get("key_name"):
+                self.key_owner[mesh["key_name"]] = name
+            add("KEY", name, mesh.get("key_drivers"))
+        for name, arm in self.exp.armatures.items():
+            add("ARMATURE", name, (arm.get("anim") or {}).get("drivers"))
+        return out
+
+    def property_of(self, target):
+        """(kind of owner, name, path, number) that a driver reads."""
+        path, index = _tidy_path(target.get("data_path"))
+        name = target.get("id_name")
+        kind = {"OB": "OBJECT", "KE": "KEY", "AR": "ARMATURE", "ME": "MESH",
+                "SC": "SCENE"}.get(int_val(target.get("idtype_int")).to_bytes(
+                    4, "little", signed=True)[:2].decode("latin-1"))
+        if kind == "KEY":
+            name = self.key_owner.get(name)
+        if kind == "OBJECT" and path.startswith("data."):
+            info = self.objects.get(name) or {}
+            name, path = info.get("data_name"), path[5:]
+            kind = "ARMATURE" if info.get(
+                "bpy_type") == "ARMATURE" else "MESH"
+        if kind == "MESH" and path.startswith("shape_keys."):
+            kind, path = "KEY", path[11:]
+        return (kind, name, path, index) if kind and name and path else None
+
+    def stored(self, kind, name, path, index):
+        """Saved value of a property as a number, None if unknown."""
+        value = None
+        if kind == "KEY":
+            m = _KEY_PATH.match(path)
+            mesh = self.meshes.get(name) or {}
+            for key in mesh.get("shape_keys") or () if m else ():
+                if key["name"] == _plain(m.group(1)):
+                    value = key.get("value") or 0.0
+        elif kind == "SCENE":
+            m = _PROP_PATH.match(path)
+            value = (self.scene.get("idprops") or {}).get(
+                _plain(m.group(1))) if m else None
+        elif kind in ("ARMATURE", "MESH"):
+            owner = (self.exp.armatures if kind == "ARMATURE"
+                     else self.meshes).get(name) or {}
+            m = _PROP_PATH.match(path)
+            value = (owner.get("idprops") or {}).get(
+                _plain(m.group(1))) if m else None
+        elif kind == "OBJECT" and name in self.objects:
+            value = self._stored_in_object(self.objects[name], path)
+        if isinstance(value, (list, tuple)):
+            value = value[index] if index < len(value) else None
+        if isinstance(value, (bool, int, float)):
+            return float(value)
+        return None
+
+    def _stored_in_object(self, info, path):
+        owner, props, names = info, info.get("idprops"), \
+            _Motion.OBJECT_CHANNELS
+        m = _BONE_PATH.match(path)
+        if m:
+            owner = (info.get("pose") or {}).get(_plain(m.group(1)))
+            if owner is None:
+                return None
+            path = m.group(2).lstrip(".")
+            props, names = owner.get("props"), _Motion.CHANNELS
+        if path in names:
+            key, default = names[path]
+            return owner.get(key) or default
+        found = _PROP_PATH.match(path)
+        if found:
+            return (props or {}).get(_plain(found.group(1)))
+        found = _CON_PATH.match(path)
+        if found:
+            for con in owner.get("constraints") or ():
+                if con["name"] == _plain(found.group(1)):
+                    return self.fields_of(con).get(found.group(2), {
+                        "influence": 1.0, "mute": False,
+                        "enabled": True}.get(found.group(2)))
+        return owner.get(path) if path == "hide_viewport" else None
+
+    def channels(self, kind, name):
+        """Animated channels of an owner: {path: {index: keys}}."""
+        if kind == "OBJECT":
+            return self._curves_of(self.objects[name])
+        if (kind, name) not in self._channels:
+            owner = self.meshes.get(name) or {}
+            if kind != "KEY":
+                owner = {}
+            self._channels[kind, name] = self._curves_of({
+                "name": (kind, name), "action_name": owner.get("key_action"),
+                "action_slot": owner.get("key_slot")})
+        return self._channels[kind, name]
 
     def _moves(self, name, depth=0):
         """Whether the object changes its place during the animation."""
@@ -17880,67 +20585,48 @@ class ScenePreview:
                 own = self._moves(parent, depth + 1) or (
                     int_val(info.get("parent_type")) == 7
                     and self._pose_moves(parent))
-            self._moving[name] = own
+            self._moving[name] = own or (
+                self._anything_moves() and self._depends(info))
         return self._moving[name]
+
+    def _depends(self, info):
+        """Whether drivers or constraints can move an object."""
+        return bool(info.get("constraints")) or any(
+            d["rna_path"].startswith((
+                "location", "scale", "rotation_", "delta_", "constraints",
+                "hide_viewport"))
+            for d in info.get("drivers") or ())
+
+    def _pose_depends(self, info):
+        return any(d["rna_path"].startswith("pose.bones[")
+                   for d in info.get("drivers") or ()) or any(
+            b.get("constraints") for b in (info.get("pose") or {}).values())
+
+    def _anything_moves(self):
+        if "" not in self._moving:
+            self._moving[""] = any(self._curves_of(o)
+                                   for o in self.objects.values())
+        return self._moving[""]
 
     def _pose_moves(self, name):
         info = self.objects.get(name)
-        return info is not None and any(
+        return info is not None and (any(
             p.startswith("pose.bones[") for p in self._curves_of(info))
+            or (self._anything_moves() and self._pose_depends(info)))
 
-    def _local(self, info, frame):
-        ch = self._curves_of(info)
+    def motion(self, frame=None):
+        if frame is None:
+            return self.base
+        if frame not in self._motions:
+            self._motions[frame] = _Motion(self, frame)
+        return self._motions[frame]
 
-        def value(path, key, default):
-            return self._animated(ch, path, _v3(info.get(key), default), frame)
-        loc = value("location", "loc", (0, 0, 0))
-        dloc = value("delta_location", "dloc", (0, 0, 0))
-        scale = value("scale", "scale", (1, 1, 1))
-        dscale = value("delta_scale", "dsize", (1, 1, 1))
-        mode = int_val(info.get("rotmode"), 1)
-        angle = self._animated(
-            ch, "rotation_axis_angle",
-            [info.get("rot_angle") or 0.0,
-             *_v3(info.get("rot_axis"), (0, 1, 0))], frame)
-        euler = value("rotation_euler", "rot", (0, 0, 0))
-        if mode > 0:
-            euler = [a + b for a, b in zip(euler, value(
-                "delta_rotation_euler", "drot", (0, 0, 0)))]
-        R = _m4_rotation(mode, euler, self._animated(
-            ch, "rotation_quaternion", info.get("quat") or (1, 0, 0, 0),
-            frame), angle[1:], angle[0])
-        M = _m4_mul(_m4_move([a + b for a, b in zip(loc, dloc)]), R)
-        return _m4_scaled(M, [a * b for a, b in zip(scale, dscale)])
-
-    def world(self, name, frame=None, depth=0):
+    def world(self, name, frame=None):
         """World matrix of an object; frame None means as saved."""
-        info = self.objects.get(name)
-        if info is None or depth > 100:
-            return _m4_identity()
-        if not self._moves(name):
-            frame = None
-        key = (name, frame)
-        if key in self._worlds:
-            return self._worlds[key]
-        M = self._local(info, frame)
-        parent = info.get("parent_name")
-        if parent in self.objects:
-            P = self.world(parent, frame, depth + 1)
-            kind = int_val(info.get("parent_type"))
-            if kind == 7:
-                P = _m4_mul(P, self._bone_tail(
-                    parent, info.get("parent_bone"), frame))
-            elif kind in (5, 6):
-                P = _m4_mul(P, self._on_vertices(parent, (
-                    info.get("parent_vertices") or ())[:1 if kind == 5
-                                                       else 3]))
-            inverse = _m4_dna(info.get("parentinv")) or _m4_identity()
-            M = _m4_mul(P, _m4_mul(inverse, M))
-        self._worlds[key] = M
-        return M
+        return self.motion(frame).world(name)
 
     def _on_vertices(self, name, numbers):
-        mesh = self.exp.meshes.get(self.objects[name].get("data_name")) or {}
+        mesh = self.meshes.get(self.objects[name].get("data_name")) or {}
         verts = mesh.get("verts") or ()
         points = [verts[i] for i in numbers if 0 <= i < len(verts)]
         if not points:
@@ -17949,76 +20635,67 @@ class ScenePreview:
                          for a in (0, 1, 2)])
 
     # -- Armatures -------------------------------------------------------
-    def _bones(self, name):
-        arm = self.exp.armatures.get(self.objects[name].get("data_name")) or {}
-        return {b["name"]: b for b in arm.get("bones") or ()}
+    def bone_table(self, name):
+        """{name: bone} of an armature object, empty for other objects."""
+        if name not in self._tables:
+            info = self.objects.get(name) or {}
+            arm = self.exp.armatures.get(info.get("data_name")) or {} \
+                if info.get("bpy_type") == "ARMATURE" else {}
+            self._tables[name] = {b["name"]: b for b in arm.get("bones") or ()}
+        return self._tables[name]
+
+    def at_rest(self, info):
+        arm = self.exp.armatures.get(info.get("data_name")) or {}
+        return self.fields_of(arm).get("pose_position") == "REST"
+
+    def saved_bone(self, rig, bone):
+        entry = (self.objects[rig].get("pose") or {}).get(bone) or {}
+        if "_matrix" not in entry:
+            entry["_matrix"] = _m4_dna(entry.get("matrix"))
+        return entry["_matrix"]
+
+    def correction(self, rig, bone):
+        """What is left between the saved bone and the calculated one."""
+        key = rig, bone
+        if key not in self._corrections:
+            self._corrections[key] = _m4_identity()
+            self._corrections[key] = _m4_mul(
+                _m4_inv(self.base.raw(rig, bone)), self.saved_bone(rig, bone))
+        return self._corrections[key]
+
+    def chain_of(self, rig):
+        """{bone: (owner, constraint, names from the tip to the root)} of
+        all bones that an IK constraint moves."""
+        if rig not in self._chains:
+            table, out = self.bone_table(rig), {}
+            for name, entry in (self.objects[rig].get("pose") or {}).items():
+                for con in entry.get("constraints") or ():
+                    if con.get("bpy_type") != "IK" or name not in table:
+                        continue
+                    fields, names = self.fields_of(con), []
+                    bone = name if fields.get("use_tail") is not False \
+                        else table[name].get("parent")
+                    count = int_val(fields.get("chain_count")) or 255
+                    while bone in table and len(names) < count:
+                        names.append(bone)
+                        bone = table[bone].get("parent")
+                    if names:
+                        chain = name, con, names
+                        out.update(dict.fromkeys(names, chain))
+            self._chains[rig] = out
+        return self._chains[rig]
 
     @staticmethod
     def _rest(bone):
         return _m4_dna(bone.get("matrix")) or _m4_move(bone["head"])
 
-    def _bone_tail(self, name, bone, frame):
-        """Where an object hangs that has a bone as its parent."""
-        item = self._bones(name).get(bone)
-        if item is None:
-            return _m4_identity()
-        P = self.pose(name, frame)[bone]
-        if item["flag"] & 8388608:  # relative to the rest position
-            return _m4_mul(P, _m4_inv(self._rest(item)))
-        return _m4_mul(P, _m4_move(
-            (0.0, math.dist(item["head"], item["tail"]), 0.0)))
-
-    def pose(self, name, frame=None):
-        """Matrices of the posed bones in the space of the armature."""
-        if not self._pose_moves(name):
-            frame = None
-        if (name, frame) in self._poses:
-            return self._poses[name, frame]
-        info = self.objects[name]
-        arm = self.exp.armatures.get(info.get("data_name")) or {}
-        saved, channels = info.get("pose") or {}, self._curves_of(info)
-        at_rest = dict(arm.get("fields") or ()).get("pose_position") == "REST"
-        out, rests = {}, {}
-        for bone in arm.get("bones") or ():  # parents come first
-            n = bone["name"]
-            rest = rests[n] = out[n] = self._rest(bone)
-            entry = saved.get(n) or {}
-            stored = _m4_dna(entry.get("matrix"))
-            if at_rest:
-                continue
-            if stored and frame is None:
-                out[n] = stored
-                continue
-            if entry.get("constraints"):
-                self.note("constraints of bones during the animation", name)
-
-            def value(prop, key, default, entry=entry, n=n):
-                return self._animated(channels, f'pose.bones["{n}"].{prop}',
-                                      entry.get(key) or default, frame)
-            angle = value("rotation_axis_angle", "axis_angle", [
-                entry.get("rotangle") or 0.0,
-                *(entry.get("rotaxis") or (0, 1, 0))])
-            M = _m4_mul(
-                _m4_move(value("location", "loc", (0, 0, 0))),
-                _m4_rotation(int_val(entry.get("rotmode")),
-                             value("rotation_euler", "eul", (0, 0, 0)),
-                             value("rotation_quaternion", "quat",
-                                   (1, 0, 0, 0)), angle[1:], angle[0]))
-            M = _m4_mul(rest, _m4_scaled(M, value("scale", "size",
-                                                  (1, 1, 1))))
-            parent = bone.get("parent")
-            if parent in out:
-                M = _m4_mul(_m4_mul(out[parent], _m4_inv(rests[parent])), M)
-            out[n] = M
-        self._poses[name, frame] = out
-        return out
-
-    def _bone_matrices(self, name, rig, bones, frame):
+    def _bone_matrices(self, name, rig, bones, motion):
         """Movement of each bone in the space of the object."""
-        W = _m4_mul(_m4_inv(self.world(rig, frame)), self.world(name, frame))
-        back, pose, items = _m4_inv(W), self.pose(rig, frame), self._bones(rig)
+        W = _m4_mul(_m4_inv(motion.world(rig)), motion.world(name))
+        back, items = _m4_inv(W), self.bone_table(rig)
         return [_m4_mul(back, _m4_mul(_m4_mul(
-            pose[b], _m4_inv(self._rest(items[b]))), W)) for b in bones]
+            motion.bone(rig, b), _m4_inv(self._rest(items[b]))), W))
+            for b in bones]
 
     def _rig(self, info):
         """Armature that deforms the object."""
@@ -18036,7 +20713,7 @@ class ScenePreview:
 
     def _weights(self, mesh, rig):
         """Bones that deform and the rows of (bone, weight) of a mesh."""
-        bones = [n for n, b in self._bones(rig).items()
+        bones = [n for n, b in self.bone_table(rig).items()
                  if dict(b["fields"]).get("use_deform") is not False]
         known = {i: g for i, g in enumerate(mesh.get("vertex_groups") or ())
                  if g in bones}
@@ -18056,19 +20733,22 @@ class ScenePreview:
                          reverse=True)[:4]
             total = sum(w for w, _b in row) or 1.0
             rows.append([(b, w / total) for w, b in row])
-        if self._pose_moves(rig) and len(self.frames) > 1:
+        animated = self._pose_moves(rig) and len(self.frames) > 1
+        if animated or len(shape.verts) <= self.MAX_BENT:
             index, weight, mats = array("H"), array("f"), array("f")
             for row in rows:
                 row = row + [(0, 0.0)] * (4 - len(row))
                 index.extend(b for b, _w in row)
                 weight.extend(w for _b, w in row)
-            for frame in self.frames:
-                for M in self._bone_matrices(name, rig, bones, frame):
+            for frame in self.frames if animated else (None,):
+                for M in self._bone_matrices(name, rig, bones,
+                                             self.motion(frame)):
                     for r in M[:3]:
                         mats.extend(r)
             return {"bones": len(bones), "bi": _packed(index),
                     "bw": _packed(weight), "bm": _packed(mats)}
-        mats = self._bone_matrices(name, rig, bones, None)
+        self.note("sliders of very detailed objects", name)
+        mats = self._bone_matrices(name, rig, bones, self.base)
         for i, row in enumerate(rows):
             if row:
                 v = shape.verts[i]
@@ -18092,6 +20772,12 @@ class ScenePreview:
         if kind == "MESH" and self.exp.meshes.get(data):
             mesh = self.exp.meshes[data]
             shape = self._mesh_shape(mesh, info)
+            if shape:
+                extra.update(shape.extra)
+                if any(self._look(m).get("x", {}).get("gen")
+                       for m in self._materials(info)):
+                    extra["box"] = [f(v[a] for v in mesh["verts"])
+                                    for f in (min, max) for a in (0, 1, 2)]
             if rig and shape:
                 bones, shape.weights = self._weights(mesh, rig)
         elif kind == "FONT" and curve:
@@ -18111,15 +20797,29 @@ class ScenePreview:
                 self.note("Geometry Nodes", info["name"])
             return None
         shape = self._modified(shape, info, rig)
+        keys = self._live_keys(self.exp.meshes[data]) \
+            if kind == "MESH" and data in self.exp.meshes else ()
+        if keys and len(shape.verts) <= self.MAX_BENT:
+            extra["keys"] = [k["name"] for k in keys]
         if shape.weights is not None:
             extra.update(self._skin(shape, info["name"], rig, bones))
         if not shape.faces and not shape.lines and "text" not in extra:
             return None
-        self._geom_of[key] = len(self.geoms)
+        self._geom_of[key] = number = len(self.geoms)
         self.geoms.append((shape, extra))
+        self.sources.append(info["name"])
+        if "bones" in extra:
+            self.skins[number] = info["name"], rig, bones
         return self._geom_of[key]
 
-    def _mesh_shape(self, mesh, info):
+    @staticmethod
+    def _live_keys(mesh):
+        """Shape keys that a slider can change."""
+        keys = [k for k in mesh.get("shape_keys") or () if not k.get("mute")
+                and k.get("points")]
+        return [k for k in keys if k["name"] != k.get("basis")]
+
+    def _mesh_shape(self, mesh, info, values=None):
         verts, polys = mesh.get("verts") or [], mesh.get("polys") or []
         if not verts:
             return None
@@ -18128,16 +20828,7 @@ class ScenePreview:
         flat = mesh.get("sharp_face") or [0] * len(polys)
         shape = _Shape(verts, polys, [
             m * 2 + (0 if s else 1) for m, s in zip(numbers, flat)])
-        if any("t" in self._look(m) for m in self._materials(info)):
-            layers = mesh.get("uv_layers") or ()
-            active = (mesh.get("active") or {}).get("render_uv")
-            uv = next((u for n, u in layers if n == active),
-                      layers[0][1] if layers else None)
-            if uv and len(uv) == sum(map(len, polys)):
-                shape.uvs, i = [], 0
-                for p in polys:
-                    shape.uvs.append(uv[i:i + len(p)])
-                    i += len(p)
+        shape.uvs, extra = self._corners(mesh, info, polys)
         good = [k for k, p in enumerate(polys) if len(p) > 2
                 and min(p) >= 0 and max(p) < count]
         if len(good) != len(polys):
@@ -18149,19 +20840,74 @@ class ScenePreview:
         shape.lines = [p for p in edges.get("loose") or () if max(p) < count]
         shape.sharp = {p for p, v in (edges.get("data") or {}).get(
             "crease_edge", {}).items() if v > 0.7}
+        shape.extra = extra
         keys = {k["name"]: k for k in mesh.get("shape_keys") or ()}
         for key in keys.values():
             value = key.get("value") or 0.0
+            if values:
+                value = values.get(key["name"], value)
             if not value or key.get("mute"):
                 continue
+            group = key.get("vgroup")
+            part = {i: w for i, row in enumerate(
+                mesh.get("vgroup_weights") or ()) for g, w in row
+                if g == mesh["vertex_groups"].index(group)} \
+                if group in (mesh.get("vertex_groups") or ()) else None
             base = dict((keys.get(key.get("relative")) or {}).get("points")
                         or ())
             for i, co in key.get("points") or ():
                 if i < count:
                     rest, v = base.get(i, verts[i]), shape.verts[i]
+                    f = value if part is None else value * part.get(i, 0.0)
                     shape.verts[i] = tuple([
-                        v[a] + value * (co[a] - rest[a]) for a in (0, 1, 2)])
+                        v[a] + f * (co[a] - rest[a]) for a in (0, 1, 2)])
         return shape
+
+    def _corners(self, mesh, info, polys):
+        """(values, names): what the materials need at every corner of the
+        faces, up to two UV maps and one color, as one row of numbers."""
+        looks = [self._look(m) for m in self._materials(info)]
+        wanted = [n for look in looks for n in look.get(
+            "x", {}).get("u", [""] if "t" in look else [])]
+        wanted = list(dict.fromkeys(wanted))[:2]
+        colors = [n for look in looks for n in look.get(
+            "x", {}).get("v", ())][:1]
+        count, extra, columns = sum(map(len, polys)), {}, []
+        layers = [(n, u) for n, u in mesh.get("uv_layers") or ()
+                  if u and len(u) == count]
+        active = mesh.get("active") or {}
+        for name in wanted if layers else ():
+            columns.append(next(
+                (u for n, u in layers if n == name), None) or next(
+                (u for n, u in layers if n == active.get("render_uv")),
+                layers[0][1]))
+        if columns:
+            extra["uvn"] = wanted
+        for name in colors:
+            found = mesh.get("color_attributes") or ()
+            found = [c for c in found if c["name"] == (
+                name or active.get("render_color"))] or found[:1]
+            data = found[0]["data"] if found else ()
+            domain = found[0]["domain"] if found else ""
+            if domain == "POINT":
+                data = [data[i] if 0 <= i < len(data) else (0, 0, 0)
+                        for p in polys for i in p]
+            elif domain == "FACE":
+                data = [c for c, p in zip(data, polys) for _ in p]
+            if len(data) == count and count:
+                while len(columns) < 1:
+                    columns.append([(0.0, 0.0)] * count)
+                columns.append([c[:3] for c in data])
+                extra["cn"] = 1
+        if not columns:
+            return None, extra
+        rows = columns[0] if len(columns) == 1 else [
+            sum(map(tuple, c), ()) for c in zip(*columns)]
+        out, i = [], 0
+        for p in polys:
+            out.append(rows[i:i + len(p)])
+            i += len(p)
+        return out, extra
 
     def _modified(self, shape, info, rig):
         """Apply the modifiers that shape an object the most."""
@@ -18329,10 +21075,14 @@ class ScenePreview:
         return new
 
     def _subsurf(self, shape, info, props, refs):
+        simple, done = int_val(props.get("subdivType")) == 1, False
         for _ in range(max(0, min(6, int_val(props.get("levels"), 1)))):
             if sum(map(len, shape.faces)) > min(150000, self.max_faces):
                 break
-            shape = _subdivide(shape, int_val(props.get("subdivType")) == 1)
+            shape = _subdivide(shape, simple)
+            done = True
+        if done and not simple and not int_val(props.get("flags")) & 64:
+            shape.verts = _at_limit(shape)
         return shape
 
     # -- Curves, surfaces, metaballs, texts --------------------------------
@@ -18659,16 +21409,33 @@ class ScenePreview:
 
     def _look(self, name):
         """Surface of a material: c color (linear), a opacity, m metallic,
-        r roughness, e glow; t number of the image, s its scale."""
+        r roughness, e glow; t number of the image, s its scale. x: the node
+        tree as a shader, code: its number, k values, i images, u UV maps,
+        v color attributes."""
         if name in self._look_of:
             return self.looks[self._look_of[name]]
         look = {"c": [0.8, 0.8, 0.8], "a": 1.0, "m": 0.0, "r": 0.5, "e": 0.0}
         info = self.exp.materials.get(name)
         if info:
+            nodes = _Nodes(info.get("nodetree"), self.exp.node_groups)
+            if info.get("use_nodes") is False:
+                nodes = _Nodes(None, {})
+            if info.get("diffuse_color"):
+                look["c"] = [float(v) for v in info["diffuse_color"][:3]]
             try:
-                self._read_look(info, look)
+                self._read_look(nodes, look, info["name"])
             except (KeyError, IndexError, TypeError, ValueError):
                 pass  # unusual node tree: keep the plain color
+            try:
+                found = _Glsl(self, nodes).build()
+            except (KeyError, IndexError, TypeError, ValueError,
+                    RecursionError):
+                found = None
+                self.note("node trees of some materials", info["name"])
+            if found:
+                if found["code"] not in self.codes:
+                    self.codes.append(found["code"])
+                look["x"] = {**found, "code": self.codes.index(found["code"])}
         for k, v in look.items():
             look[k] = [round(x, 4) for x in v] if isinstance(v, list) else (
                 round(v, 4) if isinstance(v, float) else v)
@@ -18676,90 +21443,74 @@ class ScenePreview:
         self.looks.append(look)
         return look
 
-    def _read_look(self, info, look):
-        if info.get("diffuse_color"):
-            look["c"] = [float(v) for v in info["diffuse_color"][:3]]
-        tree = info.get("nodetree") or {}
-        nodes = {n["name"]: n for n in tree.get("nodes") or ()}
-        if info.get("use_nodes") is False or not nodes:
-            return
-        links = {}
-        for a, _i, b, j in tree.get("links") or ():
-            links[b, j] = nodes.get(a)
-
-        def source(node, *names):
-            """(value, linked node) of the first input with such a name."""
-            for i, sock in enumerate(node["inputs"]):
-                if sock["name"] in names:
-                    return sock.get("default"), links.get((node["name"], i))
-            return None, None
-
-        def number(node, default, *names):
-            value, linked = source(node, *names)
+    def _read_look(self, nodes, look, name):
+        """Mean values of a material, for viewers without WebGL."""
+        def number(at, default, *names):
+            value, linked = at[0].input(at[1], *names)
             return default if linked or value is None else float(value)
 
-        def color(value, node, depth=0):
+        def color(value, found, depth=0):
             """Mean color of what is connected to an input."""
-            if node is None or depth > 12:
+            if found is None or depth > 12:
                 return [float(v) for v in value[:3]] if isinstance(
                     value, (tuple, list)) else [float(value or 0.0)] * 3
+            inner, node, _i = found
             kind, fields = node["idname"], dict(node["fields"])
             if kind == "ShaderNodeTexImage":
-                image = self._image(getattr(fields.get("image"), "name", None))
+                image = self.image(getattr(fields.get("image"), "name", None))
                 if image is not None and "t" not in look:
                     look["t"] = image
-                    vector = source(node, "Vector")[1]
-                    if vector and vector["idname"] == "ShaderNodeMapping":
-                        look["s"] = [float(v) for v in source(
-                            vector, "Scale")[0][:2]]
+                    vector = inner.input(node, "Vector")[1]
+                    if vector and vector[1]["idname"] == "ShaderNodeMapping":
+                        size = vector[0].input(vector[1], "Scale")[0]
+                        if size:
+                            look["s"] = [float(v) for v in size[:2]]
                 return [1.0, 1.0, 1.0] if image is not None else [0.5] * 3
-            if kind.startswith("ShaderNodeTex"):
-                self.note("patterns of procedural textures", info["name"])
             if kind == "ShaderNodeRGB":
                 return [float(v) for v in node["outputs"][0]["default"][:3]]
             if kind == "ShaderNodeValToRGB" and node.get("ramp"):
-                found = [s[1] for s in node["ramp"]["stops"]]
+                parts = [s[1] for s in node["ramp"]["stops"]]
             else:
-                found = [color(sock.get("default"),
-                               links.get((node["name"], i)), depth + 1)
+                parts = [color(*inner.at(node, i), depth + 1)
                          for i, sock in enumerate(node["inputs"])
                          if sock.get("type") == 2]
-            if not found:
+            if not parts:
                 return [0.5, 0.5, 0.5]
             if fields.get("blend_type") == "MULTIPLY":
-                return [math.prod(f[a] for f in found) for a in (0, 1, 2)]
-            return [sum(f[a] for f in found) / len(found) for a in (0, 1, 2)]
+                return [math.prod(f[a] for f in parts) for a in (0, 1, 2)]
+            return [sum(f[a] for f in parts) / len(parts) for a in (0, 1, 2)]
 
-        def shade(node, depth=0):
+        def shade(found, depth=0):
             """[color, opacity, metallic, roughness, glow] of a shader."""
-            kind = node["idname"] if node else ""
-            if depth > 12 or not node:
+            if depth > 12 or not found:
                 return [[0.0] * 3, 1.0, 0.0, 0.5, 0.0]
+            inner, node, _i = found
+            kind = node["idname"]
             if kind in ("ShaderNodeMixShader", "ShaderNodeAddShader"):
-                parts = [shade(links.get((node["name"], i)), depth + 1)
-                         for i, sock in enumerate(node["inputs"])
-                         if sock["name"] == "Shader"]
-                f = number(node, 0.5, "Fac", "Factor")
+                (c, *x), (d, *y) = [
+                    shade(inner.at(node, i)[1], depth + 1)
+                    for i, sock in enumerate(node["inputs"])
+                    if sock["name"] == "Shader"][:2]
+                f = number(found, 0.5, "Fac", "Factor")
                 if kind == "ShaderNodeAddShader":
                     f = 0.5
-                (c, *x), (d, *y) = parts[:2]
                 return [[p * (1 - f) + q * f for p, q in zip(c, d)],
                         *(p * (1 - f) + q * f for p, q in zip(x, y))]
-            rough = number(node, 0.5, "Roughness")
+            rough = number(found, 0.5, "Roughness")
             if kind == "ShaderNodeBsdfPrincipled":
-                c = color(*source(node, "Base Color"))
-                a = number(node, 1.0, "Alpha") * (1.0 - 0.7 * number(
-                    node, 0.0, "Transmission Weight", "Transmission"))
-                glow = min(1.0, number(node, 0.0, "Emission Strength"))
-                e = color(*source(node, "Emission Color", "Emission"))
+                c = color(*inner.input(node, "Base Color"))
+                a = number(found, 1.0, "Alpha") * (1.0 - 0.7 * number(
+                    found, 0.0, "Transmission Weight", "Transmission"))
+                glow = min(1.0, number(found, 0.0, "Emission Strength"))
+                e = color(*inner.input(node, "Emission Color", "Emission"))
                 if glow > 0 and max(e) > 0:
                     c = [p * (1 - glow) + q * glow for p, q in zip(c, e)]
                 else:
                     glow = 0.0
-                return [c, a, number(node, 0.5, "Metallic"), rough, glow]
-            if source(node, "Color") == (None, None):  # groups and others
+                return [c, a, number(found, 0.5, "Metallic"), rough, glow]
+            if inner.input(node, "Color") == (None, None):
                 return [look["c"], 1.0, 0.0, 0.5, 0.0]
-            c = color(*source(node, "Color"))
+            c = color(*inner.input(node, "Color"))
             if kind == "ShaderNodeEmission":
                 return [c, 1.0, 0.0, 0.5, 1.0]
             return [c, {"ShaderNodeBsdfTransparent": 0.0,
@@ -18768,30 +21519,28 @@ class ScenePreview:
                     float(kind in ("ShaderNodeBsdfGlossy",
                                    "ShaderNodeBsdfAnisotropic",
                                    "ShaderNodeBsdfMetallic")), rough, 0.0]
-        out = [n for n in nodes.values()
-               if n["idname"] == "ShaderNodeOutputMaterial"]
-        out.sort(key=lambda n: not dict(n["fields"]).get("is_active_output"))
-        shader = source(out[0], "Surface")[1] if out else None
-        if shader:
+        surface = nodes.surface()
+        if surface:
             look["c"], look["a"], look["m"], look["r"], look["e"] = shade(
-                shader)
+                surface)
 
-    def _image(self, name):
-        """Number of an image that the browser can show."""
+    def image(self, name):
+        """Number of an image. n: its name, f: name of its file, size: length
+        of the packed content, 0 if the viewer has to ask for the file."""
+        if not name:
+            return None
         if name not in self._image_of:
-            self._image_of[name] = None
-            data = (self.exp.images.get(name) or {}).get("packed") or b""
-            kind = ("png" if data[:4] == b"\x89PNG" else
-                    "jpeg" if data[:2] == b"\xff\xd8" else
-                    "webp" if data[:4] == b"RIFF" and data[8:12] == b"WEBP"
-                    else "bmp" if data[:2] == b"BM" else None)
-            if kind and len(data) + sum(map(len, self.images)) < 60000000:
-                self._image_of[name] = len(self.images)
-                self.images.append(f"data:image/{kind};base64,"
-                                   + base64.b64encode(data).decode("ascii"))
-            elif name:
-                self.note("images that are not packed into the file or not "
-                          "in PNG, JPEG or WebP format", name)
+            info = self.exp.images.get(name) or {}
+            data = info.get("packed") or b""
+            path = (info.get("filepath") or "").replace("\\", "/")
+            entry = {"n": name, "f": path.rsplit("/", 1)[-1],
+                     "size": len(data)}
+            if not data and not path and info.get("source") == 4:
+                kind, color = info.get("generated") or ("BLANK", (0, 0, 0, 1))
+                entry["made"] = [kind, *map(float, color)]
+            self._image_of[name] = len(self.images)
+            self.images.append(entry)
+            self.files.append(data)
         return self._image_of[name]
 
     # -- Result ------------------------------------------------------------
@@ -18827,8 +21576,6 @@ class ScenePreview:
             return
         if geom is None:
             return
-        if info.get("constraints"):
-            self.note("constraints of objects", name)
         names = self._materials(info)
         for material in names:
             self._look(material)
@@ -18838,17 +21585,31 @@ class ScenePreview:
         self.items.append((item, chain))
 
     def _place(self, name, chain, frame):
-        M = self.world(name, frame)
+        return self._placed(name, chain, self.motion(frame))
+
+    @staticmethod
+    def _placed(name, chain, motion):
+        if motion.hidden(name):
+            return ((0.0,) * 4,) * 3
+        M = motion.world(name)
         for outer, shift in reversed(chain):
-            M = _m4_mul(self.world(outer, frame),
-                        _m4_mul(_m4_move(shift), M))
+            M = _m4_mul(motion.world(outer), _m4_mul(_m4_move(shift), M))
         return M
+
+    def release(self):
+        """Forget what is only needed to build the preview."""
+        self.meshes = {n: m for n, m in self.meshes.items()
+                       if m.get("shape_keys") or m.get("idprops")}
+        self.exp = types.SimpleNamespace(
+            armatures=self.exp.armatures, meshes=self.meshes)
+        self.geoms, self._geom_of, self._motions = [], {}, {}
 
     def build(self):
         first = int_val(self.scene.get("frame_start"), 1)
         last = max(first, int_val(self.scene.get("frame_end"), 250))
         step = max(1, math.ceil((last - first) / 240))
-        if any(self._moves(n) or self._pose_moves(n) for n in self.objects):
+        if any(self._moves(n) or self._pose_moves(n) for n in self.objects) \
+                or any(self.channels("KEY", n) for n in self.meshes):
             self.frames = list(range(first, last + 1, step))
         for name in self._visible():
             self._add(name, ())
@@ -18859,10 +21620,23 @@ class ScenePreview:
         for shape, extra in self.geoms:
             goal = max(2000, len(shape.faces) * self.max_faces // max(1, total))
             if total > self.max_faces and "bones" not in extra \
+                    and "keys" not in extra \
                     and len(shape.faces) > goal:
                 self.note("some faces", "very detailed meshes")
                 shape = _thinned(shape, goal)
-            geoms.append({**self._pack(shape), **extra})
+            number = len(geoms)
+            geoms.append({**self._pack(shape, extra), **extra})
+            if "keys" in extra:
+                owner = self.objects[self.sources[number]]["data_name"]
+                geoms[-1]["kv"] = self._key_values(number, self.base)
+                if len(self.frames) > 1 and (
+                        self.channels("KEY", owner) or (
+                            self._anything_moves() and any(
+                                k[:2] == ("KEY", owner)
+                                for k in self.drivers))):
+                    geoms[-1]["ka"] = [
+                        [round(v, 5) for v in self._key_values(
+                            number, self.motion(f))] for f in self.frames]
         for item, chain in self.items:
             if len(self.frames) > 1 and (self._moves(item["n"]) or any(
                     self._moves(n) for n, _s in chain)):
@@ -18875,21 +21649,363 @@ class ScenePreview:
             if chain:
                 item["of"] = chain[0][0]
         anim = None
-        if moved or any("bones" in g for g in geoms):
+        if len(self.frames) > 1 and (moved or any(
+                self._pose_moves(rig) for _n, rig, _b in self.skins.values())
+                or any("ka" in g for g in geoms)):
             anim = {"start": first, "step": step, "count": len(self.frames),
                     "now": int_val(self.scene.get("frame_current"), 1),
                     "fps": float(self.scene.get("fps") or 24)
                     / float(self.scene.get("fps_base") or 1.0),
                     "m": _packed(moved)}
+        self._find_controls()
+        self.live = [i for i, (item, chain) in enumerate(self.items)
+                     if self._follows(item["n"])
+                     or any(self._follows(n) for n, _s in chain)]
         return {"geoms": geoms, "looks": self.looks, "images": self.images,
+                "controls": self.controls, "rigs": self._pose_list(),
+                "codes": self.codes,
                 "items": [item for item, _c in self.items], "anim": anim,
                 "camera": self._camera(), "faces": total,
                 "vertices": sum(len(s.verts) for s, _e in self.geoms),
                 "notes": [f"{what} ({_some(list(names), 3)})"
                           for what, names in self.notes.items()]}
 
+    # -- Sliders -----------------------------------------------------------
+    def _key_values(self, number, motion):
+        """Values of the shape keys of a geometry."""
+        name = self.objects[self.sources[number]]["data_name"]
+        return [motion.read("KEY", name, f'key_blocks["{_quoted(k["name"])}"]'
+                            ".value") or 0.0
+                for k in self._live_keys(self.meshes[name])]
+
+    def morph(self, number, name):
+        """(numbers, offsets) of the vertices that a shape key moves by one
+        unit, after the modifiers."""
+        info = self.objects[self.sources[number]]
+        mesh = self.meshes[info["data_name"]]
+        key = next(k for k in self._live_keys(mesh) if k["name"] == name)
+
+        def positions(values):
+            shape = self._mesh_shape(mesh, info, values)
+            return self._modified(shape, info, self._rig(info)).verts
+        if number not in self._shapes:
+            self._shapes[number] = positions(None)
+        old, step = self._shapes[number], 1.0
+        new = positions({name: (key.get("value") or 0.0) + step})
+        index, moved = array("I"), array("f")
+        if len(old) == len(new):
+            for i, (a, b) in enumerate(zip(old, new)):
+                d = _sub(b, a)
+                if abs(d[0]) + abs(d[1]) + abs(d[2]) > 1e-7:
+                    index.append(i)
+                    moved.extend(d)
+        return index, moved
+
+    def state(self, frame, changes):
+        """Everything that differs with changed sliders, for the viewer."""
+        found = {}
+        for text, value in changes.items():
+            kind, name, path, index = json.loads(text)
+            if math.isfinite(value) and isinstance(index, int):
+                found[str(kind), str(name), str(path), index] = float(value)
+        motion = _Motion(self, frame, found) if found or \
+            frame is not None else self.base
+        places = array("f")
+        for i in self.live:
+            item, chain = self.items[i]
+            for row in self._placed(item["n"], chain, motion)[:3]:
+                places.extend(row)
+        bones = {}
+        for number, (name, rig, names) in self.skins.items():
+            mats = array("f")
+            for M in self._bone_matrices(name, rig, names, motion):
+                for row in M[:3]:
+                    mats.extend(row)
+            bones[number] = _packed(mats)
+        return {"items": self.live, "places": _packed(places), "bones": bones,
+                "keys": {n: self._key_values(n, motion)
+                         for n in range(len(self.sources))
+                         if self._has_keys(n)}}
+
+    def _has_keys(self, number):
+        info = self.objects[self.sources[number]]
+        mesh = self.meshes.get(info.get("data_name")) \
+            if info["bpy_type"] == "MESH" else None
+        return bool(mesh and self._live_keys(mesh))
+
+    def _follows(self, name, depth=0):
+        """Whether a slider can move an object."""
+        if name not in self._following:
+            self._following[name] = False
+            info = self.objects.get(name) or {}
+            parent = info.get("parent_name")
+            self._following[name] = name in self._sliding or bool(
+                info and self._depends(info)) or bool(
+                parent and depth < 100 and (
+                    self._follows(parent, depth + 1) or int_val(
+                        info.get("parent_type")) == 7))
+        return self._following[name]
+
+    AXES = {"location": "", "rotation_euler": " rotation", "scale": " scale"}
+
+    def _find_controls(self):
+        """The sliders of the models: custom properties, bones and objects
+        that drivers and constraints read, and shape keys."""
+        self.controls, self._sliding, found = [], set(), {}
+        shown = {item["n"] for item, _c in self.items}
+        used = {self.objects[n].get("data_name") for n in shown}
+
+        def source(name, bone, path, index, low=None, high=None):
+            """A location, rotation or scale that something reads."""
+            info = self.objects.get(name)
+            table = self.bone_table(name)
+            entry = (info.get("pose") or {}).get(bone) if bone and info \
+                else info
+            if entry is None or (bone and bone not in table):
+                return
+            fields = self.fields_of(entry)
+            lock = "lock_" + path.split("_")[0]
+            if index < 3 and (fields.get(lock) or (0, 0, 0))[index]:
+                return
+            full = (f'pose.bones["{_quoted(bone)}"].' if bone else "") + path
+            key = "OBJECT", name, full, index
+            if key in self.drivers or full in self._curves_of(info) and \
+                    index in self._curves_of(info)[full]:
+                return
+            limits = None
+            for con in entry.get("constraints") or ():
+                f = self.fields_of(con)
+                kind = {"location": "LIMIT_LOCATION", "scale": "LIMIT_SCALE",
+                        "rotation_euler": "LIMIT_ROTATION"}[path]
+                if con.get("bpy_type") != kind or f.get("mute"):
+                    continue
+                a = "xyz"[index]
+                if path == "rotation_euler":
+                    on = f.get("use_limit_" + a)
+                    ends = [f.get(p + a, 0.0) if on else None
+                            for p in ("min_", "max_")]
+                else:
+                    ends = [f.get(p + a, 0.0) if f.get("use_" + p + a)
+                            else None for p in ("min_", "max_")]
+                if ends != [None, None]:
+                    limits = ends
+            size = math.dist(table[bone]["head"], table[bone]["tail"]) \
+                if bone else 1.0
+            usual = {"location": (-size, size), "scale": (0.0, 2.0),
+                     "rotation_euler": (-math.pi / 2, math.pi / 2)}[path]
+            old = found.get(key)
+            lo, hi, exact = old or (None, None, False)
+            if limits and None not in limits:
+                lo, hi, exact = limits[0], limits[1], True
+                if lo == hi:
+                    return
+            elif not exact and low is not None:
+                lo = low if lo is None else min(lo, low)
+                hi = high if hi is None else max(hi, high)
+            elif lo is None and limits:
+                a, b = limits
+                lo = a if a is not None else b - 2 * size
+                hi = b if b is not None else a + 2 * size
+            if old is None or lo is not None:
+                found[key] = lo, hi, exact
+            usuals[key] = usual, bone or name, name, path, index
+        usuals = {}
+
+        def reads(driver):
+            for var in driver["variables"]:
+                for t in var["targets"]:
+                    if var["type_int"] == 0:
+                        key = self.property_of(t)
+                        if key is None or key in self.drivers:
+                            continue
+                        m = _BONE_PATH.match(key[2])
+                        path = m.group(2).lstrip(".") if m else key[2]
+                        if key[0] == "OBJECT" and path in self.AXES:
+                            source(key[1], _plain(m.group(1)) if m else None,
+                                   path, key[3])
+                        elif _PROP_PATH.match(path):
+                            self._add_property(key)
+                    elif var["type_int"] == 3:
+                        channel = t["transChan"]
+                        path = ("location", "rotation_euler", "scale")[
+                            min(2, channel // 3)] if channel < 9 else (
+                                "scale" if channel == 9 else "rotation_euler")
+                        for i in (0, 1, 2) if channel > 8 else (channel % 3,):
+                            source(t["id_name"], t["pchan_name"] or None,
+                                   path, i)
+                    elif var["type_int"] in (1, 2):
+                        path = "location" if var["type_int"] == 2 \
+                            else "rotation_euler"
+                        for i in (0, 1, 2):
+                            source(t["id_name"], t["pchan_name"] or None,
+                                   path, i)
+        self._known = set()
+        for key, driver in self.drivers.items():
+            if key[0] != "KEY" or key[1] in used:
+                reads(driver)
+        for name, info in self.objects.items():
+            owners = [info, *(info.get("pose") or {}).values()]
+            for con in [c for o in owners for c in o.get("constraints") or ()]:
+                kind, f = con.get("bpy_type"), self.fields_of(con)
+                target = getattr(f.get("target"), "name", None)
+                if target not in self.objects or f.get("mute"):
+                    continue
+                bone = f.get("subtarget") or None
+                if kind == "TRANSFORM":
+                    way = f.get("map_from", "LOCATION")
+                    path, end, rest = {
+                        "LOCATION": ("location", "", 0.0),
+                        "ROTATION": ("rotation_euler", "_rot", 0.0),
+                        "SCALE": ("scale", "_scale", 1.0)}[way]
+                    for i, a in enumerate("xyz"):
+                        low, high = [float(f.get(
+                            f"from_{m}_{a}{end}", rest))
+                            for m in ("min", "max")]
+                        if low != high:
+                            source(target, bone, path, i,
+                                   min(low, high, rest), max(low, high, rest))
+                elif kind == "ACTION" and not f.get("use_eval_time"):
+                    way, a = f.get("transform_channel",
+                                   "LOCATION_X").split("_")
+                    path = {"LOCATION": "location", "SCALE": "scale"}.get(
+                        way, "rotation_euler")
+                    ends = [float(f.get(m) or 0.0) for m in ("min", "max")]
+                    if path == "rotation_euler":
+                        ends = [math.radians(v) for v in ends]
+                    if ends[0] != ends[1]:
+                        source(target, bone, path, "XYZ".index(a),
+                               min(*ends, 0.0), max(*ends, 0.0))
+        several = {}
+        for key, (_u, label, name, path, _i) in usuals.items():
+            several[name, label] = several.get((name, label), 0) + 1
+        for key, (usual, label, name, path, index) in usuals.items():
+            lo, hi, _exact = found[key]
+            if lo is None:
+                lo, hi = usual
+            text = label + self.AXES[path]
+            if several[name, label] > 1:
+                text += " " + "XYZ"[index]
+            self._add_control([key], text, name, lo, hi, angle=path[0] == "r")
+            self._sliding.add(name)
+        self._add_shape_keys(shown)
+        # every bone and object may be moved with the list of bones
+        if len(self.controls) > 600:
+            self.note("sliders", f"{len(self.controls) - 600} of them")
+            del self.controls[600:]
+        if any(d for k, d in self.drivers.items() if k[0] == "OBJECT"
+               and k[2].startswith("modifiers[")):
+            self.note("sliders that change modifiers", "drivers")
+        if any((m.get("anim") or {}).get("drivers") or (
+                (m.get("nodetree") or {}).get("anim") or {}).get("drivers")
+                for m in self.exp.materials.values()):
+            self.note("sliders that change materials", "drivers")
+
+    def _add_control(self, keys, name, group, low, high, whole=False,
+                     angle=False, tip="", default=None):
+        value = self.base.read(*keys[0]) or 0.0
+        entry = {"id": [json.dumps(k) for k in keys], "n": name, "g": group,
+                 "v": value, "lo": min(low, value), "hi": max(high, value)}
+        for k, v in (("int", whole), ("deg", angle), ("tip", tip)):
+            if v:
+                entry[k] = v
+        if default is not None:
+            entry["d"] = default
+        self.controls.append(entry)
+
+    def _add_property(self, key):
+        """Slider for a custom property that a driver reads."""
+        kind, name, path, _index = key
+        if key in self._known or name is None:
+            return
+        self._known.add(key)
+        m = _BONE_PATH.match(path)
+        owner, group = None, name
+        if kind == "OBJECT":
+            info = self.objects.get(name) or {}
+            owner = info.get("idprops")
+            if m:
+                bone = _plain(m.group(1))
+                owner = ((info.get("pose") or {}).get(bone) or {}).get("props")
+                path = m.group(2)
+        elif kind == "SCENE":
+            owner = self.scene.get("idprops")
+        else:
+            owner = ((self.exp.armatures if kind == "ARMATURE"
+                      else self.meshes).get(name) or {}).get("idprops")
+        prop = _plain(_PROP_PATH.match(path).group(1))
+        value = self.base.read(*key)
+        if value is None or not owner:
+            return
+        ui = getattr(owner, "ui", {}).get(prop) or {}
+        low, high = [ui.get("soft_" + e, ui.get(e)) for e in ("min", "max")]
+        saved = owner.get(prop)
+        flag = isinstance(saved, bool)
+        if flag or low is None or not abs(low) < 1e5:
+            low = 0.0 if flag or value >= 0 else -max(1.0, 2 * abs(value))
+        if flag or high is None or not abs(high) < 1e5:
+            high = 1.0 if flag else max(1.0, 2 * abs(value))
+        self._add_control(
+            [key], f"{prop} ({_plain(m.group(1))})" if m and any(
+                c["n"] == prop for c in self.controls) else prop,
+            group, float(low), float(high), isinstance(saved, int),
+            ui.get("subtype") == "ANGLE", str(ui.get("description") or ""))
+
+    def _add_shape_keys(self, shown):
+        """One slider for all shape keys with the same name."""
+        out, seen = {}, set()
+        for name in self.sources:
+            info = self.objects[name]
+            data = info.get("data_name")
+            if info["bpy_type"] != "MESH" or data in seen or \
+                    not self.meshes.get(data):
+                continue
+            seen.add(data)
+            for k in self._live_keys(self.meshes[data]):
+                path = f'key_blocks["{_quoted(k["name"])}"].value'
+                key = "KEY", data, path, 0
+                if key not in self.drivers:
+                    out.setdefault(k["name"], []).append((key, k))
+        for name, keys in out.items():
+            lows = [float(k.get("slider_min") or 0.0) for _key, k in keys]
+            highs = [float(k.get("slider_max", 1.0)) for _key, k in keys]
+            self._add_control([key for key, _k in keys], name, "Shape keys",
+                              min(lows), max(highs))
+
+    def _pose_list(self):
+        """Bones that can be moved by hand: [name, free channels as bits,
+        values, length]."""
+        out = []
+        for name in sorted({rig for _n, rig, _b in self.skins.values()}):
+            info, bones = self.objects[name], []
+            for bone, item in self.bone_table(name).items():
+                entry = (info.get("pose") or {}).get(bone) or {}
+                if entry.get("hide") or len(bones) >= 1500:
+                    continue
+                fields = self.fields_of(entry)
+                first, free = f'pose.bones["{_quoted(bone)}"].', 0
+                for k, path in enumerate(("location", "rotation_euler")):
+                    lock = fields.get("lock_" + path.split("_")[0]) or (0,) * 3
+                    for i in (0, 1, 2):
+                        if not lock[i] and ("OBJECT", name, first + path,
+                                            i) not in self.drivers:
+                            free |= 1 << (3 * k + i)
+                if item.get("parent") and self.fields_of(item).get(
+                        "use_connect"):
+                    free &= ~7
+                if not free:
+                    continue
+                turn = (entry.get("eul") or (0, 0, 0)) if int_val(
+                    entry.get("rotmode")) > 0 else (0, 0, 0)
+                bones.append([bone, free, [round(float(v), 6) for v in [
+                    *(entry.get("loc") or (0, 0, 0)), *turn]],
+                    round(math.dist(item["head"], item["tail"]), 6),
+                    int(bool(fields.get("custom_shape")))])
+            bones.sort(key=lambda b: -b[4])
+            out.append({"n": name, "bones": bones})
+        return out
+
     @staticmethod
-    def _pack(shape):
+    def _pack(shape, extra):
         """Arrays for the browser, as little as possible."""
         out = {"co": _packed(array("f", (c for v in shape.verts
                                          for c in v[:3])))}
@@ -18905,8 +22021,13 @@ class ScenePreview:
                 out["tags"] = _packed(array("H", (
                     min(max(t, 0), 65535) for t in shape.tags)))
         if shape.uvs is not None:
-            out["uv"] = _packed(array("f", (
-                c for face in shape.uvs for uv in face for c in uv[:2])))
+            n = 2 * max(1, len(extra.get("uvn", ())))
+            for name, a, b in (("uv", 0, 2), ("uv2", 2, n),
+                               ("col", n, n + 3 * extra.get("cn", 0))):
+                if b > a:
+                    out[name] = _packed(array("f", (
+                        c for face in shape.uvs for uv in face
+                        for c in uv[a:b])))
         if shape.lines:
             out["lines"] = _packed(array("I", (
                 i for pair in shape.lines for i in pair)))
@@ -18937,7 +22058,25 @@ def _packed(values):
     return base64.b64encode(values.tobytes()).decode("ascii")
 
 
-def scene_preview(exp):
+_PREVIEWS = {}  # the latest previews of the web UI: id -> ScenePreview
+_PREVIEWS_LOCK = threading.Lock()
+
+
+def _keep_preview(preview, scene):
+    """The viewer asks for images and poses of this preview later on."""
+    key = secrets.token_urlsafe(12)
+    preview.release()
+    with _PREVIEWS_LOCK:
+        for old in list(_PREVIEWS)[:-3]:
+            del _PREVIEWS[old]
+        _PREVIEWS[key] = preview
+    scene["id"] = key
+    for i, image in enumerate(scene["images"]):
+        if image["size"]:
+            image["url"] = f"/api/preview/image?id={key}&n={i}"
+
+
+def scene_preview(exp, keep=False):
     """Data for the 3D viewer, None if there is nothing to show."""
     try:
         preview = ScenePreview(exp)
@@ -18945,24 +22084,27 @@ def scene_preview(exp):
         if scene is None and preview.notes:
             exp.warn("The 3D preview has nothing to show, the script is not "
                      "affected. Left out: " + ", ".join(preview.notes))
+        if scene and keep:
+            _keep_preview(preview, scene)
         return scene
     except Exception as e:
         exp.warn(f"The 3D preview could not be made: {e}")
         return None
 
 
-def analyze_blend(data, filename="scene.blend"):
+def analyze_blend(data, filename="scene.blend", keep=False):
     """Look into a .blend: version, number of objects, meshes, materials,
     vertices and polygons, images (with the size of packed files), animation
     and the 3D preview. The UI uses it to preset the options."""
     with _NoGC():
-        return _analyze_blend(data, filename)
+        return _analyze_blend(data, filename, keep)
 
 
-def _analyze_blend(data, filename):
+def _analyze_blend(data, filename, keep):
     exp = BlendExporter(data, filename=filename, options={})
     exp.extract_all()
     images = [{"name": i["name"], "packed": i.get("packed") is not None,
+               "file": re.split(r"[/\\]", i.get("filepath") or "")[-1],
                "size": len(i.get("packed") or b"")}
               for i in exp.images.values()]
     result = {
@@ -18982,7 +22124,7 @@ def _analyze_blend(data, filename):
         "actions": len(exp.actions),
         "curves": len(exp.curves),
         "texts": len(exp.texts),
-        "scene_preview": scene_preview(exp),
+        "scene_preview": scene_preview(exp, keep),
         "warnings": exp.warnings[:50],
     }
     # parts missing in the preview because they could not be read
@@ -19050,7 +22192,8 @@ def _export_blend_to_code(data, filename, options, progress):
     if _opts.get("preview") and (st["reduced"] or st["truncated"]):
         # the browser shows what is left of the reduced meshes
         _emit(90, "Preparing preview")
-        st["scene_preview"] = scene_preview(exp)
+        st["scene_preview"] = scene_preview(
+            exp, bool(options.get("keep_preview")))
     st["code_chars"] = len(code)
     st["warnings"] = list(exp.warnings)
     st["output_bytes"] = _nbytes
@@ -19292,6 +22435,21 @@ INDEX_HTML = r'''<!DOCTYPE html>
   #previewCanvas:active { cursor:grabbing; }
   .preview-card .cap { font-size:12.5px; color:#8b8b96; margin-top:8px; text-align:center; }
   .preview-card .cap b { color:#f0f0f4; }
+  .pose { margin-top:12px; padding:12px 14px; border:1px solid #2c2c36; border-radius:10px; background:#15151b; }
+  .pose-head { display:flex; gap:10px; align-items:center; flex-wrap:wrap; margin-bottom:8px; font-size:13.5px; }
+  .pose-head input, .pose-head select { flex:1; min-width:110px; max-width:260px; }
+  .pose-head button { margin-left:auto; }
+  .pose-list { max-height:300px; overflow:auto; display:grid; grid-template-columns:repeat(auto-fill,minmax(270px,1fr)); gap:4px 18px; }
+  .pose-list h4 { grid-column:1/-1; margin:8px 0 2px; font-size:12px; color:#8b8b96; font-weight:600; }
+  .pose-row { display:flex; align-items:center; gap:8px; font-size:13px; min-width:0; }
+  .pose-row span { flex:0 0 40%; overflow:hidden; text-overflow:ellipsis; white-space:nowrap; }
+  .pose-row input[type=range] { flex:1; min-width:60px; }
+  .pose-row output { flex:0 0 46px; text-align:right; font-variant-numeric:tabular-nums; color:#a9a9b5; }
+  .pose-row.changed span { color:#ff9d5c; }
+  #poseBones { margin-top:12px; }
+  .missing { margin-top:10px; padding:10px 12px; border:1px solid #7a5a1e; border-radius:10px; background:#241c0e;
+    color:#f0cf8e; font-size:13px; }
+  .missing button { margin:6px 6px 0 0; }
   .preview-tools { display:flex; gap:8px; align-items:center; margin-bottom:10px;
                    font-size:13px; color:#9c9ca6; flex-wrap:wrap; }
   #err { white-space: pre-wrap; }
@@ -19309,7 +22467,7 @@ INDEX_HTML = r'''<!DOCTYPE html>
       <div class="small">Multiple selection possible · zstd-compressed files are supported automatically</div>
       <div id="fname"></div>
     </div>
-    <input type="file" id="file" accept=".blend" hidden multiple>
+    <input type="file" id="file" hidden multiple>
   </div>
 
   <div class="card" id="step2" style="display:none">
@@ -19375,6 +22533,28 @@ INDEX_HTML = r'''<!DOCTYPE html>
         <span id="animLabel" class="small" style="flex:0 0 auto"></span>
       </div>
       <div class="cap"><b id="previewInfo"></b> · Drag = orbit · Wheel = zoom · Shift+drag = pan · Double-click = reset</div>
+      <div id="poseBox" class="pose" style="display:none">
+        <div class="pose-head">
+          <b>Sliders of the model</b>
+          <input type="search" id="poseFilter" placeholder="Search…" aria-label="Search sliders">
+          <button id="poseReset" class="secondary" type="button">Reset sliders</button>
+        </div>
+        <div id="poseList" class="pose-list"></div>
+        <div id="poseBones" style="display:none">
+          <div class="pose-head"><b>Move a bone</b>
+            <select id="poseBone" aria-label="Bone"></select>
+          </div>
+          <div id="poseBoneList" class="pose-list"></div>
+        </div>
+        <div class="cap" id="poseNote"></div>
+      </div>
+      <div id="missingBox" class="missing" style="display:none">
+        <span id="missingText"></span>
+        <button id="addTexBtn" class="secondary" type="button">Add texture files…</button>
+        <button id="addTexDirBtn" class="secondary" type="button">Add texture folder…</button>
+        <input type="file" id="texFiles" accept="image/*,.tga,.dds,.tif,.tiff,.psd" hidden multiple>
+        <input type="file" id="texFolder" hidden multiple webkitdirectory>
+      </div>
       <div class="cap" id="previewNotes"></div>
     </div>
   <div id="status"></div>
@@ -19489,8 +22669,126 @@ INDEX_HTML = r'''<!DOCTYPE html>
     }
     document.getElementById('optHint').textContent = notes.join(' ');
   }
+  // ---- Sliders of the model ----
+  function sliderRow(c, onInput){
+    var row = document.createElement('label'), name = document.createElement('span'), input = document.createElement('input'), out = document.createElement('output');
+    var k = c.deg ? 180 / Math.PI : 1, start = c.v * k, size = (c.hi - c.lo) * k;
+    row.className = 'pose-row'; row.title = c.n + (c.tip ? ': ' + c.tip : '') + ' (double-click = reset)';
+    name.textContent = c.n;
+    input.type = 'range'; input.min = c.lo * k; input.max = c.hi * k; input.step = c.int ? 1 : (size / 400 || 0.01);
+    function show(v){ out.textContent = (c.int ? Math.round(v) : v.toFixed(c.deg ? 0 : 2)) + (c.deg ? '°' : ''); }
+    function back(){ input.value = start; show(start); row.classList.remove('changed'); }
+    input.addEventListener('input', function(){ row.classList.add('changed'); show(+input.value); onInput(+input.value / k); });
+    row.addEventListener('dblclick', function(e){ e.preventDefault(); back(); onInput(null); });
+    row.appendChild(name); row.appendChild(input); row.appendChild(out);
+    back(); row.back = back;
+    return row;
+  }
+  function setupSliders(scene){
+    var box = document.getElementById('poseBox'), list = document.getElementById('poseList');
+    var controls = scene && scene.id && scene.controls || [], rigs = scene && scene.id && scene.rigs || [];
+    rigs = rigs.filter(function(r){ return r.bones.length; });
+    viewer.onState(function(error){ if (error) document.getElementById('poseNote').textContent = error; });
+    box.style.display = controls.length || rigs.length ? 'block' : 'none';
+    list.innerHTML = '';
+    var groups = {}, order = [];
+    controls.forEach(function(c){ if (!groups[c.g]){ groups[c.g] = []; order.push(c.g); } groups[c.g].push(c); });
+    order.forEach(function(g){
+      var h = document.createElement('h4');
+      h.textContent = g; list.appendChild(h);
+      groups[g].forEach(function(c){ list.appendChild(sliderRow(c, function(v){ viewer.setSlider(c.id, v); })); });
+    });
+    document.getElementById('poseFilter').value = '';
+    document.getElementById('poseFilter').style.display = controls.length > 12 ? '' : 'none';
+    document.getElementById('poseNote').textContent = controls.length ? ''
+      : 'This model has no drivers or shape keys, but its bones can be moved.';
+    var sel = document.getElementById('poseBone'), bones = [];
+    sel.innerHTML = '<option value="">Choose a bone…</option>';
+    document.getElementById('poseBoneList').innerHTML = '';
+    document.getElementById('poseBones').style.display = rigs.length ? '' : 'none';
+    rigs.forEach(function(r){
+      var part = document.createElement('optgroup');
+      part.label = r.n;
+      r.bones.forEach(function(b){
+        var op = document.createElement('option');
+        op.value = bones.length; op.textContent = b[0]; part.appendChild(op);
+        bones.push({ rig: r.n, bone: b, rows: null });
+      });
+      sel.appendChild(part);
+    });
+    sel.onchange = function(){
+      var into = document.getElementById('poseBoneList'), chosen = bones[sel.value];
+      into.innerHTML = '';
+      if (!chosen) return;
+      if (!chosen.rows) chosen.rows = [0, 1, 2, 3, 4, 5].filter(function(i){ return chosen.bone[1] >> i & 1; }).map(function(i){
+        var turn = i > 2, v = chosen.bone[2][i], far = turn ? Math.PI : 2 * chosen.bone[3];
+        var path = 'pose.bones["' + chosen.bone[0].replace(/\\/g, '\\\\').replace(/"/g, '\\"') + '"].' + (turn ? 'rotation_euler' : 'location');
+        var id = JSON.stringify(['OBJECT', chosen.rig, path, i % 3]);
+        return sliderRow({ n: (turn ? 'Rotation ' : 'Location ') + 'XYZ'[i % 3], v: v, lo: Math.min(v, -far), hi: Math.max(v, far), deg: turn },
+          function(value){ viewer.setSlider([id], value); });
+      });
+      chosen.rows.forEach(function(row){ into.appendChild(row); });
+    };
+    document.getElementById('poseReset').onclick = function(){
+      list.querySelectorAll('.pose-row').forEach(function(row){ row.back(); });
+      bones.forEach(function(b){ (b.rows || []).forEach(function(row){ row.back(); }); });
+      viewer.resetSliders();
+    };
+  }
+  document.getElementById('poseFilter').addEventListener('input', function(){
+    var want = this.value.toLowerCase();
+    document.querySelectorAll('#poseList .pose-row').forEach(function(row){
+      row.style.display = row.firstChild.textContent.toLowerCase().indexOf(want) < 0 ? 'none' : '';
+    });
+  });
+
+  // ---- Texture files next to the .blend ----
+  function addTextures(files){
+    viewer.addFiles(files);
+    setTimeout(showMissing, 300);
+  }
+  function showMissing(){
+    var list = viewer.missing(), lost = [], other = [];
+    list.forEach(function(m){ (m.why === 'format' ? other : lost).push(m.name); });
+    function some(a){ return a.slice(0, 6).join(', ') + (a.length > 6 ? ' and ' + (a.length - 6) + ' more' : ''); }
+    var text = '';
+    if (lost.length) text += lost.length + (lost.length > 1 ? ' textures are' : ' texture is') + ' not inside the .blend: ' + some(lost)
+      + '. Add the files here, or in Blender choose “Pack Resources” in the menu File, External Data, save, and open the file again. ';
+    if (other.length) text += 'The browser cannot show the format of: ' + some(other) + '.';
+    document.getElementById('missingText').textContent = text;
+    document.getElementById('missingBox').style.display = text ? 'block' : 'none';
+    ['addTexBtn', 'addTexDirBtn'].forEach(function(id){ document.getElementById(id).style.display = lost.length ? '' : 'none'; });
+  }
+  function isBlend(f){ return /\.blend\d*$/i.test(f.name) || !/\.(png|jpe?g|webp|bmp|gif|avif|tga|dds|tiff?|psd|exr|hdr|jp2)$/i.test(f.name); }
+  [['addTexBtn', 'texFiles'], ['addTexDirBtn', 'texFolder']].forEach(function(p){
+    var input = document.getElementById(p[1]);
+    document.getElementById(p[0]).addEventListener('click', function(){ input.click(); });
+    input.addEventListener('change', function(){ addTextures([].slice.call(input.files)); input.value = ''; });
+  });
+  // The script gets the added textures too: send them to the server first.
+  function sendTextures(){
+    var added = viewer.addedFiles(), jobs = [];
+    var names = imagesOfFile.map(function(i){ return i.packed || !i.file ? '' : i.file.toLowerCase(); });
+    // only the first file was analyzed: the others may need any of them
+    if (pendingFiles.length > 1) names = Object.keys(added);
+    names.forEach(function(name){
+      var f = name && added[name];
+      if (!f) return;
+      f.sent = f.sent || fetch('/api/texture', { method: 'POST', headers: { 'X-Filename': encodeURIComponent(f.name) }, body: f })
+        .then(function(r){ return r.json(); }).then(function(j){ return j.id || ''; });
+      jobs.push(f.sent);
+    });
+    return Promise.all(jobs).catch(function(){ return []; });
+  }
+  var imagesOfFile = [], selection = 0;  // counts, to ignore late answers
   function selectFiles(files){
     if (!files || !files.length || running) return;
+    var blends = files.filter(isBlend), others = files.filter(function(f){ return !isBlend(f); });
+    var mine = blends.length ? ++selection : selection;
+    if (blends.length) viewer.forgetFiles();  // another model, other textures
+    if (others.length) addTextures(others);
+    if (!blends.length) return;
+    files = blends;
     pendingFiles = files.slice();
     fnameEl.textContent = files.map(function(f){ return f.name + ' (' + fmtSize(f.size) + ')'; }).join(', ');
     document.getElementById('step2').style.display = 'block';
@@ -19507,6 +22805,7 @@ INDEX_HTML = r'''<!DOCTYPE html>
       body: file
     }).then(function(r){ return r.json().then(function(j){ return {ok: r.ok, j: j}; }); })
       .then(function(res){
+        if (mine !== selection) return;
         if (!res.ok || res.j.error){
           document.getElementById('analysis').innerHTML = '';
           setError('Analysis: ' + (res.j.error || 'Unknown error.'));
@@ -19514,6 +22813,7 @@ INDEX_HTML = r'''<!DOCTYPE html>
           return;
         }
         renderAnalysis(res.j);
+        imagesOfFile = res.j.images || [];
         setupPreview(res.j.scene_preview);
         if (!res.j.scene_preview) setWarnings(res.j.warnings);
         convertBtn.disabled = false;
@@ -19522,6 +22822,7 @@ INDEX_HTML = r'''<!DOCTYPE html>
           : ' Ready – adjust the options above if needed, then convert.';
       })
       .catch(function(e){
+        if (mine !== selection) return;
         document.getElementById('analysis').innerHTML = '';
         setError('Analysis failed: ' + e.message);
         document.getElementById('convertHint').textContent = ' Please try again or choose another file.';
@@ -19635,10 +22936,12 @@ INDEX_HTML = r'''<!DOCTYPE html>
   }
   function parseOne(file){
     setConvProgress(1, 'Uploading ' + file.name + ' …');
-    return fetch('/api/convert?' + params(), {
-      method: 'POST',
-      headers: { 'X-Filename': encodeURIComponent(file.name) },
-      body: file
+    return sendTextures().then(function(ids){
+      return fetch('/api/convert?' + params() + '&textures=' + ids.filter(Boolean).join(','), {
+        method: 'POST',
+        headers: { 'X-Filename': encodeURIComponent(file.name) },
+        body: file
+      });
     }).then(function(r){ return r.json().then(function(j){ return {ok: r.ok, j: j}; }); })
       .then(function(res){
         if (!res.ok || res.j.error){
@@ -19657,7 +22960,7 @@ INDEX_HTML = r'''<!DOCTYPE html>
   // makes the same picture on a 2D canvas (also with "?software" in the URL).
   var viewer = (function(){
     var box = document.getElementById('previewBox');
-    var canvas = null, gl = null, prog = null, uni = {}, trash = [];
+    var canvas = null, gl = null, uni = {}, programs = {}, blank = null, trash = [];
     var data = null, geoms = [], images = [], batches = [], grid = null;
     var origin = [0, 0, 0], bounds = [], focus = null, reach = 1;
     var view = null, mode = 0, only = '', frame = -1, queued = false;
@@ -19749,7 +23052,8 @@ INDEX_HTML = r'''<!DOCTYPE html>
                 count: d.count || 0, size: d.size, groups: [], lines: null,
                 sizes: d.sizes ? decode(d.sizes, Uint32Array) : null,
                 loose: d.lines ? decode(d.lines, Uint32Array) : null,
-                uv: d.uv ? decode(d.uv, Float32Array) : null };
+                uv: d.uv ? decode(d.uv, Float32Array) : null, uv2: d.uv2 ? decode(d.uv2, Float32Array) : null,
+                col: d.col ? decode(d.col, Float32Array) : null, uvn: d.uvn || [], box: d.box };
       var tags = d.tags ? decode(d.tags, Uint16Array) : null, f, n, s, t;
       var room = {}, order = [];
       for (f = 0; f < g.count; f++){
@@ -19780,6 +23084,8 @@ INDEX_HTML = r'''<!DOCTYPE html>
         for (var k = 0; k < tri.length; k++)
           index[room[t]++] = g.uv ? s + tri[k] : loops[s + tri[k]];
       }
+      if (d.keys) g.morph = { names: d.keys, saved: d.kv, values: d.kv, frames: d.ka, parts: {}, start: g.co.slice() };
+      if (d.bones || d.keys) g.rest = perCorner(g, g.co);
       if (d.bones) g.skin = { bones: d.bones, rest: g.co.slice(), index: decode(d.bi, Uint16Array),
                               weight: decode(d.bw, Float32Array), mats: decode(d.bm, Float32Array) };
       finish(g);
@@ -19797,23 +23103,86 @@ INDEX_HTML = r'''<!DOCTYPE html>
       }
       g.lo = lo; g.hi = hi;
     }
+    function shape(g){
+      // positions with the shape keys, before the bones
+      var m = g.morph, to = g.skin ? g.skin.rest : g.co;
+      to.set(m.start);
+      m.values.forEach(function(value, n){
+        var part = m.parts[n], by = value - m.saved[n];
+        if (!by) return;
+        if (!part){ fetchPart(g, n); return; }
+        if (!part.i) return;
+        for (var k = 0; k < part.i.length; k++){
+          var v = 3 * part.i[k];
+          to[v] += by * part.d[3*k]; to[v+1] += by * part.d[3*k+1]; to[v+2] += by * part.d[3*k+2];
+        }
+      });
+    }
+    function fetchPart(g, n){
+      // what a shape key moves is only loaded when somebody uses it
+      var scene = data, part = g.morph.parts[n] = {};
+      if (!scene.id) return;
+      fetch('/api/preview/morph?id=' + scene.id + '&g=' + geoms.indexOf(g) + '&k=' + encodeURIComponent(g.morph.names[n]))
+        .then(function(r){ if (!r.ok) throw new Error('HTTP ' + r.status); return r.json(); })
+        .then(function(j){
+          part.i = decode(j.i, Uint32Array); part.d = decode(j.d, Float32Array);
+          if (data === scene){ shape(g); bend(g, frame); draw(); }
+        }).catch(function(e){ if (window.console) console.warn('Shape key ' + g.morph.names[n] + ': ' + e.message); });
+    }
     function bend(g, i){
       // move the vertices with the bones at a frame of the animation
-      var k = g.skin, co = g.co, m = k.mats, first = i * k.bones * 12;
-      for (var v = 0; v < co.length / 3; v++){
-        var x = k.rest[3*v], y = k.rest[3*v+1], z = k.rest[3*v+2], X = 0, Y = 0, Z = 0, sum = 0;
-        for (var j = 4*v; j < 4*v + 4; j++){
-          var w = k.weight[j], b = first + 12 * k.index[j];
-          if (!w) continue;
-          sum += w;
-          X += w * (m[b]*x + m[b+1]*y + m[b+2]*z + m[b+3]);
-          Y += w * (m[b+4]*x + m[b+5]*y + m[b+6]*z + m[b+7]);
-          Z += w * (m[b+8]*x + m[b+9]*y + m[b+10]*z + m[b+11]);
+      var k = g.skin, co = g.co;
+      if (k){
+        var m = state && state.bones[g.number] || k.mats;
+        var frames = m.length / (12 * k.bones), first = Math.max(0, Math.min(i, frames - 1)) * k.bones * 12;
+        for (var v = 0; v < co.length / 3; v++){
+          var x = k.rest[3*v], y = k.rest[3*v+1], z = k.rest[3*v+2], X = 0, Y = 0, Z = 0, sum = 0;
+          for (var j = 4*v; j < 4*v + 4; j++){
+            var w = k.weight[j], b = first + 12 * k.index[j];
+            if (!w) continue;
+            sum += w;
+            X += w * (m[b]*x + m[b+1]*y + m[b+2]*z + m[b+3]);
+            Y += w * (m[b+4]*x + m[b+5]*y + m[b+6]*z + m[b+7]);
+            Z += w * (m[b+8]*x + m[b+9]*y + m[b+10]*z + m[b+11]);
+          }
+          if (sum){ co[3*v] = X; co[3*v+1] = Y; co[3*v+2] = Z; }
+          else { co[3*v] = x; co[3*v+1] = y; co[3*v+2] = z; }
         }
-        if (sum){ co[3*v] = X; co[3*v+1] = Y; co[3*v+2] = Z; }
       }
       finish(g);
       if (gl && g.vao){ upload(g.bufs.pos, g.pos); upload(g.bufs.nor, g.nor); }
+    }
+    // -- Sliders --
+    function refresh(i){
+      // show the state of the sliders, or a frame without changes
+      geoms.forEach(function(g){
+        if (g.morph){
+          var old = g.morph.values.join();
+          g.morph.values = state && state.keys[g.number] || (g.morph.frames && i >= 0 ? g.morph.frames[i] : g.morph.saved);
+          if (g.morph.values.join() !== old){ shape(g); if (!g.skin) bend(g, i); }
+        }
+        if (g.skin) bend(g, i);
+      });
+    }
+    function ask(){
+      // one request at a time; the last wish wins
+      if (asking || !data || !data.id) { again = asking; return; }
+      var scene = data, keys = Object.keys(changes), at = frame;
+      if (!keys.length){ state = null; refresh(frame); batches.forEach(place); measure(); draw(); return; }
+      asking = true; again = false;
+      fetch('/api/preview/state', { method: 'POST', body: JSON.stringify({ id: scene.id,
+        frame: scene.anim && at >= 0 ? scene.anim.start + at * scene.anim.step : null, changes: changes }) })
+        .then(function(r){ return r.json().then(function(j){ if (!r.ok) throw new Error(j.error); return j; }); })
+        .then(function(j){
+          if (data !== scene) return;
+          var places = decode(j.places, Float32Array), n;
+          state = { bones: {}, keys: j.keys, places: {} };
+          for (n in j.bones) state.bones[n] = decode(j.bones[n], Float32Array);
+          j.items.forEach(function(item, k){ state.places[item] = places.subarray(12*k, 12*k + 12); });
+          refresh(at); batches.forEach(place); draw();
+          onState('');
+        }).catch(function(e){ if (data === scene) onState(e.message); })
+        .then(function(){ asking = false; if (again) ask(); });
     }
     function textGeom(t){
       // a text in the font of the browser, drawn on a rectangle
@@ -19879,6 +23248,7 @@ INDEX_HTML = r'''<!DOCTYPE html>
     // -- Scene --
     function matrixAt(item, i){
       var m = item.m;
+      if (state && state.places[item.number]) return state.places[item.number];
       if (i >= 0 && item.a !== undefined){
         var o = (item.a * data.anim.count + i) * 12;
         m = data.moved.subarray(o, o + 12);
@@ -19900,7 +23270,7 @@ INDEX_HTML = r'''<!DOCTYPE html>
       data.items.forEach(function(item){
         if (only && item.n !== only) return;
         var g = geoms[item.g], m = matrixAt(item, frame), lo = [0,0,0], hi = [0,0,0];
-        if (!g || g.lo[0] > g.hi[0]) return;
+        if (!g || g.lo[0] > g.hi[0] || !(m[0] || m[1] || m[2] || m[4] || m[5] || m[6])) return;
         for (var a = 0; a < 3; a++){
           lo[a] = hi[a] = m[4*a + 3];
           for (var b = 0; b < 3; b++){
@@ -20065,31 +23435,87 @@ INDEX_HTML = r'''<!DOCTYPE html>
 
     // -- WebGL --
     var VERTEX = '#version 300 es\n'
-      + 'in vec3 p; in vec3 n; in vec2 uv; in vec4 m0; in vec4 m1; in vec4 m2;\n'
-      + 'uniform mat4 vp; uniform vec3 eye; uniform vec2 scale; out vec3 at; out vec3 nn; out vec2 tc;\n'
+      + 'in vec3 p; in vec3 n; in vec2 uv; in vec4 m0; in vec4 m1; in vec4 m2; in vec2 uv2; in vec3 col; in vec3 o;\n'
+      + 'uniform mat4 vp; uniform vec3 eye; uniform vec2 scale; uniform ivec2 pick;\n'
+      + 'out vec3 at; out vec3 nn; out vec2 tc; out vec2 V0; out vec2 V1; out vec3 vcol; out vec3 vo; out vec3 vn;\n'
       + 'void main(){ vec4 q = vec4(p, 1.0); vec3 w = vec3(dot(m0, q), dot(m1, q), dot(m2, q));\n'
-      + ' at = w - eye; tc = uv * scale;\n'
+      + ' at = w - eye; tc = uv * scale; vcol = col; vo = o; vn = n;\n'
+      + ' V0 = pick.x == 0 ? uv : pick.x == 1 ? uv2 : vec2(0); V1 = pick.y == 0 ? uv : pick.y == 1 ? uv2 : vec2(0);\n'
       + ' nn = vec3(dot(cross(m1.xyz, m2.xyz), n), dot(cross(m2.xyz, m0.xyz), n), dot(cross(m0.xyz, m1.xyz), n));\n'
       + ' gl_Position = vp * vec4(w, 1.0); }';
     var FRAGMENT = '#version 300 es\n'
-      + 'precision highp float; in vec3 at; in vec3 nn; in vec2 tc; out vec4 result;\n'
+      + 'precision highp float; precision highp int; in vec3 at; in vec3 nn; in vec2 tc; in vec2 V0; in vec2 V1; in vec3 vcol; in vec3 vo; in vec3 vn; out vec4 result;\n'
       + 'uniform mat3 cam; uniform vec4 color; uniform vec4 look; uniform int kind; uniform bool ortho; uniform sampler2D tex;\n'
-      + 'void main(){\n'
-      + ' if (kind == 3){ result = vec4(pow(color.rgb, vec3(0.4545)), color.a); return; }\n'
-      + ' vec3 base = color.rgb;\n'
-      + ' if (kind > 0){ vec4 t = texture(tex, tc); if (t.a < 0.4) discard; if (kind == 1) base *= t.rgb; }\n'
-      + ' vec3 v = ortho ? cam[2] : normalize(-at);\n'
+      + 'vec3 facing_way(vec3 v){\n'
       + ' vec3 g = cross(dFdx(at), dFdy(at)); float len = length(g); g = len > 0.0 ? g / len : v;\n'
       + ' if (dot(g, v) < 0.0) g = -g;\n'
-      + ' vec3 n = g;\n'
-      + ' if (look.w > 0.5 && dot(nn, nn) > 0.0){ vec3 s = normalize(nn); if (dot(s, g) < 0.0) s = -s; if (dot(s, g) > 0.35) n = s; }\n'
-      + ' vec3 l1 = normalize(cam * vec3(-0.5, 0.75, 0.65)); vec3 l2 = normalize(cam * vec3(0.85, 0.1, 0.4));\n'
-      + ' float shine = pow(max(dot(n, normalize(l1 + v)), 0.0), mix(140.0, 8.0, look.y)) * mix(0.8, 0.06, look.y);\n'
-      + ' float light = 0.2 + 0.16 * (n.z * 0.5 + 0.5) + 0.72 * max(dot(n, l1), 0.0) + 0.2 * max(dot(n, l2), 0.0);\n'
-      + ' float rim = pow(1.0 - max(dot(n, v), 0.0), 4.0) * 0.25 * (1.0 - look.y * 0.7);\n'
-      + ' vec3 c = base * light * (1.0 - 0.35 * look.x) + mix(vec3(1.0), base * 2.5, look.x) * (shine * (0.35 + look.x) + rim);\n'
-      + ' c = mix(c, base * 1.1, look.z);\n'
+      + ' if (look.w > 0.5 && dot(nn, nn) > 0.0){ vec3 s = normalize(nn); if (dot(s, g) < 0.0) s = -s; if (dot(s, g) > 0.35) g = s; }\n'
+      + ' return g; }\n'
+      + 'vec3 l1(){ return normalize(cam * vec3(-0.5, 0.75, 0.65)); }\n'
+      + 'float light(vec3 n){ return 0.2 + 0.16 * (n.z * 0.5 + 0.5) + 0.72 * max(dot(n, l1()), 0.0) + 0.2 * max(dot(n, normalize(cam * vec3(0.85, 0.1, 0.4))), 0.0); }\n'
+      + 'vec3 lighted(vec3 base, vec3 n, vec3 v, float metal, float rough){\n'
+      + ' float shine = pow(max(dot(n, normalize(l1() + v)), 0.0), mix(140.0, 8.0, rough)) * mix(0.8, 0.06, rough);\n'
+      + ' float rim = pow(1.0 - max(dot(n, v), 0.0), 4.0) * 0.25 * (1.0 - rough * 0.7);\n'
+      + ' return base * light(n) * (1.0 - 0.35 * metal) + mix(vec3(1.0), base * 2.5, metal) * (shine * (0.35 + metal) + rim); }\n';
+    var SIMPLE = 'void main(){\n'
+      + ' if (kind == 3){ result = vec4(pow(color.rgb, vec3(0.4545)), color.a); return; }\n'
+      + ' vec3 base = color.rgb;\n'
+      + ' if (kind > 0){ vec4 t = texture(tex, tc); if (kind == 2 && t.a < 0.4) discard; if (kind == 1) base *= t.rgb; }\n'
+      + ' vec3 v = ortho ? cam[2] : normalize(-at); vec3 n = facing_way(v);\n'
+      + ' vec3 c = mix(lighted(base, n, v, look.x, look.y), base * 1.1, look.z);\n'
       + ' result = vec4(pow(min(c, vec3(1.0)), vec3(0.4545)), color.a); }';
+    // Materials with textures bring the function surface() of their node tree.
+    var MATERIAL = 'struct S { vec3 c; vec3 g; float a; float m; float r; };\n'
+      + 'uniform vec3 low; uniform vec3 size; uniform vec3 eye; uniform bool cut;\n'
+      + 'vec3 rest, normal, color_, facing, seen; vec2 U0, U1;\n'
+      + '#define color color_\n'
+      + 'vec3 ray(){ return seen; }\n'
+      + 'float lit(){ return clamp(light(normal) - 0.2, 0.0, 1.0); }\n'
+      + 'S mixS(S a, S b, float f){ f = clamp(f, 0.0, 1.0); float x = a.a * (1.0 - f), y = b.a * f, t = x + y;\n'
+      + ' if (t < 1e-5) return S(mix(a.c, b.c, f), mix(a.g, b.g, f), t, 0.0, 1.0); f = y / t;\n'
+      + ' return S(mix(a.c, b.c, f), mix(a.g, b.g, f), t, mix(a.m, b.m, f), mix(a.r, b.r, f)); }\n'
+      + 'S addS(S a, S b){ return S(a.c * a.a + b.c * b.a, a.g * a.a + b.g * b.a, max(a.a, b.a), max(a.m, b.m), min(a.r, b.r)); }\n'
+      + 'vec3 coded(vec3 c){ return mix(c * 12.92, 1.055 * pow(max(c, 0.0), vec3(0.4166667)) - 0.055, step(0.0031308, c)); }\n'
+      + 'vec4 image(sampler2D t, vec2 p, int edge){ vec2 h = 0.5 / vec2(textureSize(t, 0)), q = p, x = dFdx(p), y = dFdy(p);\n'
+      + ' if (edge > 3){ edge -= 4; x.x -= floor(x.x + 0.5); y.x -= floor(y.x + 0.5); }\n'
+      + ' if (edge == 1) q = clamp(p, h, 1.0 - h); if (edge == 3) q = 1.0 - abs(mod(p, 2.0) - 1.0);\n'
+      + ' vec4 c = textureGrad(t, q, x, y); return edge == 2 && (p.x < 0.0 || p.y < 0.0 || p.x > 1.0 || p.y > 1.0) ? vec4(0) : c; }\n';
+    var SHADED = 'void main(){ seen = ortho ? cam[2] : normalize(-at); normal = facing_way(seen); rest = vo; color_ = vcol; facing = normalize(vn + 1e-9); U0 = V0; U1 = V1;\n'
+      + ' S s = surface(); s.a = clamp(s.a, 0.0, 1.0); if (cut){ if (s.a < 0.5) discard; s.a = 1.0; } if (s.a < 0.01) discard;\n'
+      + ' vec3 c = max(lighted(max(s.c, 0.0), normal, seen, clamp(s.m, 0.0, 1.0), clamp(s.r, 0.0, 1.0)) + s.g, 0.0);\n'
+      + ' result = vec4(pow(min(c, vec3(1.0)), vec3(0.4545)), s.a); }';
+    function program(fragment, names){
+      var prog = gl.createProgram(), uni = { prog: prog };
+      [[gl.VERTEX_SHADER, VERTEX], [gl.FRAGMENT_SHADER, fragment]].forEach(function(s){
+        var sh = gl.createShader(s[0]);
+        gl.shaderSource(sh, s[1]); gl.compileShader(sh);
+        if (!gl.getShaderParameter(sh, gl.COMPILE_STATUS)) throw new Error(gl.getShaderInfoLog(sh));
+        gl.attachShader(prog, sh);
+      });
+      ['p', 'n', 'uv', 'm0', 'm1', 'm2', 'uv2', 'col', 'o'].forEach(function(name, i){ gl.bindAttribLocation(prog, i, name); });
+      gl.linkProgram(prog);
+      if (!gl.getProgramParameter(prog, gl.LINK_STATUS)) throw new Error(gl.getProgramInfoLog(prog));
+      ['vp', 'eye', 'scale', 'cam', 'color', 'look', 'kind', 'ortho', 'tex', 'pick', 'low', 'size', 'cut', 'K'].forEach(function(name){
+        uni[name] = gl.getUniformLocation(prog, name);
+      });
+      return uni;
+    }
+    function programOf(x){
+      // the program of a material with a node tree, null if it does not work
+      if (programs[x.code] === undefined){
+        try {
+          var code = FRAGMENT + MATERIAL + 'uniform vec4 K[' + Math.max(1, Math.ceil(x.k.length / 4)) + '];\n'
+            + x.i.map(function(_, i){ return 'uniform sampler2D t' + i + ';\n'; }).join('') + data.codes[x.code] + SHADED;
+          var u = programs[x.code] = program(code);
+          gl.useProgram(u.prog);
+          x.i.forEach(function(_, i){ gl.uniform1i(gl.getUniformLocation(u.prog, 't' + i), i); });
+        } catch (e){
+          programs[x.code] = null;
+          if (window.console) console.warn('Material shown without its nodes: ' + e.message);
+        }
+      }
+      return programs[x.code];
+    }
     function upload(buf, values){
       gl.bindBuffer(gl.ARRAY_BUFFER, buf);
       gl.bufferData(gl.ARRAY_BUFFER, values, gl.STATIC_DRAW);
@@ -20100,20 +23526,8 @@ INDEX_HTML = r'''<!DOCTYPE html>
       try {
         gl = canvas.getContext('webgl2', { antialias: true, alpha: true, premultipliedAlpha: false, preserveDrawingBuffer: true });
         if (!gl) return false;
-        prog = gl.createProgram();
-        [[gl.VERTEX_SHADER, VERTEX], [gl.FRAGMENT_SHADER, FRAGMENT]].forEach(function(s){
-          var sh = gl.createShader(s[0]);
-          gl.shaderSource(sh, s[1]); gl.compileShader(sh);
-          if (!gl.getShaderParameter(sh, gl.COMPILE_STATUS)) throw new Error(gl.getShaderInfoLog(sh));
-          gl.attachShader(prog, sh);
-        });
-        ['p', 'n', 'uv', 'm0', 'm1', 'm2'].forEach(function(name, i){ gl.bindAttribLocation(prog, i, name); });
-        gl.linkProgram(prog);
-        if (!gl.getProgramParameter(prog, gl.LINK_STATUS)) throw new Error(gl.getProgramInfoLog(prog));
-        ['vp', 'eye', 'scale', 'cam', 'color', 'look', 'kind', 'ortho', 'tex'].forEach(function(name){
-          uni[name] = gl.getUniformLocation(prog, name);
-        });
-        gl.useProgram(prog);
+        uni = program(FRAGMENT + SIMPLE);
+        programs = {}; blank = null;
         gl.enable(gl.DEPTH_TEST);
         gl.pixelStorei(gl.UNPACK_FLIP_Y_WEBGL, true);
         gl.blendFuncSeparate(gl.SRC_ALPHA, gl.ONE_MINUS_SRC_ALPHA, gl.ONE, gl.ONE_MINUS_SRC_ALPHA);
@@ -20131,7 +23545,7 @@ INDEX_HTML = r'''<!DOCTYPE html>
       canvas.setAttribute('aria-label', '3D preview: drag to orbit, mouse wheel to zoom, arrow keys to rotate');
       canvas.title = 'Drag to orbit · wheel to zoom · Shift+drag to pan';
       box.appendChild(canvas);
-      gl = null; prog = null;
+      gl = null;
       if (software || !start3d()){
         if (gl){ gl = null; newCanvas(true); return; }
         canvas.setAttribute('data-renderer', 'software');
@@ -20152,7 +23566,7 @@ INDEX_HTML = r'''<!DOCTYPE html>
       var g = b.g;
       if (!g.bufs){
         g.bufs = {};
-        ['pos', 'nor', 'uv'].forEach(function(k){
+        ['pos', 'nor', 'uv', 'uv2', 'col', 'rest'].forEach(function(k){
           if (g[k]){ g.bufs[k] = gl.createBuffer(); upload(g.bufs[k], g[k]); trash.push(g.bufs[k]); }
         });
         gl.bindVertexArray(null);
@@ -20163,9 +23577,10 @@ INDEX_HTML = r'''<!DOCTYPE html>
       g.vao = true;
       b.vao = gl.createVertexArray(); b.buf = gl.createBuffer();
       gl.bindVertexArray(b.vao);
-      [['pos', 0, 3], ['nor', 1, 3], ['uv', 2, 2]].forEach(function(s){
-        if (!g.bufs[s[0]]) return;
-        gl.bindBuffer(gl.ARRAY_BUFFER, g.bufs[s[0]]);
+      [['pos', 0, 3], ['nor', 1, 3], ['uv', 2, 2], ['uv2', 6, 2], ['col', 7, 3], ['rest', 8, 3]].forEach(function(s){
+        var buf = g.bufs[s[0]] || (s[0] === 'rest' && g.bufs.pos);
+        if (!buf) return;
+        gl.bindBuffer(gl.ARRAY_BUFFER, buf);
         gl.enableVertexAttribArray(s[1]);
         gl.vertexAttribPointer(s[1], s[2], gl.FLOAT, false, 0, 0);
       });
@@ -20190,30 +23605,60 @@ INDEX_HTML = r'''<!DOCTYPE html>
       if (image.texture || !image.source) return image.texture;
       var t = image.texture = gl.createTexture();
       trash.push(t);
+      gl.activeTexture(gl.TEXTURE0);
       gl.bindTexture(gl.TEXTURE_2D, t);
       gl.texImage2D(gl.TEXTURE_2D, 0, gl.SRGB8_ALPHA8, gl.RGBA, gl.UNSIGNED_BYTE, image.source);
       gl.generateMipmap(gl.TEXTURE_2D);
       gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, gl.LINEAR_MIPMAP_LINEAR);
       return t;
     }
+    function nothing(){
+      // stands for images that are missing or still loading
+      if (!blank){
+        blank = gl.createTexture();
+        gl.activeTexture(gl.TEXTURE0);
+        gl.bindTexture(gl.TEXTURE_2D, blank);
+        gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA, 1, 1, 0, gl.RGBA, gl.UNSIGNED_BYTE, new Uint8Array([140, 140, 150, 255]));
+      }
+      return blank;
+    }
     function draw3d(W, H, dpr){
       var p = projection(W / H), m = p.m, b = p.b;
       gl.viewport(0, 0, canvas.width, canvas.height);
       gl.clearColor(0, 0, 0, 0); gl.depthMask(true);
       gl.clear(gl.COLOR_BUFFER_BIT | gl.DEPTH_BUFFER_BIT);
-      gl.uniformMatrix4fv(uni.vp, true, [].concat(m[0], m[1], m[2], m[3]));
-      gl.uniform3fv(uni.eye, p.eye);
-      gl.uniformMatrix3fv(uni.cam, false, [].concat(b.r, b.u, b.b));
-      gl.uniform1i(uni.ortho, view.ortho ? 1 : 0);
+      var ready = [];
+      function use(u){
+        gl.useProgram(u.prog);
+        if (ready.indexOf(u) >= 0) return;
+        ready.push(u);
+        gl.uniformMatrix4fv(u.vp, true, [].concat(m[0], m[1], m[2], m[3]));
+        gl.uniform3fv(u.eye, p.eye);
+        gl.uniformMatrix3fv(u.cam, false, [].concat(b.r, b.u, b.b));
+        gl.uniform1i(u.ortho, view.ortho ? 1 : 0);
+      }
       gl.enable(gl.BLEND);
       gl.enable(gl.POLYGON_OFFSET_FILL); gl.polygonOffset(1, 1);
       function lines(batch, which, color){
         var g = batch.g, count = (which === 'loose' ? g.loose : edgesOf(g)).length;
         if (!count) return;
+        use(uni);
         gl.uniform1i(uni.kind, 3); gl.uniform4fv(uni.color, color);
         gl.bindVertexArray(batch.vao);
         gl.bindBuffer(gl.ELEMENT_ARRAY_BUFFER, lineBuffer(g, which));
         gl.drawElementsInstanced(gl.LINES, count, gl.UNSIGNED_INT, 0, batch.items.length);
+      }
+      function material(u, look, g, group){
+        var x = look.x, box = g.box || g.lo.concat(g.hi), k = new Float32Array(4 * Math.max(1, Math.ceil(x.k.length / 4)));
+        var found = x.i.map(function(i){ return texture(images[i]) || nothing(); });
+        use(u);
+        k.set(x.k); gl.uniform4fv(u.K, k);
+        found.forEach(function(t, i){ gl.activeTexture(gl.TEXTURE0 + i); gl.bindTexture(gl.TEXTURE_2D, t); });
+        gl.uniform2i(u.pick, x.u.length ? g.uvn.indexOf(x.u[0]) : -1, x.u.length > 1 ? g.uvn.indexOf(x.u[1]) : -1);
+        gl.uniform3f(u.low, box[0], box[1], box[2]);
+        gl.uniform3f(u.size, box[3] - box[0] || 1, box[4] - box[1] || 1, box[5] - box[2] || 1);
+        gl.uniform1i(u.cut, x.cut && look.a > 0.99 ? 1 : 0);
+        gl.uniform4f(u.look, look.m, look.r, look.e, group.tag & 1);
       }
       function fill(clear){
         batches.forEach(function(batch){
@@ -20221,9 +23666,13 @@ INDEX_HTML = r'''<!DOCTYPE html>
           batch.g.groups.forEach(function(group){
             var look = lookOf(batch, group.tag), image = batch.g.mask || images[look.t];
             if ((look.a < 0.99) !== clear || look.a < 0.02) return;
-            var t = batch.g.uv && image && texture(image), s = look.s || [1, 1];
+            var u = !batch.g.mask && look.x && programOf(look.x);
             gl.bindVertexArray(batch.vao);
             gl.bindBuffer(gl.ELEMENT_ARRAY_BUFFER, batch.g.bufs.index);
+            if (u){ material(u, look, batch.g, group); gl.drawElementsInstanced(gl.TRIANGLES, group.count, gl.UNSIGNED_INT, 4 * group.start, batch.items.length); return; }
+            var t = batch.g.uv && image && texture(image), s = look.s || [1, 1];
+            use(uni);
+            gl.activeTexture(gl.TEXTURE0);
             if (t) gl.bindTexture(gl.TEXTURE_2D, t);
             gl.uniform2fv(uni.scale, batch.g.mask ? [1, 1] : s);
             gl.uniform1i(uni.kind, batch.g.mask ? 2 : (t ? 1 : 0));
@@ -20461,11 +23910,248 @@ INDEX_HTML = r'''<!DOCTYPE html>
     }
     window.addEventListener('resize', draw);
 
+    var state = null, changes = {}, asking = false, again = false, onState = function(){};
+
+    // -- Images --
+    var added = {};  // files of the user: name in small letters -> File
+    function loadImage(image){
+      var d = image.info, file = added[d.f.toLowerCase()], source;
+      if (d.made) source = Promise.resolve(madeImage(d.made));
+      else if (d.size && d.url) source = fetch(d.url).then(function(r){ if (!r.ok) throw new Error('HTTP ' + r.status); return r.arrayBuffer(); }).then(readImage);
+      else if (file) source = file.arrayBuffer().then(readImage);
+      else { image.missing = 'file'; return; }
+      image.missing = null;
+      source.then(function(found){ return forCard(found); }).then(function(found){
+        image.source = found; image.pixels = null; draw();
+      }).catch(function(e){
+        image.missing = 'format';
+        if (window.console) console.warn('Image ' + d.n + ': ' + e.message);
+        showMissing();
+      });
+    }
+    function canvasOf(w, h, fn){
+      var c = document.createElement('canvas');
+      c.width = w; c.height = h;
+      fn(c.getContext('2d'));
+      return c;
+    }
+    function madeImage(m){
+      // images that Blender makes itself: one color or a grid for UVs
+      var plain = 'rgb(' + m.slice(1, 4).map(function(v){ return Math.round(255 * Math.pow(Math.max(0, Math.min(1, v)), 0.4545)); }).join() + ')';
+      return canvasOf(m[0] === 'BLANK' ? 1 : 512, m[0] === 'BLANK' ? 1 : 512, function(x){
+        x.fillStyle = plain; x.fillRect(0, 0, 512, 512);
+        if (m[0] !== 'BLANK') for (var i = 0; i < 256; i++){
+          var a = i % 16, b = i >> 4, dark = (a + b) % 2;
+          x.fillStyle = m[0] === 'COLOR_GRID' ? 'hsl(' + (a * 22 + b * 40) % 360 + ',55%,' + (dark ? 45 : 62) + '%)' : (dark ? '#707070' : '#a8a8a8');
+          x.fillRect(a * 32, b * 32, 32, 32);
+        }
+      });
+    }
+    function readImage(buffer){
+      // Browsers know PNG, JPEG, WebP, GIF, BMP, AVIF. Others are read here.
+      var b = new Uint8Array(buffer), v = new DataView(buffer), start = String.fromCharCode(b[0], b[1], b[2], b[3]);
+      if (start === 'DDS ') return readDDS(b, v);
+      if (start === '8BPS') return readPSD(b, v);
+      if (start === 'II*\0' || start === 'MM\0*') return readTIFF(b, v);
+      var blob = new Blob([buffer]);
+      return createImageBitmap(blob).then(function(found){ found.blob = blob; return found; }, function(e){
+        var type = b[2], bits = b[16];
+        if (b[1] < 2 && [1, 2, 3, 9, 10, 11].indexOf(type) >= 0 && [8, 15, 16, 24, 32].indexOf(bits) >= 0) return readTGA(b, v);
+        throw new Error('unknown image format');
+      });
+    }
+    function readTGA(b, v){
+      var type = b[2] & 7, w = v.getUint16(12, true), h = v.getUint16(14, true), bits = b[16], desc = b[17];
+      var at = 18 + b[0], first = v.getUint16(3, true), count = b[1] ? v.getUint16(5, true) : 0, map = at, step = (b[7] + 7) >> 3;
+      if (!w || !h || w * h > 1e8) throw new Error('damaged TGA file');
+      at += count * step;
+      var out = new ImageData(w, h), d = out.data, size = (bits + 7) >> 3, some = false;
+      function color(o, p, n){
+        if (n === 1){ d[o] = d[o+1] = d[o+2] = b[p]; d[o+3] = 255; }
+        else if (n === 2){ var c = b[p] | b[p+1] << 8; d[o] = (c >> 10 & 31) * 255 / 31; d[o+1] = (c >> 5 & 31) * 255 / 31; d[o+2] = (c & 31) * 255 / 31; d[o+3] = 255; }
+        else { d[o] = b[p+2]; d[o+1] = b[p+1]; d[o+2] = b[p]; d[o+3] = n === 4 ? b[p+3] : 255; }
+        if (d[o+3]) some = true;
+      }
+      var run = 0, raw = true, packed = b[2] > 8;
+      for (var i = 0; i < w * h; i++){
+        if (packed && !run){ raw = b[at] < 128; run = (b[at++] & 127) + 1; }
+        var x = i % w, y = (i - x) / w;
+        if (desc & 16) x = w - 1 - x;
+        if (!(desc & 32)) y = h - 1 - y;
+        if (type === 1) color(4 * (y * w + x), map + ((size === 2 ? b[at] | b[at+1] << 8 : b[at]) - first) * step, step);
+        else color(4 * (y * w + x), at, size);
+        if (!packed || raw) at += size;
+        if (packed && !--run && !raw) at += size;
+      }
+      if (!some) for (i = 3; i < d.length; i += 4) d[i] = 255;  // no alpha after all
+      return out;
+    }
+    function readDDS(b, v){
+      var h = v.getUint32(12, true), w = v.getUint32(16, true), flags = v.getUint32(80, true), at = 128;
+      var name = String.fromCharCode(b[84], b[85], b[86], b[87]), kind = { DXT1: 1, DXT2: 2, DXT3: 2, DXT4: 3, DXT5: 3, ATI1: 4, BC4U: 4, ATI2: 5, BC5U: 5 }[name];
+      if (flags & 4 && name === 'DX10'){
+        var f = v.getUint32(128, true); at = 148;
+        kind = f >= 70 && f <= 72 ? 1 : f <= 75 && f > 72 ? 2 : f <= 78 && f > 75 ? 3 : f >= 79 && f <= 81 ? 4 : f >= 82 && f <= 84 ? 5 : f >= 27 && f <= 29 ? 6 : f >= 87 && f <= 91 ? 7 : 0;
+      }
+      var out = new ImageData(w, h), d = out.data, i, k;
+      if (!(flags & 4) || kind > 5){
+        var bits = kind ? 32 : v.getUint32(88, true), n = bits >> 3;
+        var masks = kind === 6 ? [255, 65280, 16711680, 4278190080] : kind === 7 ? [16711680, 65280, 255, 4278190080]
+          : [92, 96, 100, 104].map(function(o){ return v.getUint32(o, true); });
+        if (flags & 0x20000) masks = [masks[0], masks[0], masks[0], flags & 1 ? masks[3] : 0];
+        for (i = 0; i < w * h; i++){
+          var c = 0;
+          for (k = 0; k < n; k++) c += b[at + i * n + k] * Math.pow(256, k);
+          for (k = 0; k < 4; k++){
+            var m = masks[k] >>> 0, low = m & -m;
+            d[4*i + k] = m ? ((c & m) >>> 0) / (low >>> 0) * 255 / (m / (low >>> 0)) : 255;
+          }
+        }
+        return out;
+      }
+      if (!kind) throw new Error('DDS format ' + name + ' is not supported');
+      function ramp(p, k, X, Y){
+        // block of one channel: two values and 3 bits per pixel
+        var a = b[p], c = b[p+1], t = [a, c], i;
+        for (i = 1; i < 7; i++) t.push(a > c ? ((7-i)*a + i*c) / 7 : i < 5 ? ((5-i)*a + i*c) / 5 : i === 5 ? 0 : 255);
+        for (i = 0; i < 16; i++){
+          var x = X + i % 4, y = Y + (i >> 2), bit = 3 * i, w2 = b[p+2+(bit>>3)] | (b[p+3+(bit>>3)] || 0) << 8;
+          if (x < w && y < h) d[4 * (y*w + x) + k] = t[w2 >> (bit & 7) & 7];
+        }
+      }
+      for (var Y = 0; Y < h; Y += 4) for (var X = 0; X < w; X += 4){
+        if (kind > 3){
+          for (i = 0; i < 16; i++) if (X + i%4 < w && Y + (i>>2) < h){ k = 4 * ((Y + (i>>2)) * w + X + i%4); d[k+2] = 255; d[k+3] = 255; }
+          ramp(at, 0, X, Y); at += 8;
+          if (kind === 5){ ramp(at, 1, X, Y); at += 8; }
+          continue;
+        }
+        var alpha = at;
+        if (kind > 1) at += 8;
+        var p = v.getUint16(at, true), q = v.getUint16(at + 2, true), cs = [p, q].map(function(c){ return [(c >> 11) * 255 / 31, (c >> 5 & 63) * 255 / 63, (c & 31) * 255 / 31, 255]; });
+        for (i = 1; i < 3; i++) cs.push(p > q || kind > 1 ? [0, 1, 2, 3].map(function(k){ return ((3-i) * cs[0][k] + i * cs[1][k]) / 3; })
+          : i === 1 ? [0, 1, 2, 3].map(function(k){ return (cs[0][k] + cs[1][k]) / 2; }) : [0, 0, 0, 0]);
+        for (i = 0; i < 16; i++){
+          var x = X + i % 4, y = Y + (i >> 2), col = cs[b[at + 4 + (i >> 2)] >> 2 * (i % 4) & 3], o = 4 * (y*w + x);
+          if (x >= w || y >= h) continue;
+          for (k = 0; k < 4; k++) d[o + k] = col[k];
+          if (kind === 2) d[o + 3] = (b[alpha + (i >> 1)] >> 4 * (i & 1) & 15) * 17;
+        }
+        if (kind === 3) ramp(alpha, 3, X, Y);
+        at += 8;
+      }
+      return out;
+    }
+    function unpackBits(b, at, end, out, o, size){
+      for (var stop = o + size; at < end && o < stop;){
+        var n = b[at++];
+        if (n < 128) for (n++; n--;) out[o++] = b[at++];
+        else if (n > 128){ for (n = 257 - n; n--;) out[o++] = b[at]; at++; }
+      }
+    }
+    function readPSD(b, v){
+      var n = v.getUint16(12), h = v.getUint32(14), w = v.getUint32(18), bits = v.getUint16(22), how = v.getUint16(24), at = 26;
+      for (var i = 0; i < 3; i++) at += 4 + v.getUint32(at);
+      var packed = v.getUint16(at), size = w * (bits >> 3), line = new Uint8Array(size), out = new ImageData(w, h), d = out.data;
+      if (bits < 8 || bits > 16 || packed > 1 || (how !== 3 && how !== 1)) throw new Error('this kind of PSD file is not supported');
+      at += 2;
+      var sizes = at;
+      if (packed) at += 2 * n * h;
+      d.fill(255);
+      for (var c = 0; c < Math.min(n, how === 3 ? 4 : 1); c++) for (var y = 0; y < h; y++){
+        var len = packed ? v.getUint16(sizes + 2 * (c * h + y)) : size;
+        if (packed) unpackBits(b, at, at + len, line, 0, size); else line.set(b.subarray(at, at + size));
+        at += len;
+        for (var x = 0; x < w; x++){
+          var o = 4 * (y * w + x), z = line[x * (bits >> 3)];
+          if (how === 1) d[o] = d[o+1] = d[o+2] = z; else d[o + c] = z;
+        }
+      }
+      return out;
+    }
+    function lzw(b, out){
+      var o = 0, bit = 0, width = 9, from = [], length = [], last = -1, next = 258;
+      while (bit + width <= b.length * 8 && o < out.length){
+        var p = bit >> 3, code = ((b[p] << 16 | (b[p+1] || 0) << 8 | (b[p+2] || 0)) >> (24 - width - (bit & 7))) & ((1 << width) - 1);
+        bit += width;
+        if (code === 257) break;
+        if (code === 256){ width = 9; next = 258; last = -1; continue; }
+        var start = o;
+        if (code < 256) out[o++] = code;
+        else {
+          var known = code < next, s = known ? from[code] : from[-1], n = known ? length[code] : length[-1];
+          for (var i = 0; i < n; i++) out[o++] = out[s + i];
+          if (!known) out[o++] = out[s];
+        }
+        if (last >= 0){ from[next] = from[-1]; length[next] = length[-1] + 1; next++; }
+        from[-1] = start; length[-1] = o - start; last = code;
+        if (next + 1 >= 1 << width && width < 12) width++;
+      }
+    }
+    function readTIFF(b, v){
+      var little = b[0] === 73, tags = {}, at = v.getUint32(4, little);
+      function values(o){
+        var type = v.getUint16(o + 2, little), n = v.getUint32(o + 4, little), size = { 1: 1, 3: 2, 4: 4 }[type] || 0, list = [];
+        if (!size) return list;
+        var p = n * size > 4 ? v.getUint32(o + 8, little) : o + 8;
+        for (var i = 0; i < n; i++, p += size) list.push(size === 1 ? b[p] : size === 2 ? v.getUint16(p, little) : v.getUint32(p, little));
+        return list;
+      }
+      for (var i = 0; i < v.getUint16(at, little); i++) tags[v.getUint16(at + 2 + 12*i, little)] = values(at + 2 + 12*i);
+      function tag(n, other){ return tags[n] && tags[n].length ? tags[n][0] : other; }
+      var w = tag(256), h = tag(257), bits = tag(258, 1), how = tag(259, 1), n = tag(277, 1), rows = Math.min(h, tag(278, h)), kind = tag(262, 1);
+      if (!tags[273] || (bits !== 8 && bits !== 16) || tag(339, 1) !== 1 || tag(284, 1) !== 1 || [1, 5, 8, 32773, 32946].indexOf(how) < 0)
+        throw new Error('this kind of TIFF file is not supported');
+      var line = w * n * bits / 8, all = new Uint8Array(line * h);
+      return Promise.all(tags[273].map(function(p, i){
+        var part = b.subarray(p, p + tags[279][i]), room = all.subarray(i * rows * line, Math.min(h, (i + 1) * rows) * line);
+        if (how === 1) room.set(part.subarray(0, room.length));
+        else if (how === 5) lzw(part, room);
+        else if (how === 32773) unpackBits(part, 0, part.length, room, 0, room.length);
+        else return new Response(new Blob([part]).stream().pipeThrough(new DecompressionStream('deflate'))).arrayBuffer().then(function(a){
+          room.set(new Uint8Array(a).subarray(0, room.length));
+        });
+      })).then(function(){
+        var out = new ImageData(w, h), d = out.data, k = bits / 8, high = little && k === 2 ? 1 : 0;
+        for (var y = 0; y < h; y++){
+          if (tag(317, 1) === 2) for (var x = n * k; x < line; x += k){
+            var o = y * line + x;
+            if (k === 1) all[o] += all[o - n];
+            else { var hi = high ? 1 : 0, s = (all[o+hi] << 8 | all[o+1-hi]) + (all[o-2*n+hi] << 8 | all[o-2*n+1-hi]); all[o+hi] = s >> 8; all[o+1-hi] = s; }
+          }
+          for (x = 0; x < w; x++) for (var c = 0; c < 4; c++){
+            var from = n < 3 ? (c < 3 ? 0 : n > 1 ? 1 : -1) : (c < n ? c : -1);
+            var z = from < 0 ? 255 : all[y * line + (x * n + from) * k + high];
+            d[4 * (y * w + x) + c] = n < 3 && c < 3 && kind === 0 ? 255 - z : z;
+          }
+        }
+        return out;
+      });
+    }
+    function forCard(found){
+      // The bitmap for WebGL is upside down and keeps the color of
+      // transparent pixels; the canvas for the other renderer does not.
+      var w = found.width, h = found.height, k = Math.min(1, 2048 / Math.max(w, h));
+      var W = Math.max(1, Math.round(w * k)), H = Math.max(1, Math.round(h * k));
+      function plain(){
+        return createImageBitmap(found).then(function(b){
+          var c = document.createElement('canvas');
+          c.width = W; c.height = H;
+          c.getContext('2d').drawImage(b, 0, 0, W, H);
+          return c;
+        });
+      }
+      if (!gl) return plain();
+      var how = { imageOrientation: 'flipY', premultiplyAlpha: 'none', colorSpaceConversion: 'none' };
+      if (k < 1){ how.resizeWidth = W; how.resizeHeight = H; how.resizeQuality = 'high'; }
+      return createImageBitmap(found.blob || found, how).catch(plain);
+    }
+
     return {
       load: function(scene){
         // false if the browser cannot show the scene
         if (gl) trash.forEach(function(t){
-          if (gl.isBuffer(t)) gl.deleteBuffer(t); else gl.deleteTexture(t);
+          if (t instanceof WebGLTexture) gl.deleteTexture(t); else gl.deleteBuffer(t);
         });
         trash = [];
         if (grid && gl) gl.deleteVertexArray(grid.vao);
@@ -20474,19 +24160,14 @@ INDEX_HTML = r'''<!DOCTYPE html>
         if (!scene) return false;
         if (!canvas) newCanvas(false);
         geoms = scene.geoms.map(makeGeom);
-        images = scene.images.map(function(url){
-          var image = { source: null, texture: null }, img = new Image();
-          img.onload = function(){
-            var c = document.createElement('canvas'), k = Math.min(1, 2048 / Math.max(img.width, img.height));
-            c.width = Math.max(1, Math.round(img.width * k)); c.height = Math.max(1, Math.round(img.height * k));
-            c.getContext('2d').drawImage(img, 0, 0, c.width, c.height);
-            image.source = c; draw();
-          };
-          img.src = url;
-          return image;
-        });
+        geoms.forEach(function(g, i){ g.number = i; });
+        scene.items.forEach(function(item, i){ item.number = i; });
+        state = null; changes = {}; again = false;
+        images = scene.images.map(function(d){ return { source: null, texture: null, info: d }; });
+        images.forEach(loadImage);
         data = scene;
         if (scene.anim) scene.moved = decode(scene.anim.m, Float32Array);
+        else geoms.forEach(function(g){ if (g.skin) bend(g, 0); });
         rebuild();
         return true;
       },
@@ -20494,11 +24175,29 @@ INDEX_HTML = r'''<!DOCTYPE html>
       setFrame: function(i){
         if (!data || !data.anim || i === frame) return;
         frame = i;
-        geoms.forEach(function(g){ if (g.skin) bend(g, i); });
+        if (Object.keys(changes).length){ ask(); return; }
+        refresh(i);
         batches.forEach(function(b){ if (b.moves) place(b); });
         draw();
       },
+      setSlider: function(ids, value){
+        // value null: as saved
+        ids.forEach(function(id){ if (value === null) delete changes[id]; else changes[id] = value; });
+        ask();
+      },
+      resetSliders: function(){ changes = {}; ask(); },
+      onState: function(fn){ onState = fn; },
       setMode: function(m){ mode = m; draw(); },
+      addFiles: function(files){
+        // texture files that the .blend only refers to
+        files.forEach(function(f){ added[f.name.toLowerCase()] = f; });
+        images.forEach(function(i){ if (i.missing) loadImage(i); });
+      },
+      missing: function(){
+        return images.filter(function(i){ return i.missing; }).map(function(i){ return { name: i.info.f || i.info.n, why: i.missing }; });
+      },
+      addedFiles: function(){ return added; },
+      forgetFiles: function(){ added = {}; },
       reset: reset, toCamera: toCamera, redraw: draw
     };
   })();
@@ -20537,6 +24236,8 @@ INDEX_HTML = r'''<!DOCTYPE html>
       setAnimFrame(Math.round((anim.now - anim.start) / anim.step));
     }
     viewer.show('');
+    showMissing();
+    setupSliders(scene);
   }
   // ---- Animation of the preview ----
   function setAnimFrame(idx){
@@ -20626,12 +24327,32 @@ INDEX_HTML = r'''<!DOCTYPE html>
 
   drop.addEventListener('click', function(){ fileInp.click(); });
   drop.addEventListener('keydown', function(e){ if (e.key === 'Enter' || e.key === ' '){ e.preventDefault(); fileInp.click(); } });
-  fileInp.addEventListener('change', function(){ if (fileInp.files.length) selectFiles([].slice.call(fileInp.files)); });
+  fileInp.addEventListener('change', function(){ var fs = [].slice.call(fileInp.files); fileInp.value = ''; selectFiles(fs); });
   ['dragenter','dragover'].forEach(function(ev){ drop.addEventListener(ev, function(e){ e.preventDefault(); drop.classList.add('over'); }); });
   ['dragleave','drop'].forEach(function(ev){ drop.addEventListener(ev, function(e){ e.preventDefault(); drop.classList.remove('over'); }); });
-  drop.addEventListener('drop', function(e){
-    var fs = e.dataTransfer.files && [].slice.call(e.dataTransfer.files);
-    if (fs && fs.length) selectFiles(fs);
+  // Files can be dropped anywhere, folders too: a missed target would make
+  // the browser leave the page.
+  function filesIn(entry){
+    return new Promise(function(done){
+      if (entry.isFile) return entry.file(function(f){ done([f]); }, function(){ done([]); });
+      var reader = entry.createReader(), all = [];
+      (function more(){
+        reader.readEntries(function(some){
+          if (!some.length) return Promise.all(all).then(function(lists){ done([].concat.apply([], lists)); });
+          all = all.concat(some.map(filesIn)); more();
+        }, function(){ done([]); });
+      })();
+    });
+  }
+  function known(f){ return /\.(blend\d*|png|jpe?g|webp|bmp|gif|avif|tga|dds|tiff?|psd)$/i.test(f.name); }
+  window.addEventListener('dragover', function(e){ e.preventDefault(); });
+  window.addEventListener('drop', function(e){
+    e.preventDefault();
+    var items = [].slice.call(e.dataTransfer.items || []);
+    var entries = items.map(function(i){ return i.webkitGetAsEntry && i.webkitGetAsEntry(); }).filter(Boolean);
+    if (entries.some(function(i){ return i.isDirectory; }))
+      Promise.all(entries.map(filesIn)).then(function(lists){ selectFiles([].concat.apply([], lists).filter(known)); });
+    else selectFiles([].slice.call(e.dataTransfer.files));
   });
   convertBtn.addEventListener('click', function(){
     if (pendingFiles.length && !running) runBatch(pendingFiles);
@@ -20965,6 +24686,26 @@ def _convert_worker(job_id, data, filename, options):
 _SINGLE_MODES = {"alles": 100000000, "mittel": 25000, "kompakt": 6000, "rekonstruktiv": 100000000}
 
 
+_TEXTURES = {}  # texture files next to a .blend: id -> (name, content)
+
+
+def _add_texture(name, data):
+    key = hashlib.sha1(name.encode("utf-8") + b"\0" + data).hexdigest()
+    with _JOBS_LOCK:
+        _TEXTURES.pop(key, None)
+        _TEXTURES[key] = name, data
+        while len(_TEXTURES) > 1 and sum(
+                len(d) for _n, d in _TEXTURES.values()) > _SINGLE_MAX_UPLOAD:
+            del _TEXTURES[next(iter(_TEXTURES))]
+    return key
+
+
+def _textures(keys):
+    with _JOBS_LOCK:
+        found = [_TEXTURES[k] for k in keys if k in _TEXTURES]
+    return {name.lower(): data for name, data in found}
+
+
 class _ThreadingHTTPServer(ThreadingHTTPServer):
     # On Windows this option lets two servers share a port, and requests
     # reach only one of them
@@ -21023,6 +24764,26 @@ class _SingleHandler(_BaseHTTPRequestHandler):
             self._refuse(400, "The upload is incomplete.")
             return None
         return data
+
+    def _send_state(self, data):
+        """Positions of the preview with changed sliders."""
+        try:
+            wish = json.loads(data)
+            with _PREVIEWS_LOCK:
+                view = _PREVIEWS.get(wish["id"])
+            if view is None:
+                self._send_json(404, {"error": "Open the file again."})
+                return
+            frame = wish.get("frame")
+            with view.lock:
+                found = view.state(
+                    None if frame is None else float(frame),
+                    {str(k): float(v) for k, v in wish["changes"].items()})
+        except (ValueError, KeyError, TypeError, AttributeError,
+                IndexError, RecursionError, ArithmeticError) as e:
+            self._send_json(400, {"error": f"Slider not possible: {e}"})
+            return
+        self._send_json(200, found)
 
     def _filename(self):
         name = _urlparse.unquote(self.headers.get("X-Filename") or "")
@@ -21092,6 +24853,33 @@ class _SingleHandler(_BaseHTTPRequestHandler):
             except Exception as _e:
                 self._send_json(500, {"error": "Benchmark failed: %s" % _e})
             return
+        if path == "/api/preview/image":
+            _qs = _urlparse.parse_qs(parsed.query)
+            with _PREVIEWS_LOCK:
+                _view = _PREVIEWS.get(_qs.get("id", [""])[0])
+            _n = _qs.get("n", [""])[0]
+            if _view is None or not _n.isdecimal() or \
+                    int(_n) >= len(_view.files):
+                self._send_json(404, {"error": "Unknown image."})
+            else:
+                self._send(200, _view.files[int(_n)],
+                           "application/octet-stream")
+            return
+        if path == "/api/preview/morph":
+            _qs = _urlparse.parse_qs(parsed.query)
+            with _PREVIEWS_LOCK:
+                _view = _PREVIEWS.get(_qs.get("id", [""])[0])
+            try:
+                with _view.lock:
+                    _index, _moved = _view.morph(
+                        int(_qs["g"][0]), _qs["k"][0])
+            except (AttributeError, KeyError, ValueError, IndexError,
+                    StopIteration, TypeError):
+                self._send_json(404, {"error": "Unknown shape key."})
+            else:
+                self._send_json(200, {"i": _packed(_index),
+                                      "d": _packed(_moved)})
+            return
         if path == "/api/health":
             self._send_json(200, {"ok": True})
             return
@@ -21108,7 +24896,7 @@ class _SingleHandler(_BaseHTTPRequestHandler):
         parsed = _urlparse.urlparse(self.path)
         path = parsed.path.rstrip("/")
         if path not in ("/api/check", "/api/analyze", "/api/convert",
-                        "/api/parse"):
+                        "/api/parse", "/api/texture", "/api/preview/state"):
             try:
                 unread = int(self.headers.get("Content-Length") or 0)
             except ValueError:
@@ -21133,10 +24921,16 @@ class _SingleHandler(_BaseHTTPRequestHandler):
         if data is None:
             return
         filename = self._filename()
+        if path == "/api/preview/state":
+            self._send_state(data)
+            return
+        if path == "/api/texture":
+            self._send_json(200, {"id": _add_texture(filename, data)})
+            return
         if path == "/api/analyze":
             try:
                 with _SINGLE_LOCK:
-                    _res = analyze_blend(data, filename=filename)
+                    _res = analyze_blend(data, filename=filename, keep=True)
                 self._send_json(200, _res)
             except BlendExportError as e:
                 self._send_json(400, {"error": str(e)})
@@ -21155,6 +24949,8 @@ class _SingleHandler(_BaseHTTPRequestHandler):
         options = {
             "max_verts": _SINGLE_MODES[mode],
             "preview": path == "/api/convert",
+            "keep_preview": True,
+            "textures": _textures(q("textures", "").split(",")),
             "rekonstruktiv": mode == "rekonstruktiv",
             "kompakt": mode == "kompakt",
             "comments": q("comments", "0") == "1",

@@ -3,6 +3,38 @@
 All notable changes to this project are documented here.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
+## [1.9.0] - 2026-12-23
+
+3D viewer:
+
+- Textures: the viewer now follows the material nodes, also through node
+  groups, mix nodes, color ramps, mappings, several UV maps and box, sphere
+  and tube projection. Procedural patterns are drawn as well.
+- Texture files that are not inside the `.blend` are listed, and can be added
+  as files or as a folder. The generated script then contains them too. TGA,
+  DDS, PSD and TIFF work although browsers do not know them.
+- Sliders of the model: custom properties, shape keys and slider bones of a
+  rig can be moved in the viewer, and every bone can be moved by hand.
+  Drivers, constraints and inverse kinematics (with pole, limits, locks,
+  stiffness and stretching) react as in Blender, also during an animation.
+- Files and folders can be dropped anywhere on the page.
+- Subdivision gives the exact surface of Blender.
+
+Fixed in the web page:
+
+- After a model with textures, no other one could be shown.
+- Choosing the same file again did nothing, and a slow analysis could replace
+  the one of a file chosen later.
+
+Fixed in the generated code:
+
+- Constraints between bones lost their target space (pose, local with parent,
+  local with owner orientation), because it was set before the target.
+- Limits, step, description and default of custom properties are kept, so that
+  the sliders have the same range.
+- Script texts keep "Register". A warning says that such a script, for example
+  the control panel of a rig, does not run by itself.
+
 ## [1.8.0] - 2026-12-23
 
 3D viewer:

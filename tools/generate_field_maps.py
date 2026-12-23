@@ -90,7 +90,7 @@ OBJECT_ATTRS = [
 # also writes in an older form for forward compatibility ("a|b": first that
 # exists wins).
 SPACES = {"0": "WORLD", "1": "LOCAL", "2": "POSE", "3": "LOCAL_WITH_PARENT",
-          "4": "LOCAL_OWNER_ORIENT", "5": "CUSTOM"}
+          "6": "LOCAL_OWNER_ORIENT", "5": "CUSTOM"}
 OVERRIDE_VALUES = {
     # ROTATION only exists in Geometry Nodes, the probe uses a material
     ("NODE/ShaderNodeMix", "data_type"): {

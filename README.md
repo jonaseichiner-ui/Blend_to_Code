@@ -151,12 +151,18 @@ out. If the code still does not fit, the warning says so.
   edge-collapse with topology/material/UV barriers and flip protection
   reduces it while preserving shape and materials (grid clustering
   as fallback for extreme ratios).
-- **Interactive 3D preview** in the browser: shaded surfaces with material
-  colors and image textures, whole scene or one object, orbit/zoom/pan, camera
-  view, wireframe. Collection instances, curves, NURBS, metaballs, texts and
-  the Mirror, Array, Solidify, Screw and Subdivision modifiers are rebuilt.
-  Animated objects and armatures can be played back. It uses WebGL and falls
-  back to a software renderer. Simplified parts are listed below the picture.
+- **Interactive 3D preview** in the browser: surfaces with their material
+  nodes, image textures and procedural patterns, whole scene or one object,
+  orbit/zoom/pan, camera view, wireframe. Collection instances, curves, NURBS,
+  metaballs, texts and the Mirror, Array, Solidify, Screw and Subdivision
+  modifiers are rebuilt. Animated objects and armatures can be played back. It
+  uses WebGL and falls back to a software renderer. Simplified parts are
+  listed below the picture.
+- **Sliders of the model** below the preview: custom properties, shape keys and
+  slider bones, plus every other bone. Drivers, constraints and inverse
+  kinematics follow, as in Blender.
+- **Missing textures:** image files that are not packed into the `.blend` are
+  listed. Add them in the browser, and the preview and the script contain them.
 
 ## How it works
 
@@ -191,7 +197,7 @@ out. If the code still does not fit, the warning says so.
   are skipped (noted in the generated code).
 - Physics *settings* are transferred; baked simulation caches are not.
 - The browser preview is an approximation: Geometry Nodes, other modifiers,
-  particles, constraints and procedural patterns are left out or simplified.
+  particles, sky and environment textures and drivers of materials or modifiers are left out or simplified.
   The generated code contains the real ones.
 - The whole source file is held in RAM during conversion; very large
   scenes (100 MB+) want a machine with plenty of memory (16–32 GB
