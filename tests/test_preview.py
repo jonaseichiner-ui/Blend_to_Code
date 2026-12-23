@@ -1,11 +1,16 @@
 """Data of the 3D preview against the geometry that Blender builds."""
 import base64
+import pathlib
 import struct
+import sys
 
-import bpy
 import pytest
 
-import main as b2c
+pytest.importorskip("bpy")
+import bpy  # noqa: E402
+
+sys.path.insert(0, str(pathlib.Path(__file__).resolve().parent.parent))
+import main as b2c  # noqa: E402
 
 D, O = bpy.data, bpy.ops
 
