@@ -1179,6 +1179,162 @@ def build_registered_text():
     return lambda: [(t.name, t.use_module) for t in D.texts]
 
 
+def build_driver_settings():
+    """Muted drivers, use of `self`, fallback and context properties."""
+    def driver(name, expression="v * 2"):
+        obj = add(name, None)
+        obj["p"] = 1.0
+        curve = obj.driver_add("location", 0)
+        var = curve.driver.variables.new()
+        var.name = "v"
+        var.targets[0].id, var.targets[0].data_path = obj, '["p"]'
+        curve.driver.expression = expression
+        return curve, var
+    driver("Plain")
+    driver("Self", "v + self.scale.x")[0].driver.use_self = True
+    driver("Mute")[0].mute = True
+    target = driver("Fallback")[1].targets[0]
+    target.use_fallback_value, target.fallback_value = True, 3.5
+    var = driver("Context", "1")[1]
+    var.type = "CONTEXT_PROP"
+    var.targets[0].context_property = "ACTIVE_VIEW_LAYER"
+    var.targets[0].data_path = "name"
+
+    def probe():
+        out = []
+        for name in ("Plain", "Self", "Mute", "Fallback", "Context"):
+            curve = ob(name).animation_data.drivers[0]
+            var = curve.driver.variables[0]
+            out.append((curve.mute, curve.driver.use_self, var.type, values(
+                var.targets[0], "use_fallback_value", "fallback_value",
+                "context_property", "data_path")))
+        return out
+    return probe
+
+
+def build_node_look():
+    """Muted links and how the nodes look in the editor."""
+    mat = D.materials.new("Look")
+    cube().data.materials.append(mat)
+    mat.use_nodes = True
+    nodes, links = mat.node_tree.nodes, mat.node_tree.links
+    a, b = (nodes.new("ShaderNodeMath") for _ in range(2))
+    a.name, b.name = "A", "B"
+    links.new(a.outputs[0], b.inputs[0]).is_muted = True
+    links.new(a.outputs[0], b.inputs[1])
+    a.hide, a.width = True, 333
+    b.show_options, b.use_custom_color, b.color = False, True, (.1, .2, .3)
+
+    def probe():
+        nodes = D.materials["Look"].node_tree.nodes
+        return [(k.to_socket.identifier, k.is_muted)
+                for s in nodes["B"].inputs for k in s.links] + [
+            values(nodes[n], "hide", "width", "show_options",
+                   "use_custom_color", "color") for n in "AB"]
+    return probe
+
+
+def build_hidden_parts():
+    mesh = cube().data
+    mesh.vertices[4].hide = mesh.edges[2].hide = mesh.polygons[1].hide = True
+    return lambda: [
+        sorted(tuple(sorted(e.vertices)) for e in ob().data.edges if e.hide),
+        [v.index for v in ob().data.vertices if v.hide],
+        [f.index for f in ob().data.polygons if f.hide]]
+
+
+def build_light_linking():
+    light = add("Light", D.lights.new("Light", "SPOT"))
+    lit, shadow, sub = (D.collections.new(n) for n in ("Lit", "Shadow", "Sub"))
+    bpy.context.scene.collection.children.link(sub)
+    for name in "AB":
+        obj = cube(name)
+        lit.objects.link(obj)
+        shadow.objects.link(obj)
+    lit.children.link(sub)
+    light.light_linking.receiver_collection = lit
+    light.light_linking.blocker_collection = shadow
+    lit.collection_objects[1].light_linking.link_state = "EXCLUDE"
+    lit.collection_children[0].light_linking.link_state = "EXCLUDE"
+    light.visible_camera = True
+
+    def probe():
+        light = ob("Light")
+        out = values(light, "visible_camera", "is_shadow_catcher")
+        for col in (light.light_linking.receiver_collection,
+                    light.light_linking.blocker_collection):
+            out.append((col.name, [
+                (o.name, k.light_linking.link_state) for o, k in (
+                    *zip(col.objects, col.collection_objects),
+                    *zip(col.children, col.collection_children))]))
+        return out
+    return probe
+
+
+def build_pose_settings():
+    """Mirroring and the iTaSC solver."""
+    obj = add("Rig", D.armatures.new("Rig"))
+    bpy.context.view_layer.objects.active = obj
+    bpy.ops.object.mode_set(mode="EDIT")
+    obj.data.edit_bones.new("Bone").tail = (0, 0, 1)
+    bpy.ops.object.mode_set(mode="OBJECT")
+    pose = obj.pose
+    pose.use_mirror_x = pose.use_auto_ik = True
+    pose.ik_solver = "ITASC"
+    new = {"mode": "SIMULATION", "solver": "DLS", "use_auto_step": False,
+           "reiteration_method": "ALWAYS", "translate_root_bones": True,
+           "iterations": 33, "precision": .01, "step_count": 7,
+           "step_min": .03, "step_max": .07, "feedback": 11,
+           "velocity_max": 12, "damping_max": .3, "damping_epsilon": .2}
+    for name, value in new.items():
+        setattr(pose.ik_param, name, value)
+    return lambda: values(ob("Rig").pose, "use_mirror_x", "use_auto_ik",
+                          "use_mirror_relative", "ik_solver") + values(
+        ob("Rig").pose.ik_param, *new)
+
+
+def build_action_mix():
+    """How an action is mixed with the NLA tracks below it."""
+    obj = cube()
+    obj.keyframe_insert("location", frame=1)
+    data = obj.animation_data
+    data.action_blend_type, data.action_influence = "ADD", .4
+    data.action_extrapolation, data.use_nla = "NOTHING", False
+    return lambda: values(ob().animation_data, "action_blend_type",
+                          "action_influence", "action_extrapolation",
+                          "use_nla")
+
+
+def build_image_flags():
+    image = D.images.new("Image", 4, 4)
+    image.use_fake_user = image.use_view_as_render = True
+    image.use_half_precision = False
+    return lambda: values(D.images["Image"], "use_fake_user",
+                          "use_view_as_render", "use_half_precision")
+
+
+def build_scene_render():
+    """Shutter curve, stereo views, sound switch and ray tracing."""
+    scene = bpy.context.scene
+    scene.use_audio, scene.render.use_motion_blur = False, True
+    curve = scene.render.motion_blur_shutter_curve
+    curve.curves[0].points.new(.3, .4)
+    curve.update()
+    scene.render.use_multiview = True
+    scene.render.views["left"].use = False
+    scene.render.views.new("mid").file_suffix = "_M"
+    scene.eevee.ray_tracing_options.trace_max_roughness = .25
+
+    def probe():
+        render = bpy.context.scene.render
+        points = render.motion_blur_shutter_curve.curves[0].points
+        return values(bpy.context.scene, "use_audio",
+                      "eevee.ray_tracing_options.trace_max_roughness") + [
+            [values(p, "location") for p in points],
+            [(v.name, v.use, v.file_suffix) for v in render.views]]
+    return probe
+
+
 def image_format(kind, depth):
     def build():
         settings = bpy.context.scene.render.image_settings
@@ -1214,3 +1370,31 @@ def test_feature(name, tmp_path):
     printed = run(code)
     assert probe() == before, printed
     assert "Not " not in printed
+
+
+def test_bone_parent(tmp_path):
+    """The offset of an object on a bone stays when the bone is posed."""
+    new_scene()
+    obj = add("Rig", D.armatures.new("Rig"))
+    bpy.context.view_layer.objects.active = obj
+    bpy.ops.object.mode_set(mode="EDIT")
+    obj.data.edit_bones.new("Bone").tail = (0, 0, 2)
+    bpy.ops.object.mode_set(mode="OBJECT")
+    obj.pose.bones["Bone"].location = (1, 2, 3)
+    child = cube(location=(0, .5, 0))
+    child.parent, child.parent_type, child.parent_bone = obj, "BONE", "Bone"
+    bpy.context.view_layer.update()
+    before = [round(x, 4) for x in child.matrix_world.translation]
+    code, _stats = convert(tmp_path)
+    run(code)
+    bpy.context.view_layer.update()
+    assert [round(x, 4) for x in ob().matrix_world.translation] == before
+    assert ob().parent_bone == "Bone"
+
+
+def test_freestyle_warning(tmp_path):
+    new_scene()
+    cube()
+    bpy.context.scene.render.use_freestyle = True
+    _code, stats = convert(tmp_path)
+    assert any("Freestyle" in w for w in stats["warnings"])

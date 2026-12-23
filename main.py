@@ -1033,7 +1033,7 @@ import unicodedata
 import warnings
 from array import array
 
-__version__ = "1.10.0"
+__version__ = "1.11.0"
 
 warnings.filterwarnings("ignore")
 
@@ -5550,6 +5550,11 @@ FIELD_MAPS = {
         ('line_priority', 'line_priority', 'v', None, 0),
         ('shadow_method', 'blend_shadow', 'e', (0, {0: 'NONE', 1: 'OPAQUE', 2: 'CLIP', 3: 'HASHED'}), 'OPAQUE'),
         ('surface_render_method', 'blend_method', 'e', (0, {5: 'BLENDED'}), 'DITHERED'),
+        ('lineart.use_material_mask', 'lineart.flags', 'b', (1, False), False),
+        ('lineart.use_material_mask_bits', 'lineart.transparency_mask', 'B', ((1, 2, 4, 8, 16, 32, 64, 128), False), (False, False, False, False, False, False, False, False)),
+        ('lineart.mat_occlusion', 'lineart.mat_occlusion', 'v', None, 1),
+        ('lineart.intersection_priority', 'lineart.intersection_priority', 'v', None, 0),
+        ('lineart.use_intersection_priority_override', 'lineart.flags', 'b', (4, False), False),
     ),
     'MESH': (
         ('remesh_voxel_size', 'remesh_voxel_size', 'v', None, 0.1),
@@ -8604,8 +8609,16 @@ FIELD_MAPS = {
         ('shadow_terminator_normal_offset', 'shadow_terminator_normal_offset', 'v', None, 0.0),
         ('shadow_terminator_geometry_offset', 'shadow_terminator_geometry_offset', 'v', None, 0.1),
         ('shadow_terminator_shading_offset', 'shadow_terminator_shading_offset', 'v', None, 0.0),
+        ('use_grease_pencil_lights', 'dtx', 'b', (1024, False), False),
         ('display.show_shadows', 'dtx', 'b', (512, True), True),
+        ('lineart.usage', 'lineart.usage', 'e', (0, {0: 'INHERIT', 1: 'INCLUDE', 2: 'OCCLUSION_ONLY', 4: 'EXCLUDE', 8: 'INTERSECTION_ONLY', 16: 'NO_INTERSECTION', 32: 'FORCE_INTERSECTION'}), 'INHERIT'),
+        ('lineart.use_crease_override', 'lineart.flags', 'b', (1, False), False),
+        ('lineart.crease_threshold', 'lineart.crease_threshold', 'v', None, 2.4434609413146973),
+        ('lineart.use_intersection_priority_override', 'lineart.flags', 'b', (2, False), False),
+        ('lineart.intersection_priority', 'lineart.intersection_priority', 'v', None, 0),
         ('lightgroup', 'lightgroup.name', 's', None, ''),
+        ('light_linking.receiver_collection', 'light_linking.receiver_collection', 'r', None, None),
+        ('light_linking.blocker_collection', 'light_linking.blocker_collection', 'r', None, None),
     ),
     'PARTICLES': (
         ('active_texture_index', 'texact', 'v', None, 0),
@@ -9174,6 +9187,51 @@ FIELD_MAPS = {
         ('grease_pencil_settings.motion_blur_steps', 'grease_pencil_settings.motion_blur_steps', 'v', None, 8),
         ('hydra.export_method', 'hydra.export_method', 'e', (0, {0: 'HYDRA', 1: 'USD'}), 'HYDRA'),
         ('render.border_min_x', 'r.border.xmin', 'v', None, 0.0),
+        ('eevee.ray_tracing_options.resolution_scale', 'eevee.ray_tracing_options.resolution_scale', 'e', (0, {1: '1', 2: '2', 4: '4', 8: '8', 16: '16'}), '2'),
+        ('eevee.ray_tracing_options.use_denoise', 'eevee.ray_tracing_options.flag', 'b', (1, False), True),
+        ('eevee.ray_tracing_options.denoise_spatial', 'eevee.ray_tracing_options.denoise_stages', 'b', (1, False), True),
+        ('eevee.ray_tracing_options.denoise_temporal', 'eevee.ray_tracing_options.denoise_stages', 'b', (2, False), True),
+        ('eevee.ray_tracing_options.denoise_bilateral', 'eevee.ray_tracing_options.denoise_stages', 'b', (4, False), True),
+        ('eevee.ray_tracing_options.screen_trace_thickness', 'eevee.ray_tracing_options.screen_trace_thickness', 'v', None, 0.2),
+        ('eevee.ray_tracing_options.trace_max_roughness', 'eevee.ray_tracing_options.trace_max_roughness', 'v', None, 0.5),
+        ('eevee.ray_tracing_options.screen_trace_quality', 'eevee.ray_tracing_options.screen_trace_quality', 'v', None, 0.25),
+        ('display.shading.light', 'display.shading.light', 'e', (0, {0: 'FLAT', 1: 'STUDIO', 2: 'MATCAP'}), 'STUDIO'),
+        ('display.shading.show_object_outline', 'display.shading.flag', 'b', (1, False), False),
+        ('display.shading.studio_light', 'display.shading.studio_light', 's', None, 'Default'),
+        ('display.shading.use_world_space_lighting', 'display.shading.flag', 'b', (512, False), False),
+        ('display.shading.show_backface_culling', 'display.shading.flag', 'b', (1024, False), False),
+        ('display.shading.show_cavity', 'display.shading.flag', 'b', (32, False), False),
+        ('display.shading.cavity_type', 'display.shading.cavity_type', 'e', (0, {0: 'WORLD', 1: 'SCREEN', 2: 'BOTH'}), None),
+        ('display.shading.curvature_ridge_factor', 'display.shading.curvature_ridge_factor', 'v', None, None),
+        ('display.shading.curvature_valley_factor', 'display.shading.curvature_valley_factor', 'v', None, None),
+        ('display.shading.cavity_ridge_factor', 'display.shading.cavity_ridge_factor', 'v', None, 1.0),
+        ('display.shading.cavity_valley_factor', 'display.shading.cavity_valley_factor', 'v', None, 1.0),
+        ('display.shading.studiolight_rotate_z', 'display.shading.studiolight_rot_z', 'v', None, 0.0),
+        ('display.shading.studiolight_intensity', 'display.shading.studiolight_intensity', 'v', None, None),
+        ('display.shading.studiolight_background_alpha', 'display.shading.studiolight_background', 'v', None, 0.0),
+        ('display.shading.studiolight_background_blur', 'display.shading.studiolight_blur', 'v', None, 0.0),
+        ('display.shading.use_studiolight_view_rotation', 'display.shading.flag', 'b', (16384, True), True),
+        ('display.shading.color_type', 'display.shading.color_type', 'e', (0, {0: 'MATERIAL', 1: 'RANDOM', 2: 'SINGLE', 3: 'TEXTURE', 4: 'OBJECT', 5: 'VERTEX'}), 'MATERIAL'),
+        ('display.shading.wireframe_color_type', 'display.shading.wire_color_type', 'e', (0, {1: 'RANDOM', 2: 'THEME', 4: 'OBJECT'}), None),
+        ('display.shading.single_color', 'display.shading.single_color', 'v', None, (0.8, 0.8, 0.8)),
+        ('display.shading.background_type', 'display.shading.background_type', 'e', (0, {0: 'THEME', 1: 'WORLD', 2: 'VIEWPORT'}), 'THEME'),
+        ('display.shading.background_color', 'display.shading.background_color', 'v', None, None),
+        ('display.shading.show_shadows', 'display.shading.flag', 'b', (4, False), False),
+        ('display.shading.show_xray', 'display.shading.flag', 'b', (2, False), False),
+        ('display.shading.show_xray_wireframe', 'display.shading.flag', 'b', (256, False), None),
+        ('display.shading.xray_alpha', 'display.shading.xray_alpha', 'v', None, 0.5),
+        ('display.shading.xray_alpha_wireframe', 'display.shading.xray_alpha_wire', 'v', None, None),
+        ('display.shading.use_dof', 'display.shading.flag', 'b', (2048, False), False),
+        ('display.shading.use_scene_lights', 'display.shading.flag', 'b', (8, False), False),
+        ('display.shading.use_scene_world', 'display.shading.flag', 'b', (128, False), False),
+        ('display.shading.use_scene_lights_render', 'display.shading.flag', 'b', (4096, False), None),
+        ('display.shading.use_scene_world_render', 'display.shading.flag', 'b', (8192, False), None),
+        ('display.shading.show_specular_highlight', 'display.shading.flag', 'b', (16, False), True),
+        ('display.shading.object_outline_color', 'display.shading.object_outline_color', 'v', None, (0.0, 0.0, 0.0)),
+        ('display.shading.shadow_intensity', 'display.shading.shadow_intensity', 'v', None, 0.5),
+        ('display.shading.render_pass', 'display.shading.render_pass', 'e', (0, {1: 'COMBINED', 4: 'MIST', 8: 'NORMAL', 16: 'DIFFUSE_LIGHT', 32: 'DIFFUSE_COLOR', 64: 'SPECULAR_LIGHT', 128: 'SPECULAR_COLOR', 512: 'VOLUME_LIGHT', 1024: 'EMISSION', 2048: 'ENVIRONMENT', 4096: 'SHADOW', 8192: 'AO', 65536: 'CryptoObject', 131072: 'CryptoAsset', 262144: 'CryptoMaterial', 1048576: 'TRANSPARENT', 2097152: 'POSITION'}), 'COMBINED'),
+        ('display.shading.aov_name', 'display.shading.aov_name', 's', None, ''),
+        ('display.shading.use_compositor', 'display.shading.use_compositor', 'e', (0, {0: 'DISABLED', 1: 'CAMERA', 2: 'ALWAYS'}), 'DISABLED'),
     ),
     'SCENE@405': (
         ('view_settings.use_white_balance', 'view_settings.flag', 'b', (4, False), False),
@@ -9890,6 +9948,15 @@ def _bone_collections(armature, items):
             del todo[i]
     return [made[i] for i in range(len(items))]
 ''',
+    "_not_lit": '''
+def _not_lit(collection, objects, children):
+    """Light linking: exclude these members of a collection."""
+    for items, links, names in ((collection.objects, 'collection_objects', objects),
+                                (collection.children, 'collection_children', children)):
+        for item, link in zip(items, getattr(collection, links, ())):
+            if item.name in names:
+                link.light_linking.link_state = 'EXCLUDE'
+''',
     "_view_layer": '''
 def _view_layer(layer, collections=(), hidden=(), active=None):
     """collections: (path of names, properties)"""
@@ -10099,11 +10166,13 @@ def _get(owner, path):
     return owner
 ''',
     "_link": '''
-def _link(tree, node_a, output, node_b, input):
+def _link(tree, node_a, output, node_b, input, mute=False):
     if node_a and node_b:
         a, b = _sock(node_a.outputs, output), _sock(node_b.inputs, input)
         if a and b:
-            tree.links.new(a, b)
+            link = tree.links.new(a, b)
+            if mute:
+                link.is_muted = True
         else:
             print(f'Not linked: {node_a.name}[{output!r}] -> {node_b.name}[{input!r}]')
 ''',
@@ -10411,7 +10480,7 @@ def _edge_data(mesh, name, values):
     """Set data of single edges, given as {(vertex, vertex): value}."""
     edges = {tuple(sorted(e.vertices)): e for e in mesh.edges}
     layer = None
-    if name not in ('use_edge_sharp', 'use_seam'):
+    if name not in ('use_edge_sharp', 'use_seam', 'hide'):
         first = next(iter(values.values()))
         kind = {bool: 'BOOLEAN', int: 'INT', float: 'FLOAT'}.get(type(first), 'FLOAT_VECTOR')
         layer = mesh.attributes.new(name, kind, 'EDGE')
@@ -10539,7 +10608,7 @@ def _nla(owner, tracks):
         _set(track, props)
 ''',
     "_driver": '''
-def _driver(owner, path, index, kind, expression, use_self, variables, curve_data=None):
+def _driver(owner, path, index, kind, expression, use_self, variables, curve_data=None, mute=False):
     """variables: (name, type, [target properties])"""
     try:
         try:
@@ -10562,6 +10631,7 @@ def _driver(owner, path, index, kind, expression, use_self, variables, curve_dat
         for m in list(curve.modifiers):
             curve.modifiers.remove(m)
         _fill_curve(curve, *curve_data)
+    curve.mute = mute
 ''',
 }
 # What each helper needs besides itself
@@ -10714,7 +10784,9 @@ CURVE_MAPS = {
         ("roughness_curve", "roughcurve", ("use_roughness_curve", (True,))),
         ("twist_curve", "twistcurve", ("use_twist_curve", (True,)))),
     "SCENE": (("view_settings.curve_mapping", "view_settings.curve_mapping",
-               ("view_settings.use_curve_mapping", (True,))),),
+               ("view_settings.use_curve_mapping", (True,))),
+              ("render.motion_blur_shutter_curve", "r.mblur_shutter_curve",
+               ("render.use_motion_blur", (True,)))),
 }
 CURVE_MAPS.update({
     "GPMOD/GP_" + kind: ((
@@ -10829,6 +10901,72 @@ SET_FIRST = {k: i for i, k in enumerate((
 VALUE_IN_OUTPUT_NODES = {
     "ShaderNodeValue", "ShaderNodeRGB", "ShaderNodeNormal",
     "CompositorNodeValue", "CompositorNodeRGB", "CompositorNodeNormal"}
+# Written only for scenes that render with Workbench: new scenes have other
+# values than the startup scene, so they would be in nearly every script
+WORKBENCH_ONLY = {"display.shading." + n for n in (
+    "cavity_type", "curvature_ridge_factor", "curvature_valley_factor",
+    "studiolight_intensity", "wireframe_color_type", "background_color",
+    "show_xray_wireframe", "xray_alpha_wireframe", "use_scene_lights_render",
+    "use_scene_world_render")}
+# Usual width of nodes in Blender 4.5 and 5.0, 140 for all others
+NODE_WIDTHS = {name: widths for widths, names in {
+    (145,): """
+        CompositorNodeDoubleEdgeMask ShaderNodeTexNoise""",
+    (150,): """
+        CompositorNodeKuwahara GeometryNodeEdgePathsToSelection
+        GeometryNodeInputCurveHandlePositions
+        GeometryNodeInputMeshFaceNeighbors
+        GeometryNodeMeshFaceSetBoundaries GeometryNodeRaycast
+        GeometryNodeSampleNearestSurface GeometryNodeSubdivisionSurface
+        NodeFrame ShaderNodeBlackbody ShaderNodeBsdfAnisotropic
+        ShaderNodeBsdfDiffuse ShaderNodeBsdfGlass ShaderNodeBsdfHair
+        ShaderNodeBsdfRefraction ShaderNodeBsdfToon ShaderNodeHueSaturation
+        ShaderNodeLightFalloff ShaderNodeNormalMap
+        ShaderNodeSubsurfaceScattering ShaderNodeTangent ShaderNodeTexSky
+        ShaderNodeUVMap ShaderNodeVolumeScatter ShaderNodeWavelength""",
+    (150, 160): """
+        CompositorNodeConvertColorSpace ShaderNodeTexWave""",
+    (150, 165): """
+        ShaderNodeTexBrick""",
+    (155,): """
+        CompositorNodeChromaMatte CompositorNodeColorMatte
+        CompositorNodeDistanceMatte CompositorNodeKeying
+        ShaderNodeTexVoronoi""",
+    (160,): """
+        CompositorNodeBokehBlur CompositorNodeBokehImage
+        CompositorNodeColorSpill GeometryNodeCurvesToGreasePencil
+        GeometryNodeGeometryToInstance GeometryNodeGreasePencilToCurves
+        GeometryNodeInputNamedLayerSelection
+        GeometryNodeSetInstanceTransform""",
+    (170,): """
+        GeometryNodeDeformCurvesOnSurface
+        GeometryNodeDistributePointsInGrid
+        GeometryNodeDistributePointsInVolume
+        GeometryNodeDistributePointsOnFaces GeometryNodePointsToVolume
+        GeometryNodeRemoveAttribute GeometryNodeSetGreasePencilColor
+        GeometryNodeVolumeToMesh""",
+    (170, 175): """
+        CompositorNodeAntiAliasing""",
+    (180,): """
+        GeometryNodeSetGreasePencilDepth
+        GeometryNodeSetGreasePencilSoftness""",
+    (190,): """
+        GeometryNodeStringToCurves""",
+    (200,): """
+        CompositorNodeCurveRGB CompositorNodeCurveVec CompositorNodeTime
+        GeometryNodeMeshToVolume""",
+    (240,): """
+        CompositorNodeConvertToDisplay CompositorNodeCryptomatteV2
+        CompositorNodeRLayers CompositorNodeValToRGB GeometryNodeImageInfo
+        GeometryNodeImageTexture GeometryNodeInputImage
+        ShaderNodeBsdfHairPrincipled ShaderNodeBsdfMetallic
+        ShaderNodeBsdfPrincipled ShaderNodeFloatCurve ShaderNodeRGBCurve
+        ShaderNodeTexEnvironment ShaderNodeTexImage ShaderNodeValToRGB
+        ShaderNodeVectorCurve ShaderNodeVolumeCoefficients
+        ShaderNodeVolumePrincipled""",
+    (320,): """
+        CompositorNodeHueCorrect""",
+}.items() for name in names.split()}
 KNOWN_NODE_TYPES |= {"NodeFrame", "NodeReroute", "NodeGroupInput",
                      "NodeGroupOutput", "ShaderNodeGroup", "GeometryNodeGroup",
                      "CompositorNodeGroup"}
@@ -12127,9 +12265,9 @@ class BlendExporter:
                     if hit:
                         data[name] = hit
         for name, kind, values in self._plain_attributes(mesh, "edata", count):
-            if name in ("sharp_edge", "uv_seam"):
-                flags("use_edge_sharp" if name == "sharp_edge" else "use_seam",
-                      values)
+            if name in ("sharp_edge", "uv_seam", "hide_edge"):
+                flags({"sharp_edge": "use_edge_sharp", "uv_seam": "use_seam",
+                       "hide_edge": "hide"}[name], values)
                 continue
             if kind == "FLOAT_VECTOR":
                 values = list(zip(values[::3], values[1::3], values[2::3]))
@@ -12148,6 +12286,14 @@ class BlendExporter:
         loose = [p for p in pairs if p not in used] if len(used) != count else []
         return {"loose": loose, "data": data} if loose or data else None
 
+    def _hidden_parts(self, mesh, domain, name, count):
+        """Numbers of the points or faces hidden in Edit Mode."""
+        for lay in self._cd_layers(mesh, domain):
+            if cstr(safe_get(lay, "name")) == name:
+                _b, raw = self.reader.block_bytes(self._layer_data_ptr(lay))
+                return [i for i, v in enumerate(bytes(raw or b"")[:count]) if v]
+        return []
+
     def _plain_attributes(self, mesh, domain, count):
         """[(name, bpy type, flat values)] of the generic attributes that no
         other function reads."""
@@ -12164,8 +12310,8 @@ class BlendExporter:
         out = []
         for lay in self._cd_layers(mesh, domain):
             name = cstr(safe_get(lay, "name"))
-            if name == ".uv_seam":  # until Blender 4.5
-                name = "uv_seam"
+            if name in (".uv_seam", ".hide_edge"):  # .uv_seam: until 4.5
+                name = name[1:]
             if not name or name[0] == "." or name == "position" \
                     or is_mesh and name in ("material_index", "sharp_face"):
                 continue
@@ -12450,6 +12596,11 @@ class BlendExporter:
         if verts and len(verts) == info["totvert"]:
             try:
                 info["edges"] = self._extract_edges(mesh, info)
+                info["hidden"] = {
+                    "vertices": self._hidden_parts(
+                        mesh, "vdata", ".hide_vert", info["totvert"]),
+                    "polygons": self._hidden_parts(
+                        mesh, "pdata", ".hide_poly", info["totpoly"])}
             except Exception as e:
                 self.warn(f"Mesh '{name}': edges could not be read ({e}).")
             if len(polys or []) == info["totpoly"]:
@@ -12487,6 +12638,7 @@ class BlendExporter:
                     if self.options.get("include_animation", True):
                         info["key_drivers"] = self.extract_drivers(_kadt)
                         info["key_nla"] = self._extract_nla(_kadt)
+                        info["key_mix"] = self._action_mix(_kadt)
             except Exception as e:
                 self.warn(f"Mesh '{name}': shape key animation could not be read ({e}).")
         if verts:
@@ -12893,7 +13045,24 @@ class BlendExporter:
             return None
         return {"action": obj_name(action),
                 "slot": int_val(safe_get(adt, "slot_handle")),
-                "drivers": drivers, "nla": nla}
+                "drivers": drivers, "nla": nla, "mix": self._action_mix(adt)}
+
+    @staticmethod
+    def _action_mix(adt):
+        """How the active action is mixed with the NLA tracks below it."""
+        blend, extend = (int_val(safe_get(adt, f)) for f in (
+            "act_blendmode", "act_extendmode"))
+        part = safe_get(adt, "act_influence")
+        out = [("action_blend_type", ("REPLACE", "ADD", "SUBTRACT", "MULTIPLY",
+                                      "COMBINE")[blend])] if 0 < blend < 5 else []
+        if 0 < extend < 3:
+            out.append(("action_extrapolation",
+                        ("HOLD", "HOLD_FORWARD", "NOTHING")[extend]))
+        if isinstance(part, float) and part != 1.0:
+            out.append(("action_influence", part))
+        if int_val(safe_get(adt, "flag")) & 2:
+            out.append(("use_nla", False))
+        return out
 
     def _extract_curve_mapping(self, mapping):
         """CurveMapping (RGB Curves, Float Curve ...) as point lists."""
@@ -13044,7 +13213,7 @@ class BlendExporter:
                 for p in as_list(safe_get(profile, "path"))], props
 
     def extract_nodetree(self, tree):
-        result = {"nodes": [], "links": [],
+        result = {"nodes": [], "links": [], "muted": set(),
                   "idname": cstr(safe_get(tree, "idname")),
                   "anim": self._extract_anim(tree)}
         if tree is None:
@@ -13082,7 +13251,7 @@ class BlendExporter:
             elif ninfo["idname"] == "CompositorNodeComposite" and \
                     self.version >= 500:
                 ninfo["skip"] = True  # only there for older versions
-            ninfo["fields"] = read_mapped(key, node)
+            ninfo["fields"] = read_mapped(key, node) + self._node_look(node)
             if ninfo["idname"] not in KNOWN_NODE_TYPES:
                 self.warn(f"Node '{ninfo['name']}' ({ninfo['idname']}): "
                           "settings of this node type are not known, only "
@@ -13154,7 +13323,10 @@ class BlendExporter:
                 self.warn(f"Link {src['name']} -> {dst['name']} could not "
                           "be read.")
                 continue
-            result["links"].append((src["name"], fi, dst["name"], ti))
+            link_id = (src["name"], fi, dst["name"], ti)
+            result["links"].append(link_id)
+            if int_val(safe_get(link, "flag")) & 16:
+                result["muted"].add(link_id)
         # Interface-Sockets (Group Input/Output, v.a. Geometry Nodes)
         _iface, _panels = [], []
         try:
@@ -13270,6 +13442,21 @@ class BlendExporter:
         tree = self.extract_nodetree(tree)
         return {"tree": tree, "use": bool(int_val(safe_get(
             scene, "use_nodes")))} if tree["nodes"] else None
+
+    @staticmethod
+    def _node_look(node):
+        """How the node looks in the editor, if it was changed."""
+        flag, width = int_val(safe_get(node, "flag")), safe_get(node, "width")
+        idname = cstr(safe_get(node, "idname"))
+        out = [(name, on) for name, bit, on in (
+            ("hide", 8, True), ("show_options", 2, False),
+            ("show_preview", 4, True), ("show_texture", 16384, True),
+            ("use_custom_color", 32768, True)) if bool(flag & bit) == on]
+        if isinstance(width, float) and width > 0 and round(
+                width) not in NODE_WIDTHS.get(idname, (140,)) and \
+                idname != "NodeReroute":
+            out.append(("width", width))
+        return out
 
     @staticmethod
     def _extract_node_items(ninfo, storage):
@@ -13507,7 +13694,9 @@ class BlendExporter:
         return [("color.custom." + prop, tuple(
             c / 255 for c in bytes(safe_get(custom, field) or b"\0\0\0")[:3]))
             for prop, field in (("normal", "solid"), ("select", "select"),
-                                ("active", "active"))]
+                                ("active", "active"))] + [
+            ("color.custom.show_colored_constraints", True)] * (
+                int_val(safe_get(custom, "flag")) & 1)
 
     def _bone_collections(self, arm):
         """[(name, index of the parent, visible, solo, bones, properties)],
@@ -13667,6 +13856,8 @@ class BlendExporter:
             imgsize = tuple(size[:2])
         else:
             imgsize = None
+        flag, seam = (int_val(safe_get(img, f)) for f in (
+            "flag", "seam_margin"))
         info = {
             "name": name,
             # stored as "name" in the file
@@ -13680,6 +13871,12 @@ class BlendExporter:
                 {1: "UV_GRID", 2: "COLOR_GRID"}.get(
                     int_val(safe_get(made, "gen_type")), "BLANK"),
                 tuple(safe_get(made, "gen_color") or (0.0, 0.0, 0.0, 1.0))),
+            "fields": [(k, v) for k, v, on in (
+                ("use_view_as_render", True, flag & 2048),
+                ("use_fake_user", True, has_fake_user(img)),
+                ("use_deinterlace", True, flag & 8192),
+                ("use_half_precision", False, flag & 1),
+                ("seam_margin", seam, seam not in (0, 8))) if on],
             "alpha_mode": {1: "PREMUL", 2: "CHANNEL_PACKED", 3: "NONE"}.get(
                 int_val(safe_get(img, "alpha_mode"))),
         }
@@ -14059,6 +14256,10 @@ class BlendExporter:
                         "transChan": int_val(safe_get(t, "transChan")),
                         "rotation_mode": int_val(safe_get(t, "rotation_mode")),
                         "flag": int_val(safe_get(t, "flag")),
+                        # since Blender 4.1 and 4.2
+                        "context": int_val(safe_get(t, "context_property")),
+                        "fallback": safe_get(t, "fallback_value") or 0.0
+                        if int_val(safe_get(t, "options")) & 1 else None,
                     })
                 variables.append({
                     "name": cstr(safe_get(var, "name")),
@@ -14437,6 +14638,7 @@ class BlendExporter:
             if self.options.get("include_animation", True):
                 info["drivers"] = self.extract_drivers(adt)
                 info["nla"] = self._extract_nla(adt)
+                info["mix"] = self._action_mix(adt)
         if self.options.get("include_animation", True):
             info["modifiers"] = self.extract_modifiers(obj)
             info["constraints"] = self.extract_constraints(obj)
@@ -14503,10 +14705,17 @@ class BlendExporter:
                     _pd_all[_bn] = _entry
                 if _pd_all:
                     info["pose"] = _pd_all
+                    info["pose_fields"] = self._pose_settings(_pose_obj)
             except Exception as e:
                 self.warn(f"Object '{name}': the pose could not be read: {e}")
         if int_val(safe_get(obj, "shapenr")) > 1:
             info["active_key"] = int_val(safe_get(obj, "shapenr")) - 1
+        # Vertex groups whose weights are locked
+        info["locked_groups"] = [
+            cstr(safe_get(g, "name")) for g in listbase_items(
+                safe_get(data_obj, "vertex_group_names"))
+            or listbase_items(safe_get(obj, "defbase"))
+            if int_val(safe_get(g, "flag")) & 1]
         # Vertex groups per object (before 4.0: Object.defbase; newer files
         # store them in the mesh, where they are read)
         if data_cls == "Mesh" and data_obj is not None:
@@ -14520,6 +14729,34 @@ class BlendExporter:
                           f"not be read: {e}")
         self.objects_info.append(info)
         return info
+
+    @staticmethod
+    def _pose_settings(pose):
+        """Settings of the whole pose: mirroring and the IK solver."""
+        flag = int_val(safe_get(pose, "flag"))
+        out = [(name, True) for name, bit in (
+            ("use_mirror_x", 512), ("use_mirror_relative", 1024),
+            ("use_auto_ik", 256)) if flag & bit]
+        ik = safe_get(pose, "ikparam")
+        if int_val(safe_get(pose, "iksolver")) != 1 or ik is None:
+            return out
+        flag = int_val(safe_get(ik, "flag"))
+        out.append(("ik_solver", "ITASC"))
+        values = [("mode", "SIMULATION" if flag & 8 else "ANIMATION"),
+                  ("reiteration_method", "NEVER" if not flag & 6 else
+                   "ALWAYS" if flag & 4 else "INITIAL"),
+                  ("use_auto_step", bool(flag & 1)),
+                  ("translate_root_bones", bool(flag & 16)),
+                  ("solver", "DLS" if int_val(safe_get(ik, "solver"))
+                   else "SDLS")]
+        values += [(name, safe_get(ik, field)) for name, field in (
+            ("precision", "precision"), ("iterations", "numiter"),
+            ("step_count", "numstep"), ("step_min", "minstep"),
+            ("step_max", "maxstep"), ("feedback", "feedback"),
+            ("velocity_max", "maxvel"), ("damping_max", "dampmax"),
+            ("damping_epsilon", "dampeps"))]
+        return out + [("ik_param." + k, v) for k, v in values
+                      if v is not None]
 
     # -- Collections / scenes -------------------------------------------------
     def extract_collections(self):
@@ -14558,6 +14795,7 @@ class BlendExporter:
             self.collections[name] = {
                 "name": name, "objects": obj_names, "children": child_names,
                 "fields": read_mapped("COLLECTION", col),
+                "unlit": self._excluded_from_light(col),
                 "idprops": self.extract_idprops(safe_get(col, "id")),
             }
         # Note the membership at the objects
@@ -14567,6 +14805,17 @@ class BlendExporter:
                 oi = by_name.get(oname)
                 if oi is not None and cname not in oi["collections"]:
                     oi["collections"].append(cname)
+
+    @staticmethod
+    def _excluded_from_light(col):
+        """Names of the objects and collections that a collection used for
+        light linking leaves out."""
+        return [[obj_name(safe_get(item, target))
+                 for item in listbase_items(safe_get(col, field))
+                 if int_val(safe_get(safe_get(item, "light_linking"),
+                                     "link_state")) & 1]
+                for field, target in (("gobject", "ob"),
+                                      ("children", "collection"))]
 
     def _scene_root(self, sc):
         """(object names, collection names) directly in a scene's root."""
@@ -14594,6 +14843,8 @@ class BlendExporter:
         if int_val(safe_get(render, "mode")) & 1 << 19:
             out += [("render.threads_mode", "FIXED"),
                     ("render.threads", int_val(safe_get(render, "threads"), 1))]
+        if int_val(_stored_value(sc, "audio.flag")) & 1:
+            out.append(("use_audio", False))
         cursor = safe_get(sc, "cursor")
         place = safe_get(cursor, "location")
         if isinstance(place, tuple) and any(place):
@@ -14626,7 +14877,10 @@ class BlendExporter:
 
         def walk(items, path, inherited):
             for item in items:
-                here = path + (obj_name(safe_get(item, "collection")),)
+                name = obj_name(safe_get(item, "collection"))
+                if not name:
+                    continue  # damaged file: the collection is missing
+                here = path + (name,)
                 flag = int_val(safe_get(item, "flag"))
                 props = {"exclude": bool(flag & 16)}
                 for prop, bit in (("hide_viewport", 128), ("holdout", 32),
@@ -14689,6 +14943,11 @@ class BlendExporter:
                     for k, v in read_mapped(key, sc)]
                 + self._scene_extras(sc, r),
                 "curves": self._curve_maps("SCENE", sc),
+                "views": [(cstr(safe_get(v, "name")),
+                           cstr(safe_get(v, "suffix")),
+                           not int_val(safe_get(v, "viewflag")) & 1)
+                          for v in listbase_items(safe_get(r, "views"))]
+                if int_val(safe_get(r, "scemode")) & 2097152 else [],
                 "root": self._scene_root(sc),
                 "anim": self._extract_anim(sc),
                 "compositor": self._compositor(sc),
@@ -14895,6 +15154,7 @@ class BlendExporter:
         self._actions_done = {}
         self._bindings = []  # modifiers to bind when everything exists
         self._settings = {}  # rules of SETTING_INPUTS for the nodes used
+        self._bone_parents = []  # written when the bones exist
         self._late = []    # settings that refer to blocks created later
         self._ready = {"Image", "NodeTree", "bNodeTree"}
         self._obj_vars = {}
@@ -14965,6 +15225,9 @@ class BlendExporter:
         self._gen_texture_nodes(body)
         self._gen_particles(body)
         self._gen_armature_bones(body)
+        if self._bone_parents:
+            body.append("# --- Objects that follow a bone ---")
+            body += self._bone_parents + [""]
         self._gen_modifiers_constraints(body)
         self._gen_rigid_bodies(body)
         self._gen_scene_world(body)
@@ -15092,8 +15355,13 @@ class BlendExporter:
                 args.append(f"alpha={info['alpha_mode']!r}")
             if info["source"] == 4 and not packed:
                 args.append(f"generated={info['generated']!r}")
+            extra = self._call_lines(
+                f"_set(bpy.data.images.get({info['name']!r}), ", [
+                    (k, repr(v)) for k, v in info["fields"]]) \
+                if info["fields"] else []
             if not packed:
                 ap(f"_image({', '.join(args)})")
+                L += extra
                 continue
             suffix = next((suf for magic, suf in _suffixes
                            if packed.startswith(magic)), ".png")
@@ -15103,6 +15371,7 @@ class BlendExporter:
             for start in range(0, len(text), 100):
                 ap(f"    {text[start:start + 100]!r}")
             ap("))")
+            L += extra
         ap("")
 
     # -- Materials / nodes ----------------------------------------------------
@@ -15324,7 +15593,7 @@ class BlendExporter:
                 self.warn(f"{what} ({idname}): its items could not be read; "
                           "check this node and its links.")
             fields = list(node.get("fields") or [])
-            if node.get("group"):
+            if node.get("group") and "node_tree" not in dict(fields):
                 fields.append(("node_tree", DataRef("NodeTree", node["group"])))
             inputs = SETTING_INPUTS.get(idname, {}) if self.version < 500 else {}
             if self.version >= 405:  # settings without a use since then
@@ -15412,7 +15681,9 @@ class BlendExporter:
             if fn in nodes and tn in nodes:
                 (fv, fnode), (tv, tnode) = nodes[fn], nodes[tn]
                 ap(f"_link({ntv}, {fv}, {self._socket_key(fnode, 'outputs', fi)!r}, "
-                   f"{tv}, {self._socket_key(tnode, 'inputs', ti)!r})")
+                   f"{tv}, {self._socket_key(tnode, 'inputs', ti)!r}"
+                   + (", mute=True)" if (fn, fi, tn, ti) in tree.get(
+                       "muted", ()) else ")"))
         for nv, node in nodes.values():
             if node["idname"] == "CompositorNodeColorBalance" and \
                     self.version < 500 and dict(node["fields"]).get(
@@ -16157,7 +16428,7 @@ class BlendExporter:
                     ap("del _uv_data")
                 # Additional data only with complete geometry
                 for _an, _vals in _edges["data"].items():
-                    if _an.startswith("use_"):
+                    if _an.startswith("use_") or _an == "hide":
                         self._emit_items(
                             ap, f"_edge_data({mv}, {_an!r}, dict.fromkeys([",
                             map(repr, _vals), "], True))")
@@ -16166,6 +16437,11 @@ class BlendExporter:
                             ap, f"_edge_data({mv}, {_an!r}, {{",
                             (f"{k!r}: {prop_repr(v) if not isinstance(v, tuple) else vec_repr(v)}"
                              for k, v in _vals.items()), "})")
+                for _dom, _hidden_ids in info.get("hidden", {}).items():
+                    if _hidden_ids and _full:
+                        self._emit_items(
+                            ap, "for _i in (", map(str, _hidden_ids),
+                            f",): {mv}.{_dom}[_i].hide = True")
                 for _dom, _an, _kind, _vals in (
                         info.get("attributes", []) if _full else []):
                     self._emit_items(
@@ -16395,6 +16671,9 @@ class BlendExporter:
             self._emit_set(ap, var, self.collections[name]["fields"],
                            f"Collection '{name}'")
             self._emit_idprops(ap, var, self.collections[name]["idprops"])
+            if any(self.collections[name]["unlit"]):
+                self._late.append("_not_lit({}, {!r}, {!r})".format(
+                    var, *self.collections[name]["unlit"]))
         # Hierarchy
         child_set = set()
         for cname, cinfo in self.collections.items():
@@ -16647,6 +16926,17 @@ class BlendExporter:
             fields = info["fields"]
             if info.get("data_name"):  # settings of empties
                 fields = [f for f in fields if not f[0].startswith("empty_")]
+                if info["bpy_type"] in ("LIGHT", "CAMERA", "SPEAKER"):
+                    # Blender creates these with other settings than the rest
+                    usual = {"track_axis": ("POS_Y", "NEG_Z"),
+                             "up_axis": ("Z", "Y")}
+                    if info["bpy_type"] == "LIGHT" and self.version >= 300:
+                        usual.update(visible_camera=(True, False),
+                                     is_shadow_catcher=(False, True))
+                    now = {k: v[0] for k, v in usual.items()}
+                    now.update(f for f in fields if f[0] in usual)
+                    fields = [f for f in fields if f[0] not in usual] + [
+                        f for f in now.items() if f[1] != usual[f[0]][1]]
             self._emit_set(ap, ov, fields, f"Object '{info['name']}'")
             # Vertex groups (belong to the object, not to the mesh)
             _minfo = self.meshes.get(info.get("data_name") or "")
@@ -16669,6 +16959,9 @@ class BlendExporter:
                         for _s0 in range(0, len(_idxs), 400):
                             ap(f"{ov}.vertex_groups[{_gname!r}].add("
                                f"{_idxs[_s0:_s0 + 400]!r}, {fnum(_w)}, 'REPLACE')")
+                for _gname in info.get("locked_groups", ()):
+                    if _gname in _desired0:
+                        ap(f"{ov}.vertex_groups[{_gname!r}].lock_weight = True")
             # Shape keys (belong to the object; basis = current mesh
             # coordinates)
             if (_first_mesh_use and _minfo and info.get("data_class") == "Mesh"
@@ -16736,6 +17029,7 @@ class BlendExporter:
             ap("")
         # Parenting last (all parents exist now)
         ap("# --- Parenting ---")
+        by_name = {info["name"]: info for info in self.objects_info}
         for info in self.objects_info:
             if info.get("parent_name") and info["parent_name"] in self._obj_vars:
                 ov = self._obj_vars[info["name"]]
@@ -16747,10 +17041,12 @@ class BlendExporter:
                     ap(f"{ov}.parent_type = "
                        + ("'VERTEX'" if ptype == 5 else "'VERTEX_3'"))
                     ap(f"{ov}.parent_vertices = {info['parent_vertices']!r}")
-                elif ptype == 7:
-                    # the bone first, or Blender reports an unknown bone
-                    ap(f"{ov}.parent_bone = {info['parent_bone']!r}")
-                    ap(f"{ov}.parent_type = 'BONE'")
+                elif ptype == 7 and by_name[info["parent_name"]].get(
+                        "data_class") == "bArmature":
+                    # later: Blender reports bones that do not exist yet
+                    self._bone_parents += [
+                        f"{ov}.parent_bone = {info['parent_bone']!r}",
+                        f"{ov}.parent_type = 'BONE'"]
                 pinv = info.get("parentinv") or ()
                 if len(pinv) == 16 and not all(
                         abs(pinv[i * 4 + j] - (1.0 if i == j else 0.0)) < 1e-9
@@ -16809,6 +17105,8 @@ class BlendExporter:
                     in arm["collections"]), "])")
                 for i, item in enumerate(arm["collections"]):
                     self._emit_idprops(ap, f"_bcolls[{i}]", item[5])
+            self._emit_set(ap, f"{ov}.pose", info.get("pose_fields") or (),
+                           f"Object '{info['name']}'")
             _pose = info.get("pose") or {}
             for _bn, _pd in _pose.items():
                 _loc = _pd.get("loc") or (0, 0, 0)
@@ -17186,6 +17484,9 @@ class BlendExporter:
         action = self.actions.get(anim["action"]) if anim["action"] else None
         if action and action.get("fcurves"):
             self._emit_action(ap, owner, anim["action"], action, anim["slot"])
+        if anim.get("mix") and (action or anim.get("nla")):
+            self._emit_set(ap, f"{owner}.animation_data", anim["mix"],
+                           "Action")
         for drv in anim["drivers"]:
             self._emit_driver(ap, owner, drv)
 
@@ -17212,6 +17513,12 @@ class BlendExporter:
                     props.append(("data_path", repr(t["data_path"])))
                 if t.get("pchan_name"):
                     props.append(("bone_target", repr(t["pchan_name"])))
+                if kind == "CONTEXT_PROP" and t.get("context") == 1:
+                    props.insert(0, ("context_property",
+                                     "'ACTIVE_VIEW_LAYER'"))
+                if t.get("fallback") is not None:
+                    props += [("use_fallback_value", "True"),
+                              ("fallback_value", fnum(t["fallback"]))]
                 if kind == "TRANSFORMS":
                     chan = int_val(t.get("transChan"))
                     if 0 <= chan < len(DRIVER_CHANNEL_MAP):
@@ -17231,15 +17538,19 @@ class BlendExporter:
             variables.append(f"({var['name']!r}, {kind!r}, [{', '.join(targets)}])")
         ap(f"_driver({owner}, {path!r}, {drv['array_index']}, "
            f"{DRIVER_TYPE_MAP.get(drv['type_int'], 'SCRIPTED')!r}, "
-           f"{drv.get('expression') or ''!r}, {bool(drv.get('flag', 0) & 16)}, "
-           f"[{', '.join(variables)}]{self._driver_curve(drv['curve'])})")
+           f"{drv.get('expression') or ''!r}, {bool(drv.get('flag', 0) & 64)}, "
+           f"[{', '.join(variables)}]{self._driver_curve(drv['curve'])}"
+           f"{', mute=True' if drv['curve'].get('mute') else ''})")
 
     def _driver_curve(self, curve):
         """Keys and modifiers of the curve that maps the value of a driver, if
         they change it: Blender creates two keys, before 5.0 a Generator."""
         keys, mods = curve["keys"], curve["modifiers"]
         if not mods and curve["linear_extend"] and [
-                (k["frame"], k["value"]) for k in keys] == [(0, 0), (1, 1)]:
+                (k["frame"], k["value"]) for k in keys] == [(0, 0), (1, 1)] \
+                and all(k["ipo"] == 1 or k["ipo"] == 2 and all(
+                    not h or abs(h[0] - h[1]) < 1e-4
+                    for h in (k["hl"], k["hr"])) for k in keys):
             return ""
         if not keys and (not mods or mods == [("GENERATOR", [], (0.0, 1.0))]):
             return ""
@@ -17270,7 +17581,8 @@ class BlendExporter:
                 continue
             anim = {"action": info.get("action_name"),
                     "slot": info.get("action_slot"),
-                    "drivers": info.get("drivers", ()), "nla": info.get("nla")}
+                    "drivers": info.get("drivers", ()),
+                    "nla": info.get("nla"), "mix": info.get("mix")}
             if anim["action"] or anim["drivers"] or anim["nla"]:
                 ap(f"# Animation of '{info['name']}'")
                 self._emit_anim(ap, ov, anim)
@@ -17281,7 +17593,8 @@ class BlendExporter:
         for _mname, _minfo in self.meshes.items():
             _kact_name = _minfo.get("key_action")
             anim = {"action": _kact_name, "slot": _minfo.get("key_slot"),
-                    "drivers": _minfo["key_drivers"], "nla": _minfo["key_nla"]}
+                    "drivers": _minfo["key_drivers"], "nla": _minfo["key_nla"],
+                    "mix": _minfo.get("key_mix")}
             if not _kact_name and not anim["drivers"] and not anim["nla"]:
                 continue
             if not _minfo.get("shape_keys"):
@@ -17409,8 +17722,25 @@ class BlendExporter:
                 fields.append(("camera", DataRef("Object", sc["camera"])))
             self._animated.append((f"scene_{si}", sc.get("anim")))
             self._emit_curve_maps(ap, f"scene_{si}", sc.get("curves"))
-            self._emit_set(ap, f"scene_{si}", fields + sc["fields"],
+            fields += [f for f in sc["fields"] if not (
+                f[0].startswith("display.shading.") and (
+                    f[0].endswith("studio_light") and f[1] in ("", "Default")
+                    or f[0] in WORKBENCH_ONLY
+                    and sc["engine"] != "BLENDER_WORKBENCH"))]
+            if dict(fields).get("render.use_freestyle"):
+                self.warn(f"Scene '{sc['name']}': the line sets and line "
+                          "styles of Freestyle are not exported.")
+            self._emit_set(ap, f"scene_{si}", fields,
                            f"Scene '{sc['name']}'")
+            for name, suffix, used in sc.get("views") or ():
+                views = f"scene_{si}.render.views"
+                if name not in ("left", "right"):
+                    ap(f"{views}.new({name!r})")
+                elif used and suffix == "_" + name[0].upper():
+                    continue
+                self._emit_set(ap, f"{views}[{name!r}]", [
+                    ("file_suffix", suffix), ("use", used)],
+                    f"Scene '{sc['name']}'")
             props = sc.get("idprops") or {}
             if self.version < 500 and sc["engine"] == "CYCLES":
                 # Blender 5.0 has another default (5 = AUTOMATIC)
@@ -17961,7 +18291,8 @@ class _Nodes:
         self.groups, self.parent, self.node = groups, parent, node
         self.nodes = {n["name"]: n for n in (tree or {}).get("nodes") or ()}
         self.links = {(b, j): (a, i) for a, i, b, j in
-                      (tree or {}).get("links") or () if a in self.nodes}
+                      (tree or {}).get("links") or () if a in self.nodes
+                      and (a, i, b, j) not in tree.get("muted", ())}
         self.inside = {}
         self.depth = parent.depth + 1 if parent else 0
 
