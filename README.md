@@ -153,14 +153,18 @@ out. If the code still does not fit, the warning says so.
   as fallback for extreme ratios).
 - **Interactive 3D preview** in the browser: surfaces with their material
   nodes, image textures and procedural patterns, whole scene or one object,
-  orbit/zoom/pan, camera view, wireframe. Collection instances, curves, NURBS,
+  orbit/zoom/pan, camera view, and the modes Wireframe, Solid, Material
+  Preview and Rendered (with the lights of the scene). Collection instances, curves, NURBS,
   metaballs, texts and the Mirror, Array, Solidify, Screw and Subdivision
   modifiers are rebuilt. Animated objects and armatures can be played back. It
   uses WebGL and falls back to a software renderer. Simplified parts are
   listed below the picture.
-- **Sliders of the model** below the preview: custom properties, shape keys and
-  slider bones, plus every other bone. Drivers, constraints and inverse
-  kinematics follow, as in Blender.
+- **Move and reset** in the viewer: click an object, light or bone and drag it
+  or its arrows, or press G (X, Y, Z for one axis, Esc to cancel). The script
+  contains what you moved.
+- **Sliders of the model** in a panel inside the viewer: custom properties,
+  shape keys and slider bones, plus every other bone. Drivers, constraints and
+  inverse kinematics follow, as in Blender.
 - **Missing textures:** image files that are not packed into the `.blend` are
   listed. Add them in the browser, and the preview and the script contain them.
 
@@ -198,7 +202,8 @@ out. If the code still does not fit, the warning says so.
 - Physics *settings* are transferred; baked simulation caches are not.
 - The browser preview is an approximation: Geometry Nodes, other modifiers,
   particles, sky and environment textures and drivers of materials or modifiers are left out or simplified.
-  The generated code contains the real ones.
+  The generated code contains the real ones. The mode Rendered shows direct
+  light with hard shadows, without reflections of other objects.
 - The whole source file is held in RAM during conversion; very large
   scenes (100 MB+) want a machine with plenty of memory (16–32 GB
   recommended).

@@ -1,5 +1,6 @@
 """Data of the 3D preview against the geometry that Blender builds."""
 import base64
+import json
 import pathlib
 import struct
 import sys
@@ -403,6 +404,139 @@ def test_ik(tmp_path, joint):
             want, have = ob.pose.bones[name].matrix, motion.bone("Rig", name)
             assert max(abs(want[r][c] - have[r][c])
                        for r in range(3) for c in range(4)) < 1e-3
+
+
+
+# --------------------------------------------------- Moving things in the viewer
+def edited(path, changes):
+    """Blender's scene after running the script with the changes."""
+    code, stats = b2c.export_blend_to_code(
+        path.read_bytes(), options={"edits": changes})
+    exec(compile(code, "generated.py", "exec"), {"__name__": "__main__"})
+    bpy.context.view_layer.update()
+    return stats
+
+
+def test_marks(tmp_path):
+    lamp = D.lights.new("Lamp", "SPOT")
+    lamp.energy, lamp.color = 100, (1, 0.5, 0)
+    add("Lamp", lamp, location=(1, 2, 3))
+    add("Hidden", D.lights.new("Hidden", "SUN"), hide_render=True)
+    add("Camera", D.cameras.new("Camera"))
+    add("Empty", None, empty_display_type="CUBE", empty_display_size=0.5)
+    O.mesh.primitive_cube_add()
+    scene = preview(tmp_path)
+    marks = {m["n"]: m for m in scene["marks"]}
+    assert {"Lamp", "Camera", "Empty"} <= set(marks)
+    spot = marks["Lamp"]
+    assert spot["k"], spot["t"] == ("LIGHT", "SPOT")
+    assert [spot["m"][i] for i in (3, 7, 11)] == [1, 2, 3]
+    red, green, blue = spot["p"]
+    assert red == pytest.approx(100 / (4 * 3.14159265 ** 2), rel=0.02)
+    assert green == pytest.approx(red / 2, rel=0.01) and blue == 0
+    assert marks["Empty"]["t"] == "CUBE" and marks["Empty"]["s"] == 0.5
+    assert scene["film"][0] == bpy.context.scene.view_settings.view_transform
+
+
+@pytest.mark.parametrize("name, bone", [
+    ("Child", None), ("Rig", None), ("Rig", "Root"), ("Rig", "Look")])
+def test_move(tmp_path, name, bone):
+    """Things land where the mouse puts them, also in turned parents, and
+    the script has them there."""
+    ob = rig()[0]
+    add("Child", None, parent=ob, location=(1, 0, 0), scale=(2, 1, 3))
+    ob.scale = 1.5, 1.5, 1.5
+    path = tmp_path / "rig.blend"
+    O.wm.save_as_mainfile(filepath=str(path))
+    view, _scene = viewer(path)
+    grip = [name, bone]
+    start = view.state(None, {}, "marks", grip=grip)["grip"]
+    by = [0.5, -0.25, 0.75]
+    found = view.state(None, {}, None, True, grip, {"by": by})
+    want = [a + b for a, b in zip(start["at"], by)]
+    assert found["grip"]["at"] == pytest.approx(want, abs=1e-5)
+    # from where it is now, as the next drag does it
+    again = view.state(None, found["set"], None, True, grip, {"by": by})
+    assert again["grip"]["at"] == pytest.approx(
+        [a + 2 * b for a, b in zip(start["at"], by)], abs=1e-5)
+    edited(path, found["set"])
+    ob = D.objects[name]
+    have = ob.matrix_world @ ob.pose.bones[bone].head if bone \
+        else ob.matrix_world.translation
+    assert list(have) == pytest.approx(want, abs=1e-4)
+
+
+@pytest.mark.parametrize("mode", ["QUATERNION", "XYZ", "AXIS_ANGLE"])
+def test_turn(tmp_path, mode):
+    """A bone that hangs on another one is turned instead of moved."""
+    O.object.armature_add()
+    ob = bpy.context.object
+    ob.name, ob.rotation_euler.x = "Rig", 0.5
+    O.object.mode_set(mode="EDIT")
+    child = ob.data.edit_bones.new("Child")
+    child.head, child.tail = (0, 0, 1), (0, 1, 2)
+    child.parent, child.use_connect = ob.data.edit_bones[0], True
+    O.object.mode_set(mode="OBJECT")
+    bone = ob.pose.bones["Child"]
+    bone.rotation_mode = "QUATERNION"
+    bone.rotation_quaternion = (0.9, 0.1, 0.3, 0.2)
+    bone.rotation_mode = mode
+    path = tmp_path / "turn.blend"
+    O.wm.save_as_mainfile(filepath=str(path))
+    bpy.context.view_layer.update()
+    before = (ob.matrix_world @ bone.matrix).to_quaternion()
+    view, _scene = viewer(path)
+    grip = view.state(None, {}, "marks", grip=["Rig", "Child"])["grip"]
+    assert not grip["free"] & 7 and grip["free"] >> 3 == 7
+    axis = (0.6, 0, 0.8)
+    found = view.state(None, {}, None, False, ["Rig", "Child"],
+                       {"turn": [axis, 0.7]})
+    edited(path, found["set"])
+    ob = D.objects["Rig"]
+    after = (ob.matrix_world @ ob.pose.bones["Child"].matrix).to_quaternion()
+    turned = after @ before.inverted()
+    assert abs(turned.angle - 0.7) < 1e-3
+    assert list(turned.axis) == pytest.approx(axis, abs=1e-3)
+
+
+def test_locked(tmp_path):
+    cube = add("Cube", None, lock_location=(True, False, False))
+    cube.driver_add("location", 1).driver.expression = "2"
+    path = tmp_path / "locked.blend"
+    O.wm.save_as_mainfile(filepath=str(path))
+    view, _scene = viewer(path)
+    answer = view.state(None, {}, None, False, ["Cube", None],
+                        {"by": [1, 1, 1]})
+    assert answer["grip"]["free"] == 4
+    assert [json.loads(k)[3] for k in answer["set"]] == [2]
+    # what does not exist or cannot be moved is no reason to fail
+    assert "Not there" not in str(edited(path, {
+        json.dumps(["OBJECT", "Not there", "location", 0]): 1.0}))
+
+
+def test_move_animated(tmp_path):
+    """The whole animation of something that was moved goes with it."""
+    ob = add("Ball", None)
+    ob["Size"] = 1.0
+    for frame, x in ((1, 0.0), (11, 4.0)):
+        ob.location.x = ob["Size"] = x
+        ob.keyframe_insert("location", frame=frame)
+        ob.keyframe_insert('["Size"]', frame=frame)
+    path = tmp_path / "moved.blend"
+    O.wm.save_as_mainfile(filepath=str(path))
+    view, _scene = viewer(path)
+    found = view.state(11, {}, None, False, ["Ball", None],
+                       {"by": [0, 0, 2]})["set"]
+    base = view.stored("OBJECT", "Ball", "location", 0)
+    found[json.dumps(["OBJECT", "Ball", "location", 0])] = base + 1
+    found[json.dumps(["OBJECT", "Ball", '["Size"]', 0])] = 7.0
+    stats = edited(path, found)
+    assert any("switched off" in w for w in stats["warnings"])
+    ob = D.objects["Ball"]
+    for frame, x in ((1, 1.0), (11, 5.0)):
+        bpy.context.scene.frame_set(frame)
+        assert list(ob.location) == pytest.approx([x, 0, 2])
+        assert ob["Size"] == 7.0
 
 
 def test_shape_keys_in_animation(tmp_path):

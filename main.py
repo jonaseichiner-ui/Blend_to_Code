@@ -1033,7 +1033,7 @@ import unicodedata
 import warnings
 from array import array
 
-__version__ = "1.9.0"
+__version__ = "1.10.0"
 
 warnings.filterwarnings("ignore")
 
@@ -13557,6 +13557,11 @@ class BlendExporter:
                         bone, "arm_mat.8+arm_mat.9+arm_mat.10"),
                     "flag": int_val(safe_get(bone, "flag")),
                     "matrix": safe_get(bone, "arm_mat"),
+                    # before Blender 4.0 the layers hide bones
+                    "shown": not int_val(safe_get(arm, "layer"))
+                    or not int_val(safe_get(bone, "layer")) or bool(
+                        int_val(safe_get(arm, "layer"))
+                        & int_val(safe_get(bone, "layer"))),
                     "fields": read_mapped("BONE", bone)
                     + self._bone_color(bone) + [
                         (prop, bone_name) for prop, bone_name in (
@@ -19407,6 +19412,10 @@ _PROP_PATH = re.compile(r'\["((?:[^"\\]|\\.)*)"\]$')
 _CON_PATH = re.compile(r'\.?constraints\["((?:[^"\\]|\\.)*)"\]\.(\w+)$')
 
 
+# channels that are moved together with their animation
+_MOVED_PATH = re.compile(r"(?:^|\.)(?:location|rotation_euler|scale)$")
+
+
 def _plain(text):
     return re.sub(r"\\(.)", r"\1", text)
 
@@ -19450,6 +19459,11 @@ class _Motion:
             return self.values[key]
         if key in self.changes:
             value = self.changes[key]
+            keys = self.frame is not None and _MOVED_PATH.search(path) and (
+                self.p.channels(kind, name).get(path) or {}).get(index)
+            if keys:  # moves the whole animation
+                value += _eval_fcurve_keys(keys, self.frame) - (
+                    self.p.stored(*key) or 0.0)
         else:
             value = self.p.stored(*key)
             self.values[key] = value  # guards against circles
@@ -19761,22 +19775,33 @@ class _Motion:
             return full, _m4_mul(turn, offset)
         return full, full
 
+    def _direction(self, rig, bone):
+        """Rotation between the location of a bone and its own axes."""
+        table = self.p.bone_table(rig)
+        if self.p.fields_of(table[bone]).get(
+                "use_local_location") is not False:
+            return _m4_identity()
+        up, back = table[bone].get("parent"), self.p._rest(table[bone])
+        if up in table:
+            back = _m4_mul(_m4_inv(self.p._rest(table[up])), back)
+        return _m4_inv(_split(back)[1])
+
+    def axes(self, name, bone):
+        """Matrix whose columns are the ways that the location channels of
+        an object or a bone move it in the world."""
+        if not bone:
+            return self.parent_of(self.p.objects[name])
+        return _m4_mul(self.world(name), _m4_mul(
+            self._frame_of(name, bone)[0], self._direction(name, bone)))
+
     def posed(self, rig, bone, parent=None):
         """Matrix of a bone with its channels and constraints, but not as a
         part of an IK chain."""
         place, turn = self._frame_of(rig, bone, parent)
         B = self.basis(rig, bone)
         M = _m4_mul(turn, B)
-        move = (B[0][3], B[1][3], B[2][3])
-        if self.p.fields_of(self.p.bone_table(rig)[bone]).get(
-                "use_local_location") is False:
-            up = self.p.bone_table(rig)[bone].get("parent")
-            back = self.p._rest(self.p.bone_table(rig)[bone])
-            if up in self.p.bone_table(rig):
-                back = _m4_mul(_m4_inv(self.p._rest(
-                    self.p.bone_table(rig)[up])), back)
-            move = _m4_apply(_m4_inv(_split(back)[1]), move)
-        at = _m4_apply(place, move)
+        at = _m4_apply(place, _m4_apply(self._direction(rig, bone), (
+            B[0][3], B[1][3], B[2][3])))
         M = tuple([M[i][:3] + (at[i],) for i in (0, 1, 2)]) + (M[3],)
         entry = (self.p.objects[rig].get("pose") or {}).get(bone) or {}
         for con in entry.get("constraints") or ():
@@ -20380,6 +20405,7 @@ class ScenePreview:
 
     MAX_FACES = 1000000
     MAX_ITEMS = 60000
+    MAX_MARKS = 5000
     MAX_BENT = 400000  # vertices of an object that sliders can bend
     # these do not change the shape
     MINOR = {"WELD", "TRIANGULATE", "WEIGHTED_NORMAL", "NORMAL_EDIT",
@@ -20404,6 +20430,7 @@ class ScenePreview:
         self.color_names = {c["name"] for m in exp.meshes.values()
                             for c in m.get("color_attributes") or ()}
         self.items, self.frames = [], []
+        self.marks = []  # like items: lights, cameras, empties, armatures
         self._moving, self._channels, self._following = {}, {}, {}
         self._tables, self._fields, self._chains = {}, {}, {}
         self._corrections, self._motions = {}, {}
@@ -20414,6 +20441,9 @@ class ScenePreview:
         self.lock = threading.RLock()
         self.sources, self.skins, self.controls = [], {}, []
         self._shapes = {}  # number of a geometry -> positions before bones
+        self._upper, self._live = {}, set()
+        # shapes of bones, and {rig: [(bone, bone it is drawn at, matrix)]}
+        self.widgets, self._widget_of, self.shown_rigs = [], {}, {}
 
     def note(self, what, name):
         self.notes.setdefault(what, {})[name] = True
@@ -21409,7 +21439,7 @@ class ScenePreview:
 
     def _look(self, name):
         """Surface of a material: c color (linear), a opacity, m metallic,
-        r roughness, e glow; t number of the image, s its scale. x: the node
+        r roughness, e glow; v color in the mode Solid; t number of the image, s its scale. x: the node
         tree as a shader, code: its number, k values, i images, u UV maps,
         v color attributes."""
         if name in self._look_of:
@@ -21422,6 +21452,7 @@ class ScenePreview:
                 nodes = _Nodes(None, {})
             if info.get("diffuse_color"):
                 look["c"] = [float(v) for v in info["diffuse_color"][:3]]
+                look["v"] = [float(v) for v in info["diffuse_color"][:4]]
             try:
                 self._read_look(nodes, look, info["name"])
             except (KeyError, IndexError, TypeError, ValueError):
@@ -21575,6 +21606,10 @@ class ScenePreview:
             self.note("objects that could not be shown", name)
             return
         if geom is None:
+            mark = self._mark(info, fields)
+            if mark and len(self.marks) < self.MAX_MARKS and (
+                    not chain or mark["k"] == "LIGHT"):
+                self.marks.append((mark, chain))
             return
         names = self._materials(info)
         for material in names:
@@ -21583,6 +21618,80 @@ class ScenePreview:
         if fields.get("display_type") in ("WIRE", "BOUNDS"):
             item["w"] = 1
         self.items.append((item, chain))
+
+    def _mark(self, info, fields):
+        """An object without a surface that the viewer shows as an icon.
+        Lights: p color times power, seen as the light that a white surface
+        reflects at a distance of 1 m; cone: cosine of half the angle and
+        its soft part; s size of the lamp, sh whether it casts shadows."""
+        kind, name = info["bpy_type"], info.get("data_name")
+        mark = {"n": info["name"], "k": kind}
+        if kind == "EMPTY":
+            mark["t"] = fields.get("empty_display_type", "PLAIN_AXES")
+            mark["s"] = float(fields.get("empty_display_size", 1.0))
+        elif kind == "LIGHT" and name in self.exp.lamps:
+            lamp = self.exp.lamps[name]
+            f, sort = dict(lamp["fields"]), LAMP_TYPE_MAP.get(
+                lamp["type_int"], "POINT")
+            power = float(f.get("energy", 10.0)) * 2.0 ** float(
+                f.get("exposure", 0.0)) * float(f.get("diffuse_factor", 1.0))
+            size = [2 * float(f.get("shadow_soft_size", 0.0))] * 2
+            if sort == "AREA":
+                size = [float(f.get("size", 0.25))] * 2
+                if f.get("shape") in ("RECTANGLE", "ELLIPSE"):
+                    size[1] = float(f.get("size_y", 0.25))
+                if f.get("normalize") is False:
+                    power *= size[0] * size[1]
+            power *= {"SUN": 1 / math.pi, "AREA": 1 / math.pi ** 2}.get(
+                sort, 1 / (4 * math.pi ** 2))
+            tint = _kelvin(float(f.get("temperature", 6500.0))) \
+                if f.get("use_temperature") else (1.0, 1.0, 1.0)
+            mark.update(t=sort, s=[round(v, 5) for v in size], p=[
+                float(f"{c * t * power:.6g}") for c, t in zip(
+                    lamp["color"] or (1.0, 1.0, 1.0), tint)])
+            if sort == "SPOT":
+                mark["cone"] = [
+                    math.cos(float(f.get("spot_size", 0.7853982)) / 2),
+                    float(f.get("spot_blend", 0.15))]
+            if f.get("use_shadow") is not False:
+                mark["sh"] = 1
+        elif kind not in ("CAMERA", "ARMATURE"):
+            return None
+        return mark
+
+    def _world(self):
+        """Color of the light that comes from everywhere."""
+        info = self.exp.worlds.get(self.scene.get("world"))
+        if not info:
+            return [0.0, 0.0, 0.0]
+        color = [float(v) for v in dict(info["fields"]).get(
+            "color", (0.05, 0.05, 0.05))[:3]]
+        nodes = _Nodes(info.get("nodetree"), self.exp.node_groups)
+        out = [n for n in nodes.nodes.values()
+               if n["idname"] == "ShaderNodeOutputWorld"]
+        if not out or info.get("use_nodes") == 0:
+            return color
+        out.sort(key=lambda n: not dict(n["fields"]).get("is_active_output"))
+        todo, seen = [nodes.input(out[0], "Surface")[1]], 0
+        while todo and seen < 50:
+            found, seen = todo.pop(0), seen + 1
+            if not found:
+                continue
+            inner, node, _i = found
+            if node["idname"] != "ShaderNodeBackground":
+                todo += [inner.at(node, i)[1]
+                         for i in range(len(node["inputs"]))]
+                continue
+            value, link = inner.input(node, "Color")
+            strength, linked = inner.input(node, "Strength")
+            if link and link[1]["idname"] == "ShaderNodeRGB":
+                value = link[1]["outputs"][0]["default"]
+            elif link:
+                value = (0.4, 0.45, 0.5)
+                self.note("the sky", info["name"])
+            return [float(v) * (1.0 if linked else float(strength))
+                    for v in value[:3]]
+        return [0.0, 0.0, 0.0]
 
     def _place(self, name, chain, frame):
         return self._placed(name, chain, self.motion(frame))
@@ -21637,7 +21746,7 @@ class ScenePreview:
                     geoms[-1]["ka"] = [
                         [round(v, 5) for v in self._key_values(
                             number, self.motion(f))] for f in self.frames]
-        for item, chain in self.items:
+        for item, chain in self.items + self.marks:
             if len(self.frames) > 1 and (self._moves(item["n"]) or any(
                     self._moves(n) for n, _s in chain)):
                 item["a"] = len(moved) // (12 * len(self.frames))
@@ -21658,11 +21767,19 @@ class ScenePreview:
                     / float(self.scene.get("fps_base") or 1.0),
                     "m": _packed(moved)}
         self._find_controls()
-        self.live = [i for i, (item, chain) in enumerate(self.items)
-                     if self._follows(item["n"])
-                     or any(self._follows(n) for n, _s in chain)]
-        return {"geoms": geoms, "looks": self.looks, "images": self.images,
-                "controls": self.controls, "rigs": self._pose_list(),
+        self.live = [i for i, (item, chain) in enumerate(
+            self.items + self.marks) if self._follows(item["n"])
+            or any(self._follows(n) for n, _s in chain)]
+        self._live = set(self.live)
+        rigs, film = self._pose_list(), dict(self.scene.get("fields") or ())
+        return {"marks": [mark for mark, _c in self.marks],
+                "shapes": self.widgets, "world": self._world(),
+                "film": [str(film.get("view_settings.view_transform")
+                             or "Standard"),
+                         float(film.get("view_settings.exposure") or 0.0),
+                         float(film.get("view_settings.gamma") or 1.0)],
+                "geoms": geoms, "looks": self.looks, "images": self.images,
+                "controls": self.controls, "rigs": rigs,
                 "codes": self.codes,
                 "items": [item for item, _c in self.items], "anim": anim,
                 "camera": self._camera(), "faces": total,
@@ -21701,18 +21818,34 @@ class ScenePreview:
                     moved.extend(d)
         return index, moved
 
-    def state(self, frame, changes):
-        """Everything that differs with changed sliders, for the viewer."""
-        found = {}
-        for text, value in changes.items():
-            kind, name, path, index = json.loads(text)
-            if math.isfinite(value) and isinstance(index, int):
-                found[str(kind), str(name), str(path), index] = float(value)
+    def state(self, frame, changes, only=None, rigs=False, grip=None,
+              pull=None):
+        """Everything that differs with changed sliders, for the viewer.
+        only "marks": without the objects; rigs: places of the bones too;
+        grip: [object, bone or None] that is selected; pull: how far it is
+        moved, {"by": way in the world} or {"turn": [axis, angle]}."""
+        found, answer = self._changes(changes), {}
+        if pull and grip:
+            wanted = self._pulled(*grip, pull, frame, found)
+            found.update(wanted)
+            answer["set"] = {json.dumps(k): v for k, v in wanted.items()}
         motion = _Motion(self, frame, found) if found or \
             frame is not None else self.base
-        places = array("f")
-        for i in self.live:
-            item, chain = self.items[i]
+        if rigs:
+            answer["rigs"] = [self._bone_places(rig, motion)
+                              for rig in self.shown_rigs]
+        if grip:
+            answer["grip"] = self._grip(*grip, motion)
+        if only == "marks":
+            return answer
+        moved = {k[1] for k in found if k[0] == "OBJECT"}
+        live, places = [], array("f")
+        for i, (item, chain) in enumerate(self.items + self.marks):
+            if i not in self._live and not (moved and any(
+                    not moved.isdisjoint(self._above(n))
+                    for n in (item["n"], *(n for n, _s in chain)))):
+                continue
+            live.append(i)
             for row in self._placed(item["n"], chain, motion)[:3]:
                 places.extend(row)
         bones = {}
@@ -21722,10 +21855,197 @@ class ScenePreview:
                 for row in M[:3]:
                     mats.extend(row)
             bones[number] = _packed(mats)
-        return {"items": self.live, "places": _packed(places), "bones": bones,
+        return {**answer, "items": live, "places": _packed(places),
+                "bones": bones,
                 "keys": {n: self._key_values(n, motion)
                          for n in range(len(self.sources))
                          if self._has_keys(n)}}
+
+    @staticmethod
+    def _changes(changes):
+        found = {}
+        for text, value in changes.items():
+            kind, name, path, index = json.loads(text)
+            if math.isfinite(value) and isinstance(index, int):
+                found[str(kind), str(name), str(path), index] = float(value)
+        return found
+
+    def _above(self, name):
+        """The object and everything it hangs on."""
+        if name not in self._upper:
+            names, at = [], name
+            while at in self.objects and at not in names:
+                names.append(at)
+                at = self.objects[at].get("parent_name")
+            self._upper[name] = names
+        return self._upper[name]
+
+    # -- Moving things -----------------------------------------------------
+    def _free(self, name, bone):
+        """Channels that can be changed by hand, as bits: three for the
+        location, three for the rotation of a bone."""
+        info = self.objects[name]
+        entry = (info.get("pose") or {}).get(bone) or {} if bone else info
+        fields, free = self.fields_of(entry), 0
+        first = f'pose.bones["{_quoted(bone)}"].' if bone else ""
+        for k, path in enumerate(("location", "rotation_euler")[
+                :2 if bone else 1]):
+            lock = fields.get("lock_" + path.split("_")[0]) or (0,) * 3
+            for i in (0, 1, 2):
+                if not lock[i] and (
+                        "OBJECT", name, first + path, i) not in self.drivers:
+                    free |= 1 << (3 * k + i)
+        item = self.bone_table(name).get(bone) if bone else None
+        if item and item.get("parent") and int_val(item.get("flag")) & 16:
+            free &= ~7
+        return free
+
+    def _grip(self, name, bone, motion):
+        """Where the handles of a selected object or bone are, and the
+        sliders for its channels."""
+        info = self.objects[name]
+        M, size = motion.world(name), 0.0
+        first, title = "", ("Location ", "Rotation ")
+        if bone:
+            item = self.bone_table(name)[bone]
+            M = _m4_mul(M, motion.bone(name, bone))
+            size = 2 * math.dist(item["head"], item["tail"])
+            first = f'pose.bones["{_quoted(bone)}"].'
+        free, rows = self._free(name, bone), []
+        entry = (info.get("pose") or {}).get(bone) or {} if bone else info
+        turned = not bone or int_val(entry.get("rotmode")) > 0
+        for n in range(6):
+            if not free >> n & 1:
+                continue
+            path, i = first + ("location", "rotation_euler")[n // 3], n % 3
+            value = self.stored("OBJECT", name, path, i) or 0.0
+            if n > 2 and not turned:  # an additional rotation
+                value = 0.0
+            low, high = (-math.pi, math.pi) if n > 2 else (-size, size)
+            limit = self._limit(entry, i) if n < 3 else None
+            if limit:
+                low, high = [e if v is None else v
+                             for v, e in zip(limit, (low, high))]
+            rows.append({"id": json.dumps(["OBJECT", name, path, i]),
+                         "n": title[n // 3] + "XYZ"[i], "v": value,
+                         "lo": min(low, value), "hi": max(high, value),
+                         "ends": bool(limit) and None not in limit,
+                         "deg": n > 2})
+        return {"at": [M[i][3] for i in (0, 1, 2)], "free": free,
+                "rows": rows}
+
+    def _limit(self, entry, index):
+        """Lowest and highest location that a constraint allows."""
+        low, high = None, None
+        for con in entry.get("constraints") or ():
+            f = self.fields_of(con)
+            if con.get("bpy_type") != "LIMIT_LOCATION" or f.get("mute") \
+                    or f.get("owner_space") != "LOCAL":
+                continue
+            a = "xyz"[index]
+            if f.get("use_min_" + a):
+                low = float(f.get("min_" + a, 0.0))
+            if f.get("use_max_" + a):
+                high = float(f.get("max_" + a, 0.0))
+        return None if low is None and high is None else (low, high)
+
+    def _pulled(self, name, bone, pull, frame, changes):
+        """New values of the channels of something that is moved by hand."""
+        motion = _Motion(self, frame, changes)
+        info, free = self.objects[name], self._free(name, bone)
+        entry = (info.get("pose") or {}).get(bone) or {} if bone else info
+        first = f'pose.bones["{_quoted(bone)}"].' if bone else ""
+        out = {}
+
+        def old(path, index, usual=None):
+            key = "OBJECT", name, first + path, index
+            value = changes.get(key)
+            if value is None:
+                value = self.stored(*key) if usual is None else usual
+            return key, value or 0.0
+        if "by" in pull:
+            by = [float(v) for v in pull["by"][:3]]
+            axes = motion.axes(name, bone)
+            ways = {i: [axes[r][i] for r in (0, 1, 2)]
+                    for i in (0, 1, 2) if free >> i & 1}
+            for i, step in _nearest(ways, by).items():
+                key, value = old("location", i)
+                value += step
+                low, high = self._limit(entry, i) or (None, None)
+                if low is not None:
+                    value = max(value, low)
+                if high is not None:
+                    value = min(value, high)
+                out[key] = value
+        elif "turn" in pull and bone and free >> 3:
+            axis, angle = pull["turn"]
+            W = _split(motion.world(name))[1]
+            D = _axisangle_mat([float(v) for v in axis[:3]], float(angle))
+            F = _split(motion._frame_of(name, bone)[1])[1]
+            back, mode = _m4_inv(_m4_mul(W, F)), int_val(entry.get("rotmode"))
+            R = _split(motion.basis(name, bone))[1]
+            want = _m4_mul(back, _m4_mul(D, _m4_mul(_m4_mul(W, F), R)))
+            path = first + "rotation_euler"
+            if mode > 0:
+                now = motion.channel("OBJECT", name, path, _v3(
+                    entry.get("eul"), (0, 0, 0)))
+                new = _m4_euler(want, mode, now)
+                usual = None
+            else:  # what is added to the quaternion
+                now = motion.extra_turn(name, path)
+                rest = _m4_mul(R, _m4_inv(_m4_rotation(1, now, None, None, 0)))
+                new = _m4_euler(_m4_mul(_m4_inv(rest), want), 1, now)
+                usual = 0.0
+            for i in (0, 1, 2):
+                if free >> (3 + i) & 1:
+                    key, value = old("rotation_euler", i, usual)
+                    out[key] = value + new[i] - now[i]
+        return {k: v for k, v in out.items() if math.isfinite(v)}
+
+    def _widget(self, name):
+        """Number of the object that gives a bone its shape, -1 without."""
+        if name not in self._widget_of:
+            self._widget_of[name] = -1
+            info = self.objects.get(name) or {}
+            mesh = self.exp.meshes.get(info.get("data_name")) or {} \
+                if info.get("bpy_type") == "MESH" else {}
+            count = len(mesh.get("verts") or ())
+            lines = {(min(a, b), max(a, b)) for p in mesh.get("polys") or ()
+                     for a, b in zip(p, [*p[1:], p[0]])}
+            lines.update((mesh.get("edges") or {}).get("loose") or ())
+            lines = sorted(e for e in lines if max(e) < count)[:4000]
+            if lines:
+                self._widget_of[name] = len(self.widgets)
+                self.widgets.append({
+                    "co": [round(float(c), 5) for v in mesh["verts"]
+                           for c in v[:3]],
+                    "lines": [i for e in lines for i in e]})
+        return self._widget_of[name]
+
+    def _bone_places(self, name, motion):
+        """Matrices of the shapes of the bones in the world."""
+        out, W = array("f"), motion.world(name)
+        for bone, at, form in self.shown_rigs[name]:
+            for row in _m4_mul(W, _m4_mul(motion.bone(name, at), form))[:3]:
+                out.extend(row)
+        return _packed(out)
+
+    def _seen_bones(self, name):
+        """Bones that the collections and layers of an armature show."""
+        table = self.bone_table(name)
+        arm = self.exp.armatures.get(self.objects[name].get("data_name")) or {}
+        groups = arm.get("collections") or ()
+        if not groups:
+            return {n for n, b in table.items() if b.get("shown", True)}
+        solo, seen = any(g[3] for g in groups), set()
+        held = {b for g in groups for b in g[4]}
+        for _name, up, visible, single, bones, _props in groups:
+            while up is not None and visible:
+                _n, up, visible = groups[up][:3]
+            if single if solo else visible:
+                seen.update(bones)
+        # bones without a collection are always visible
+        return seen if solo else seen | (set(table) - held)
 
     def _has_keys(self, number):
         info = self.objects[self.sources[number]]
@@ -21972,37 +22292,66 @@ class ScenePreview:
                               min(lows), max(highs))
 
     def _pose_list(self):
-        """Bones that can be moved by hand: [name, free channels as bits,
-        values, length]."""
+        """Bones that can be selected: [name, free channels as bits, values,
+        length, has an own shape, number of the shape, color, visible]. m:
+        their matrices."""
         out = []
-        for name in sorted({rig for _n, rig, _b in self.skins.values()}):
+        visible = [m["n"] for m, _c in self.marks if m["k"] == "ARMATURE"]
+        for name in sorted({rig for _n, rig, _b in self.skins.values()}
+                           | set(visible)):
             info, bones = self.objects[name], []
+            seen = self._seen_bones(name) if name in visible else ()
+            arm = self.fields_of(self.exp.armatures.get(
+                info.get("data_name")) or {})
             for bone, item in self.bone_table(name).items():
                 entry = (info.get("pose") or {}).get(bone) or {}
                 if entry.get("hide") or len(bones) >= 1500:
                     continue
                 fields = self.fields_of(entry)
-                first, free = f'pose.bones["{_quoted(bone)}"].', 0
-                for k, path in enumerate(("location", "rotation_euler")):
-                    lock = fields.get("lock_" + path.split("_")[0]) or (0,) * 3
-                    for i in (0, 1, 2):
-                        if not lock[i] and ("OBJECT", name, first + path,
-                                            i) not in self.drivers:
-                            free |= 1 << (3 * k + i)
-                if item.get("parent") and self.fields_of(item).get(
-                        "use_connect"):
-                    free &= ~7
-                if not free:
-                    continue
+                size = math.dist(item["head"], item["tail"])
                 turn = (entry.get("eul") or (0, 0, 0)) if int_val(
                     entry.get("rotmode")) > 0 else (0, 0, 0)
-                bones.append([bone, free, [round(float(v), 6) for v in [
-                    *(entry.get("loc") or (0, 0, 0)), *turn]],
+                own = getattr(fields.get("custom_shape"), "name", None)
+                shape, at = -1, bone
+                if own and arm.get("show_bone_custom_shapes") is not False:
+                    shape = self._widget(own)
+                form = _m4_scaled(_m4_identity(), (size,) * 3)
+                if shape >= 0:
+                    other = entry.get("custom_transform")
+                    at = other if other in self.bone_table(name) else bone
+                    if fields.get("use_custom_shape_bone_size") is False:
+                        size = 1.0
+                    form = _m4_scaled(_m4_mul(_m4_move(_v3(fields.get(
+                        "custom_shape_translation"), (0, 0, 0))), _m4_rotation(
+                            1, _v3(fields.get("custom_shape_rotation_euler"),
+                                   (0, 0, 0)), None, None, 0)), [
+                        size * v for v in _v3(fields.get(
+                            "custom_shape_scale_xyz"), (1, 1, 1))])
+                bones.append((bone, at, form, [
+                    bone, self._free(name, bone),
+                    [round(float(v), 6) for v in [
+                        *(entry.get("loc") or (0, 0, 0)), *turn]],
                     round(math.dist(item["head"], item["tail"]), 6),
-                    int(bool(fields.get("custom_shape")))])
-            bones.sort(key=lambda b: -b[4])
-            out.append({"n": name, "bones": bones})
+                    int(bool(own)), shape,
+                    self._bone_tint(fields, self.fields_of(item)),
+                    int(bone in seen)]))
+            bones.sort(key=lambda b: -b[3][4])
+            self.shown_rigs[name] = [b[:3] for b in bones]
+            out.append({"n": name, "bones": [b[3] for b in bones],
+                        "m": self._bone_places(name, self.base)})
         return out
+
+    @staticmethod
+    def _bone_tint(fields, bone):
+        """Color of a bone as "#rrggbb", empty for the usual one."""
+        for f in (fields, bone):
+            palette = str(f.get("color.palette") or "DEFAULT")
+            color = f.get("color.custom.normal")
+            if palette == "CUSTOM" and color:
+                return "#" + "".join(f"{round(255 * v):02x}" for v in color)
+            if palette.startswith("THEME") and int(palette[5:]) < 16:
+                return "#" + _BONE_THEMES[int(palette[5:]) - 1]
+        return ""
 
     @staticmethod
     def _pack(shape, extra):
@@ -22052,6 +22401,41 @@ class ScenePreview:
                 "tan": sensor / (2 * float(p.get("lens") or 50)) / full}
 
 
+# colors of the bones in Blender's own theme
+_BONE_THEMES = ("9a0000 f74018 1e9109 0a3694 a9294e 430c78 24785a 4b707c "
+                "f4c90c 1e2024 6f2f6a 6c8e22 8d8d8d 834326 08310e").split()
+
+
+def _kelvin(t):
+    """Color of a glowing body, without its brightness."""
+    t = max(10.0, min(400.0, t / 100))
+    red = 255 if t <= 66 else 329.698727 * (t - 60) ** -0.1332047592
+    green = 99.4708025861 * math.log(t) - 161.1195681661 if t <= 66 \
+        else 288.1221695283 * (t - 60) ** -0.0755148492
+    blue = 255 if t >= 66 else 0 if t <= 19 \
+        else 138.5177312231 * math.log(t - 10) - 305.0447927307
+    return [(max(0.0, min(255.0, v)) / 255) ** 2.2 for v in (
+        red, green, blue)]
+
+
+def _nearest(ways, goal):
+    """How far to go along each of up to three ways {key: direction} to get
+    as close to a goal as possible."""
+    keys = [k for k, w in ways.items() if _dot(w, w) > 1e-18]
+    rows = [[_dot(ways[a], ways[b]) for b in keys] + [_dot(ways[a], goal)]
+            for a in keys]
+    for i, row in enumerate(rows):
+        if abs(row[i]) < 1e-12 * _dot(ways[keys[i]], ways[keys[i]]):
+            row[:] = [0.0] * len(row)  # the same way as one before
+            continue
+        row[:] = [v / row[i] for v in row]
+        for other in rows:
+            if other is not row:
+                f = other[i]
+                other[:] = [v - f * w for v, w in zip(other, row)]
+    return {k: row[-1] for k, row in zip(keys, rows)}
+
+
 def _packed(values):
     if sys.byteorder == "big":
         values.byteswap()
@@ -22090,6 +22474,150 @@ def scene_preview(exp, keep=False):
     except Exception as e:
         exp.warn(f"The 3D preview could not be made: {e}")
         return None
+
+
+def apply_edits(exp, changes):
+    """Write what was moved in the viewer into the data that was read, so
+    that the script contains it. Returns a function that takes it back."""
+    view, old, shared = ScenePreview(exp), [], set()
+
+    def put(owner, key, value):
+        old.append((owner, key, owner[key]))
+        owner[key] = value
+
+    def curves(kind, name, path):
+        """Animation of a channel: {number: F-curve}."""
+        info = view.objects.get(name) if kind == "OBJECT" else {
+            "action_name": (view.meshes.get(name) or {}).get("key_action"),
+            "action_slot": (view.meshes.get(name) or {}).get("key_slot")
+        } if kind == "KEY" else None
+        act, slot = (info or {}).get("action_name"), (info or {}).get(
+            "action_slot")
+        found = {}
+        for fc in (exp.actions.get(act) or {}).get("fcurves") or ():
+            if (not slot or fc.get("slot") in (None, 0, slot)) \
+                    and _tidy_path(fc["rna_path"])[0] == path:
+                found[int(fc.get("array_index") or 0)] = fc
+        if found and act not in shared and sum(
+                o.get("action_name") == act and o.get("action_slot") == slot
+                for o in exp.objects_info) > 1:
+            shared.add(act)
+            exp.warn(f"The action '{act}' is used by several objects. What "
+                     "you moved in the viewer moves all of them.")
+        return found
+
+    def shift(fc, by):
+        """Move an animation as a whole."""
+        put(fc, "keys", [{
+            **k, "value": k["value"] + by, **{
+                h: (k[h][0], k[h][1] + by, *k[h][2:])
+                for h in ("hl", "hr") if k.get(h)}} for k in fc["keys"]])
+
+    turns = {}
+    for (kind, name, path, index), value in view._changes(changes).items():
+        owner, props, names, inner = None, None, {}, path
+        if kind == "OBJECT" and name in view.objects:
+            owner = info = view.objects[name]
+            props, names = info.get("idprops"), _Motion.OBJECT_CHANNELS
+            m = _BONE_PATH.match(path)
+            if m:
+                owner = (info.get("pose") or {}).get(_plain(m.group(1)))
+                if owner is None:
+                    continue
+                props, names = owner.get("props"), _Motion.CHANNELS
+                inner = m.group(2).lstrip(".")
+            if inner == "rotation_euler" and int_val(owner.get(
+                    "rotmode"), 1 if owner is info else 0) <= 0:
+                turns.setdefault((name, path), (owner, [0.0] * 3))[1][
+                    index] = value
+                continue
+        elif kind == "KEY":
+            m = _KEY_PATH.match(path)
+            for key in (view.meshes.get(name) or {}).get(
+                    "shape_keys") or () if m else ():
+                if key["name"] == _plain(m.group(1)):
+                    put(key, "value", value)
+        elif kind == "SCENE":
+            props = view.scene.get("idprops")
+        elif kind in ("ARMATURE", "MESH"):
+            props = ((exp.armatures if kind == "ARMATURE" else exp.meshes).get(
+                name) or {}).get("idprops")
+        before = view.stored(kind, name, path, index)
+        if inner in names:
+            key, default = names[inner]
+            now = list(owner.get(key) or default)
+            now[index] = value
+            if key not in owner:
+                owner[key] = default
+            put(owner, key, tuple(now))
+        else:
+            m = _PROP_PATH.match(inner)
+            key = _plain(m.group(1)) if m else None
+            if key in (props or {}):
+                saved = props[key]
+                if isinstance(saved, (list, tuple)):
+                    new = list(saved)
+                    new[index] = type(saved[index])(value)
+                    put(props, key, type(saved)(new))
+                elif isinstance(saved, (bool, int, float)):
+                    put(props, key, type(saved)(
+                        round(value) if isinstance(saved, int) else value))
+        fc = curves(kind, name, path).get(index)
+        if fc and _MOVED_PATH.search(path):
+            shift(fc, value - (before or 0.0))
+        elif fc and not fc.get("mute"):  # as in the viewer
+            put(fc, "mute", True)
+            exp.warn(f"The animation of {one_line(path)} is switched off, "
+                     "because its slider was moved in the viewer.")
+    for (name, path), (owner, angles) in turns.items():
+        E = _m4_rotation(1, angles, None, None, 0)
+        path = path.replace("rotation_euler", "rotation_quaternion")
+        if int_val(owner.get("rotmode"), 1) == 0:
+            quat, turn = owner.get("quat") or (1, 0, 0, 0), _m4_quat(E)
+            put(owner, "quat", _q_mul(quat, turn))
+            found = curves("OBJECT", name, path)
+            lists = [(found.get(i) or {}).get("keys") or [] for i in range(4)]
+            if not found:
+                continue
+            if len({tuple(round(k["frame"], 4) for k in ks)
+                    for ks in lists}) > 1:
+                exp.warn(f"The rotation of {one_line(path)} is animated in a "
+                         "way that could not be changed: the script has the "
+                         "old one.")
+                continue
+            # the product is linear in the parts of the animated rotation
+            new = [[], [], [], []]
+            for keys in zip(*lists):
+                value = _q_mul([k["value"] for k in keys], turn)
+                sides = {h: _q_mul([k[h][1] for k in keys], turn)
+                         for h in ("hl", "hr") if all(k.get(h) for k in keys)}
+                for i, k in enumerate(keys):
+                    new[i].append({**k, "value": value[i], **{
+                        h: (k[h][0], v[i], *k[h][2:])
+                        for h, v in sides.items()}})
+            for i in range(4):
+                put(found[i], "keys", new[i])
+        else:
+            bone = "rotangle" in owner
+            axis, angle = ("rotaxis", "rotangle") if bone else (
+                "rot_axis", "rot_angle")
+            q = _m4_quat(_m4_mul(_axisangle_mat(
+                owner.get(axis) or (0, 1, 0), owner.get(angle) or 0.0), E))
+            size = math.hypot(*q[1:])
+            put(owner, axis, tuple(v / size for v in q[1:])
+                if size > 1e-9 else (0.0, 1.0, 0.0))
+            put(owner, angle, 2 * math.atan2(size, q[0]))
+
+    def undo():
+        for owner, key, value in reversed(old):
+            owner[key] = value
+    return undo
+
+
+def _q_mul(a, b):
+    (w, x, y, z), (p, q, r, s) = a, b
+    return (w * p - x * q - y * r - z * s, w * q + x * p + y * s - z * r,
+            w * r - x * s + y * p + z * q, w * s + x * r - y * q + z * p)
 
 
 def analyze_blend(data, filename="scene.blend", keep=False):
@@ -22157,6 +22685,7 @@ def _export_blend_to_code(data, filename, options, progress):
     exp._progress_cb = _emit
     _emit(3, "Reading file")
     exp.extract_all()
+    undo = apply_edits(exp, _opts["edits"]) if _opts.get("edits") else None
     code = exp.generate_code()
     _nbytes = len(code.encode("utf-8", "surrogatepass"))
     _dropped = []
@@ -22192,6 +22721,8 @@ def _export_blend_to_code(data, filename, options, progress):
     if _opts.get("preview") and (st["reduced"] or st["truncated"]):
         # the browser shows what is left of the reduced meshes
         _emit(90, "Preparing preview")
+        if undo:  # the viewer keeps the edits itself
+            undo()
         st["scene_preview"] = scene_preview(
             exp, bool(options.get("keep_preview")))
     st["code_chars"] = len(code)
@@ -22431,22 +22962,46 @@ INDEX_HTML = r'''<!DOCTYPE html>
   code { font-family: ui-monospace, "Cascadia Code", Consolas, monospace; }
   .preview-card { background: radial-gradient(700px 320px at 50% 0%, #17171c 0%, #101013 70%);
         border:1px solid #26262c; border-radius:16px; padding:16px 16px 10px; margin-bottom:14px; }
-  #previewCanvas { display:block; width:100%; touch-action:none; cursor:grab; border-radius:8px; background:linear-gradient(#454e5e, #15181e); user-select:none; -webkit-user-select:none; }
-  #previewCanvas:active { cursor:grabbing; }
+  #previewBox { position:relative; overflow:hidden; border-radius:8px; background:#3d3d3d; font-size:12px; color:#e6e6e6; }
+  #previewCanvas { display:block; width:100%; touch-action:none; background:#3d3d3d; user-select:none; -webkit-user-select:none; }
+  #previewTop { position:absolute; left:0; top:0; pointer-events:none; }
+  #previewCanvas:focus-visible { outline-offset:-2px; }
+  #previewBox button { font-size:12px; font-weight:500; padding:0 9px; height:26px; border-radius:5px; border:1px solid #1d1d1d; background:rgba(48,48,48,.92);
+    color:#e6e6e6; box-shadow:none; }
+  #previewBox button:hover { background:#545454; filter:none; }
+  #previewBox button:active { transform:none; }
+  #previewBox button[aria-checked=true], #previewBox button[aria-pressed=true] { background:#4772b3; color:#fff; }
+  .v-modes { position:absolute; top:8px; right:8px; display:flex; z-index:2; }
+  #previewBox .v-modes button { border-radius:0; margin-left:-1px; display:flex; align-items:center; gap:6px; }
+  #previewBox .v-modes button:first-child { border-radius:5px 0 0 5px; }
+  #previewBox .v-modes button:last-child { border-radius:0 5px 5px 0; }
+  .v-modes svg { width:14px; height:14px; flex:none; }
+  .v-tools { position:absolute; top:8px; left:8px; display:flex; flex-direction:column; gap:4px; z-index:2; }
+  #previewBox .v-tools button { height:30px; display:flex; align-items:center; gap:7px; }
+  .v-tools svg { width:16px; height:16px; flex:none; }
+  .v-info { position:absolute; left:10px; bottom:8px; pointer-events:none; text-shadow:0 1px 2px #000, 0 0 3px #000; line-height:1.5; max-width:60%; }
+  .v-side { position:absolute; top:42px; right:0; bottom:0; width:236px; max-width:78%; overflow:auto; padding:8px 10px 14px; background:rgba(48,48,48,.94);
+    border-top-left-radius:6px; scrollbar-width:thin; }
+  #previewBox .v-tab { position:absolute; top:46px; right:0; width:18px; padding:0; border-radius:5px 0 0 5px; z-index:3; }
+  .v-side[hidden] { display:none; }
+  .v-side h4 { margin:12px 0 5px; font-size:12px; font-weight:600; color:#fff; }
+  .v-side h4:first-child { margin-top:0; padding-right:14px; }
+  .v-side .hint { color:#a8a8a8; line-height:1.4; margin:4px 0; }
+  .v-side input[type=search], .v-side select { width:100%; height:24px; padding:0 6px; font:inherit; color:#e6e6e6; background:#1d1d1d; border:1px solid #1d1d1d; border-radius:4px; }
+  .v-side input[type=search] { margin-bottom:6px; }
+  #previewBox #poseReset { width:100%; margin-top:14px; }
+  /* like the sliders of Blender: name and value inside the bar */
+  .pose-row { position:relative; display:flex; align-items:center; justify-content:space-between; gap:8px; height:22px; margin:0 0 3px; padding:0 8px; border-radius:4px; overflow:hidden;
+    background:linear-gradient(90deg, #4772b3 var(--f, 0%), #545454 var(--f, 0%)); cursor:ew-resize; touch-action:pan-y; user-select:none; -webkit-user-select:none; }
+  .pose-row:hover { filter:brightness(1.1); }
+  .pose-row span { overflow:hidden; text-overflow:ellipsis; white-space:nowrap; pointer-events:none; }
+  .pose-row output { flex:none; font-variant-numeric:tabular-nums; pointer-events:none; }
+  .pose-row input { position:absolute; inset:0; width:100%; height:100%; margin:0; opacity:0; pointer-events:none; }
+  .pose-row:focus-within { box-shadow:0 0 0 1px #f5792a; }
+  .pose-row.changed output { color:#ffcf9f; font-weight:600; }
+  @media (max-width: 640px){ .v-modes span { display:none; } }
   .preview-card .cap { font-size:12.5px; color:#8b8b96; margin-top:8px; text-align:center; }
   .preview-card .cap b { color:#f0f0f4; }
-  .pose { margin-top:12px; padding:12px 14px; border:1px solid #2c2c36; border-radius:10px; background:#15151b; }
-  .pose-head { display:flex; gap:10px; align-items:center; flex-wrap:wrap; margin-bottom:8px; font-size:13.5px; }
-  .pose-head input, .pose-head select { flex:1; min-width:110px; max-width:260px; }
-  .pose-head button { margin-left:auto; }
-  .pose-list { max-height:300px; overflow:auto; display:grid; grid-template-columns:repeat(auto-fill,minmax(270px,1fr)); gap:4px 18px; }
-  .pose-list h4 { grid-column:1/-1; margin:8px 0 2px; font-size:12px; color:#8b8b96; font-weight:600; }
-  .pose-row { display:flex; align-items:center; gap:8px; font-size:13px; min-width:0; }
-  .pose-row span { flex:0 0 40%; overflow:hidden; text-overflow:ellipsis; white-space:nowrap; }
-  .pose-row input[type=range] { flex:1; min-width:60px; }
-  .pose-row output { flex:0 0 46px; text-align:right; font-variant-numeric:tabular-nums; color:#a9a9b5; }
-  .pose-row.changed span { color:#ff9d5c; }
-  #poseBones { margin-top:12px; }
   .missing { margin-top:10px; padding:10px 12px; border:1px solid #7a5a1e; border-radius:10px; background:#241c0e;
     color:#f0cf8e; font-size:13px; }
   .missing button { margin:6px 6px 0 0; }
@@ -22522,32 +23077,41 @@ INDEX_HTML = r'''<!DOCTYPE html>
     <div class="preview-card" id="previewCard" style="display:none">
       <div class="preview-tools">
         <label>Preview: <select id="previewSel"></select></label>
-        <button id="wireBtn" class="secondary" type="button">Wireframe</button>
         <button id="resetViewBtn" class="secondary" type="button">Reset view</button>
         <button id="cameraBtn" class="secondary" type="button">Camera view</button>
       </div>
-      <div id="previewBox"></div>
+      <div id="previewBox">
+        <canvas id="previewTop"></canvas>
+        <div class="v-tools" id="viewTools">
+          <button id="moveBtn" type="button" aria-pressed="true" title="Move (G): click an object or a bone, then drag it or its handles. Off: only look.">
+            <svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"><path d="M8 1v14M1 8h14M6 3l2-2 2 2M6 13l2 2 2-2M3 6L1 8l2 2M13 6l2 2-2 2"/></svg>Move</button>
+          <button id="resetBtn" type="button" title="Put back what is selected (Alt+G), or everything if nothing is selected">
+            <svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"><path d="M3 2v4h4M3.3 6A5.5 5.5 0 1 1 2.5 9"/></svg><span id="resetText">Reset all</span></button>
+        </div>
+        <div class="v-modes" id="viewModes" role="radiogroup" aria-label="Viewport shading">
+          <button type="button" role="radio" aria-checked="false" title="Wireframe"><svg viewBox="0 0 16 16" fill="none" stroke="currentColor"><circle cx="8" cy="8" r="6.5"/><ellipse cx="8" cy="8" rx="2.8" ry="6.5"/><path d="M1.5 8h13"/></svg><span>Wireframe</span></button>
+          <button type="button" role="radio" aria-checked="false" title="Solid"><svg viewBox="0 0 16 16"><circle cx="8" cy="8" r="6.5" fill="currentColor"/></svg><span>Solid</span></button>
+          <button type="button" role="radio" aria-checked="true" title="Material Preview"><svg viewBox="0 0 16 16" fill="none" stroke="currentColor"><circle cx="8" cy="8" r="6.5"/><path d="M8 1.5v13a6.5 6.5 0 0 1 0-13zM8 8h6.5A6.5 6.5 0 0 1 8 14.5z" fill="currentColor"/></svg><span>Material Preview</span></button>
+          <button type="button" role="radio" aria-checked="false" title="Rendered: with the lights and the world of the scene"><svg viewBox="0 0 16 16" fill="none" stroke="currentColor"><circle cx="8" cy="8" r="6.5"/><path d="M4.6 6.6A4 4 0 0 1 7.6 4" stroke-width="1.6" stroke-linecap="round"/><path d="M13.6 5.2A6.5 6.5 0 1 1 5 13.7a7.5 7.5 0 0 0 8.6-8.5z" fill="currentColor" stroke="none"/></svg><span>Rendered</span></button>
+        </div>
+        <button class="v-tab" id="sideBtn" type="button" title="Show or hide the panel (N)" aria-controls="viewSide">‹</button>
+        <div class="v-side" id="viewSide">
+          <div id="itemBox"></div>
+          <div id="poseBones"><h4>Bone</h4><select id="poseBone" aria-label="Bone"></select></div>
+          <div id="poseBox"><h4>Sliders</h4>
+            <input type="search" id="poseFilter" placeholder="Search…" aria-label="Search sliders">
+            <div id="poseList"></div></div>
+          <button id="poseReset" type="button">Reset all</button>
+        </div>
+        <div class="v-info" id="viewInfo"></div>
+      </div>
       <div id="animControls" style="display:none;align-items:center;gap:8px;margin-top:6px">
         <button id="animPlayBtn" type="button" style="flex:0 0 auto">▶ Play</button>
         <input id="animSlider" type="range" min="0" max="0" value="0" step="1" style="flex:1 1 auto" aria-label="Animation frame">
         <span id="animLabel" class="small" style="flex:0 0 auto"></span>
       </div>
-      <div class="cap"><b id="previewInfo"></b> · Drag = orbit · Wheel = zoom · Shift+drag = pan · Double-click = reset</div>
-      <div id="poseBox" class="pose" style="display:none">
-        <div class="pose-head">
-          <b>Sliders of the model</b>
-          <input type="search" id="poseFilter" placeholder="Search…" aria-label="Search sliders">
-          <button id="poseReset" class="secondary" type="button">Reset sliders</button>
-        </div>
-        <div id="poseList" class="pose-list"></div>
-        <div id="poseBones" style="display:none">
-          <div class="pose-head"><b>Move a bone</b>
-            <select id="poseBone" aria-label="Bone"></select>
-          </div>
-          <div id="poseBoneList" class="pose-list"></div>
-        </div>
-        <div class="cap" id="poseNote"></div>
-      </div>
+      <div class="cap"><b id="previewInfo"></b> · Click = select · Drag a handle or a bone = move · Drag elsewhere = orbit · Wheel = zoom · Shift+drag = pan</div>
+      <div class="cap" id="editNote" style="display:none">What you moved is also in the script when you press “Convert now”.</div>
       <div id="missingBox" class="missing" style="display:none">
         <span id="missingText"></span>
         <button id="addTexBtn" class="secondary" type="button">Add texture files…</button>
@@ -22669,77 +23233,153 @@ INDEX_HTML = r'''<!DOCTYPE html>
     }
     document.getElementById('optHint').textContent = notes.join(' ');
   }
-  // ---- Sliders of the model ----
-  function sliderRow(c, onInput){
-    var row = document.createElement('label'), name = document.createElement('span'), input = document.createElement('input'), out = document.createElement('output');
-    var k = c.deg ? 180 / Math.PI : 1, start = c.v * k, size = (c.hi - c.lo) * k;
-    row.className = 'pose-row'; row.title = c.n + (c.tip ? ': ' + c.tip : '') + ' (double-click = reset)';
+  // ---- Panel in the viewer ----
+  function sliderRow(c, onInput, field){
+    // field: a number without ends, like the location of an object
+    var row = document.createElement('div'), name = document.createElement('span'), input = document.createElement('input'), out = document.createElement('output');
+    var k = c.deg ? 180 / Math.PI : 1, size = (c.hi - c.lo) * k, start = null, now;
+    row.className = 'pose-row' + (field ? ' field' : ''); row.title = c.n + (c.tip ? ': ' + c.tip : '') + ' (drag; Shift = fine; double-click = reset)';
     name.textContent = c.n;
     input.type = 'range'; input.min = c.lo * k; input.max = c.hi * k; input.step = c.int ? 1 : (size / 400 || 0.01);
-    function show(v){ out.textContent = (c.int ? Math.round(v) : v.toFixed(c.deg ? 0 : 2)) + (c.deg ? '°' : ''); }
-    function back(){ input.value = start; show(start); row.classList.remove('changed'); }
-    input.addEventListener('input', function(){ row.classList.add('changed'); show(+input.value); onInput(+input.value / k); });
-    row.addEventListener('dblclick', function(e){ e.preventDefault(); back(); onInput(null); });
+    input.setAttribute('aria-label', c.n);
+    row.set = function(value){
+      // null: as saved
+      now = (value === null || value === undefined ? c.v : value) * k;
+      row.classList.toggle('changed', Math.abs(now - c.v * k) > 1e-6);
+      if (now < +input.min) input.min = now;
+      if (now > +input.max) input.max = now;
+      if (+input.value !== now) input.value = now;
+      row.style.setProperty('--f', field ? 0 : Math.max(0, Math.min(100, 100 * (now - c.lo * k) / (size || 1))) + '%');
+      out.textContent = (c.int ? Math.round(now) : now.toFixed(c.deg ? 0 : 3)).toString().replace(/^-(0(\.0*)?)$/, '$1') + (c.deg ? '°' : '');
+    };
+    function change(v){ row.set(v / k); onInput(v / k); }
+    input.addEventListener('input', function(){ change(+input.value); });
+    // Dragging changes the value from where it is, like in Blender: a click alone does nothing.
+    row.addEventListener('pointerdown', function(e){
+      if (e.button) return;
+      e.preventDefault(); input.focus({ preventScroll: true });
+      try { row.setPointerCapture(e.pointerId); } catch (err) {}
+      start = { x: e.clientX, v: now };
+    });
+    row.addEventListener('pointermove', function(e){
+      if (!start) return;
+      start.v += (e.clientX - start.x) / (row.clientWidth || 200) * size * (e.shiftKey ? 0.1 : 1); start.x = e.clientX;
+      var v = field ? start.v : Math.max(+input.min, Math.min(+input.max, start.v));
+      if (c.int) v = Math.round(v);
+      if (v !== now) change(v);
+    });
+    ['pointerup', 'pointercancel'].forEach(function(n){ row.addEventListener(n, function(){ start = null; }); });
+    row.addEventListener('dblclick', function(e){ e.preventDefault(); row.set(null); onInput(null); });
     row.appendChild(name); row.appendChild(input); row.appendChild(out);
-    back(); row.back = back;
+    row.set(null);
     return row;
   }
+  function el(tag, text, name){
+    var e = document.createElement(tag);
+    e.textContent = text || ''; if (name) e.className = name;
+    return e;
+  }
+  var shownRows = [], sideOpen = null;
   function setupSliders(scene){
-    var box = document.getElementById('poseBox'), list = document.getElementById('poseList');
-    var controls = scene && scene.id && scene.controls || [], rigs = scene && scene.id && scene.rigs || [];
+    var controls = scene && scene.id && scene.controls || [], rigs = scene && scene.id && scene.rigs || [], able = !!(scene && scene.id);
+    var list = document.getElementById('poseList'), item = document.getElementById('itemBox'), itemRows = [], itemOf = null;
     rigs = rigs.filter(function(r){ return r.bones.length; });
-    viewer.onState(function(error){ if (error) document.getElementById('poseNote').textContent = error; });
-    box.style.display = controls.length || rigs.length ? 'block' : 'none';
     list.innerHTML = '';
     var groups = {}, order = [];
+    shownRows = [];
     controls.forEach(function(c){ if (!groups[c.g]){ groups[c.g] = []; order.push(c.g); } groups[c.g].push(c); });
     order.forEach(function(g){
-      var h = document.createElement('h4');
-      h.textContent = g; list.appendChild(h);
-      groups[g].forEach(function(c){ list.appendChild(sliderRow(c, function(v){ viewer.setSlider(c.id, v); })); });
+      list.appendChild(el('div', g, 'hint'));
+      groups[g].forEach(function(c){
+        var row = sliderRow(c, function(v){ viewer.setSlider(c.id, v); });
+        row.id_ = c.id[0]; shownRows.push(row); list.appendChild(row);
+      });
     });
     document.getElementById('poseFilter').value = '';
     document.getElementById('poseFilter').style.display = controls.length > 12 ? '' : 'none';
-    document.getElementById('poseNote').textContent = controls.length ? ''
-      : 'This model has no drivers or shape keys, but its bones can be moved.';
+    document.getElementById('poseBox').style.display = controls.length ? '' : 'none';
     var sel = document.getElementById('poseBone'), bones = [];
     sel.innerHTML = '<option value="">Choose a bone…</option>';
-    document.getElementById('poseBoneList').innerHTML = '';
     document.getElementById('poseBones').style.display = rigs.length ? '' : 'none';
     rigs.forEach(function(r){
       var part = document.createElement('optgroup');
       part.label = r.n;
-      r.bones.forEach(function(b){
+      r.bones.concat([null]).forEach(function(b){
         var op = document.createElement('option');
-        op.value = bones.length; op.textContent = b[0]; part.appendChild(op);
-        bones.push({ rig: r.n, bone: b, rows: null });
+        op.value = bones.length; op.textContent = b ? b[0] : 'All of ' + r.n; part.appendChild(op);
+        bones.push([r.n, b && b[0]]);
       });
       sel.appendChild(part);
     });
-    sel.onchange = function(){
-      var into = document.getElementById('poseBoneList'), chosen = bones[sel.value];
-      into.innerHTML = '';
-      if (!chosen) return;
-      if (!chosen.rows) chosen.rows = [0, 1, 2, 3, 4, 5].filter(function(i){ return chosen.bone[1] >> i & 1; }).map(function(i){
-        var turn = i > 2, v = chosen.bone[2][i], far = turn ? Math.PI : 2 * chosen.bone[3];
-        var path = 'pose.bones["' + chosen.bone[0].replace(/\\/g, '\\\\').replace(/"/g, '\\"') + '"].' + (turn ? 'rotation_euler' : 'location');
-        var id = JSON.stringify(['OBJECT', chosen.rig, path, i % 3]);
-        return sliderRow({ n: (turn ? 'Rotation ' : 'Location ') + 'XYZ'[i % 3], v: v, lo: Math.min(v, -far), hi: Math.max(v, far), deg: turn },
-          function(value){ viewer.setSlider([id], value); });
-      });
-      chosen.rows.forEach(function(row){ into.appendChild(row); });
-    };
-    document.getElementById('poseReset').onclick = function(){
-      list.querySelectorAll('.pose-row').forEach(function(row){ row.back(); });
-      bones.forEach(function(b){ (b.rows || []).forEach(function(row){ row.back(); }); });
-      viewer.resetSliders();
-    };
+    sel.onchange = function(){ viewer.select(bones[sel.value] || null); };
+    ['viewTools', 'sideBtn'].forEach(function(id){ document.getElementById(id).style.display = able ? '' : 'none'; });
+    if (sideOpen === null) sideOpen = window.innerWidth > 640;
+    showSide(able && sideOpen);
+    viewer.onState(function(error){ if (error) document.getElementById('viewInfo').textContent = error; });
+    viewer.onEdit(function(){
+      var now = viewer.selected(), changes = viewer.edits(), some = Object.keys(changes).length > 0, name = now.sel && now.sel.join('\n');
+      if (!now.sel || itemOf !== name || (now.grip && !itemRows.length)){
+        item.innerHTML = ''; itemRows = []; itemOf = name;
+        item.appendChild(el('h4', now.sel ? now.sel[1] || now.sel[0] : 'Nothing selected'));
+        if (!now.sel) item.appendChild(el('div', 'Click an object or a bone in the picture.', 'hint'));
+        else if (now.sel[1]) item.appendChild(el('div', 'Bone of ' + now.sel[0], 'hint'));
+        if (now.grip) now.grip.rows.forEach(function(c){
+          c = Object.assign({}, c);
+          var field = !c.ends;
+          if (field && !now.sel[1]){ c.lo = c.v - viewer.reach() / 2; c.hi = c.v + viewer.reach() / 2; }
+          var row = sliderRow(c, function(v){ viewer.setSlider([c.id], v); }, field);
+          row.id_ = c.id; itemRows.push(row); item.appendChild(row);
+        });
+        if (now.grip && !now.grip.rows.length) item.appendChild(el('div', 'Locked: it cannot be moved by hand.', 'hint'));
+        var at = -1;
+        bones.forEach(function(b, i){ if (now.sel && b[0] === now.sel[0] && b[1] === now.sel[1]) at = i; });
+        sel.value = at < 0 ? '' : at;
+      }
+      shownRows.concat(itemRows).forEach(function(row){ row.set(changes[row.id_]); });
+      document.getElementById('resetText').textContent = now.sel ? 'Reset' : 'Reset all';
+      document.getElementById('poseReset').disabled = !some;
+      document.getElementById('editNote').style.display = some ? '' : 'none';
+      showInfo();
+    });
   }
+  function showInfo(){
+    var now = viewer.selected(), text = now.sel ? now.sel.filter(Boolean).join(' › ') : '';
+    if (now.sel && now.moving) text += ' · X, Y, Z = one axis · Esc = cancel';
+    else if (now.mode === 3 && viewer.dark()) text = 'This scene has no light: it is black in Blender too.';
+    document.getElementById('viewInfo').textContent = text;
+  }
+  function showSide(open){
+    var side = document.getElementById('viewSide');
+    side.hidden = !open;
+    document.getElementById('sideBtn').textContent = open ? '›' : '‹';
+    viewer.setSide(open ? side.offsetWidth : 0);
+  }
+  function toggleSide(){ sideOpen = document.getElementById('viewSide').hidden; showSide(sideOpen); }
+  document.getElementById('sideBtn').addEventListener('click', toggleSide);
   document.getElementById('poseFilter').addEventListener('input', function(){
     var want = this.value.toLowerCase();
     document.querySelectorAll('#poseList .pose-row').forEach(function(row){
       row.style.display = row.firstChild.textContent.toLowerCase().indexOf(want) < 0 ? 'none' : '';
     });
+  });
+  document.getElementById('poseReset').addEventListener('click', function(){ viewer.resetSliders(); });
+  document.getElementById('resetBtn').addEventListener('click', function(){
+    if (viewer.selected().sel) viewer.resetSelected(); else viewer.resetSliders();
+  });
+  document.getElementById('moveBtn').addEventListener('click', function(){
+    var on = this.getAttribute('aria-pressed') !== 'true';
+    this.setAttribute('aria-pressed', on);
+    viewer.setTool(on);
+  });
+  (function(){
+    var buttons = [].slice.call(document.querySelectorAll('#viewModes button'));
+    buttons.forEach(function(b, i){ b.addEventListener('click', function(){
+      buttons.forEach(function(o){ o.setAttribute('aria-checked', o === b); });
+      viewer.setMode(i); showInfo();
+    }); });
+  })();
+  document.getElementById('previewBox').addEventListener('keydown', function(e){
+    if (e.key.toLowerCase() === 'n' && !e.ctrlKey && !e.metaKey && !e.altKey && e.target.type !== 'search') toggleSide();
   });
 
   // ---- Texture files next to the .blend ----
@@ -22779,6 +23419,13 @@ INDEX_HTML = r'''<!DOCTYPE html>
       jobs.push(f.sent);
     });
     return Promise.all(jobs).catch(function(){ return []; });
+  }
+  // What was moved in the viewer goes into the script of the first file.
+  function sendEdits(file){
+    var edits = file === currentFiles[0] ? viewer.edits() : {};
+    if (!Object.keys(edits).length) return Promise.resolve('');
+    return fetch('/api/edits', { method: 'POST', body: JSON.stringify(edits) }).then(function(r){ return r.json(); })
+      .then(function(j){ if (!j.id) throw new Error(j.error); return j.id; });
   }
   var imagesOfFile = [], selection = 0;  // counts, to ignore late answers
   function selectFiles(files){
@@ -22849,7 +23496,7 @@ INDEX_HTML = r'''<!DOCTYPE html>
         return parseOne(file).then(function(res){
           if (!res) return;
           // after a reduction of the meshes: show what is left
-          if (file === files[0] && res.j.stats && res.j.stats.scene_preview) setupPreview(res.j.stats.scene_preview);
+          if (file === files[0] && res.j.stats && res.j.stats.scene_preview) setupPreview(res.j.stats.scene_preview, viewer.edits());
         });
       });
     });
@@ -22936,8 +23583,8 @@ INDEX_HTML = r'''<!DOCTYPE html>
   }
   function parseOne(file){
     setConvProgress(1, 'Uploading ' + file.name + ' …');
-    return sendTextures().then(function(ids){
-      return fetch('/api/convert?' + params() + '&textures=' + ids.filter(Boolean).join(','), {
+    return Promise.all([sendTextures(), sendEdits(file)]).then(function(ids){
+      return fetch('/api/convert?' + params() + '&textures=' + ids[0].filter(Boolean).join(',') + '&edits=' + ids[1], {
         method: 'POST',
         headers: { 'X-Filename': encodeURIComponent(file.name) },
         body: file
@@ -22963,8 +23610,11 @@ INDEX_HTML = r'''<!DOCTYPE html>
     var canvas = null, gl = null, uni = {}, programs = {}, blank = null, trash = [];
     var data = null, geoms = [], images = [], batches = [], grid = null;
     var origin = [0, 0, 0], bounds = [], focus = null, reach = 1;
-    var view = null, mode = 0, only = '', frame = -1, queued = false;
-    var WIRE = [0.96, 0.27, 0.03];
+    var view = null, mode = 2, only = '', frame = -1, queued = false;  // mode: 0 wireframe, 1 solid, 2 material preview, 3 rendered
+    var top = document.getElementById('previewTop'), covered = 0;  // part of the width under the panel
+    var tool = true, sel = null, grip = null, pull = null, drag = null, hover = null, mouse = [0, 0], rigs = [];
+    var real = null, dark = null, mask = null, shades = null, stale = true;  // programs and maps for shadows and outlines
+    var LINE = [0, 0, 0], ORANGE = [1, 0.36, 0.02];
 
     function decode(text, Type){
       var raw = atob(text || ''), n = raw.length, bytes = new Uint8Array(n);
@@ -23131,6 +23781,7 @@ INDEX_HTML = r'''<!DOCTYPE html>
     }
     function bend(g, i){
       // move the vertices with the bones at a frame of the animation
+      stale = true;
       var k = g.skin, co = g.co;
       if (k){
         var m = state && state.bones[g.number] || k.mats;
@@ -23164,25 +23815,47 @@ INDEX_HTML = r'''<!DOCTYPE html>
         if (g.skin) bend(g, i);
       });
     }
+    function key(s){ return s ? s.join('\n') : ''; }
     function ask(){
       // one request at a time; the last wish wins
-      if (asking || !data || !data.id) { again = asking; return; }
-      var scene = data, keys = Object.keys(changes), at = frame;
-      if (!keys.length){ state = null; refresh(frame); batches.forEach(place); measure(); draw(); return; }
-      asking = true; again = false;
-      fetch('/api/preview/state', { method: 'POST', body: JSON.stringify({ id: scene.id,
-        frame: scene.anim && at >= 0 ? scene.anim.start + at * scene.anim.step : null, changes: changes }) })
+      if (!data || !data.id) return;
+      if (asking){ again = true; return; }
+      var scene = data, at = frame, mine = pull, edited = !!pull || Object.keys(changes).length > 0, whose = sel;
+      var moving = !!scene.anim && at >= 0;
+      again = false;
+      if (!edited && state){ state = null; refresh(at); batches.forEach(place); measure(); }
+      if (!edited && !whose && !(tool && rigs.length && moving)){
+        rigs.forEach(function(r){ r.now = r.saved; });
+        grip = null; draw(); onEdit();
+        return;
+      }
+      asking = true;
+      fetch('/api/preview/state', { method: 'POST', body: JSON.stringify({ id: scene.id, rigs: rigs.length > 0,
+        frame: moving ? scene.anim.start + at * scene.anim.step : null, changes: mine ? mine.start : changes,
+        only: edited ? null : 'marks', grip: whose, pull: mine && { by: mine.by, turn: mine.turn } }) })
         .then(function(r){ return r.json().then(function(j){ if (!r.ok) throw new Error(j.error); return j; }); })
         .then(function(j){
           if (data !== scene) return;
-          var places = decode(j.places, Float32Array), n;
-          state = { bones: {}, keys: j.keys, places: {} };
-          for (n in j.bones) state.bones[n] = decode(j.bones[n], Float32Array);
-          j.items.forEach(function(item, k){ state.places[item] = places.subarray(12*k, 12*k + 12); });
-          refresh(at); batches.forEach(place); draw();
-          onState('');
-        }).catch(function(e){ if (data === scene) onState(e.message); })
-        .then(function(){ asking = false; if (again) ask(); });
+          if (edited){
+            var places = decode(j.places, Float32Array), n;
+            state = { bones: {}, keys: j.keys, places: {} };
+            for (n in j.bones) state.bones[n] = decode(j.bones[n], Float32Array);
+            j.items.forEach(function(item, k){ state.places[item] = places.subarray(12*k, 12*k + 12); });
+            refresh(at); batches.forEach(place);
+          }
+          (j.rigs || []).forEach(function(m, i){ rigs[i].now = decode(m, Float32Array); });
+          if (j.grip && key(whose) === key(sel)){ grip = j.grip; grip.of = key(sel); }
+          if (mine && mine === pull){
+            changes = Object.assign({}, mine.start, j.set);
+            if (mine.done && !again) pull = null;
+          }
+          onState(''); onEdit(); draw();
+        }).catch(function(e){ if (data === scene){ pull = drag = null; onState(e.message); } })
+        .then(function(){
+          asking = false;
+          if (again) ask();
+          else if (edited && !drag){ measure(); reach = Math.max(reach, around(bounds).size || 0); }
+        });
     }
     function textGeom(t){
       // a text in the font of the browser, drawn on a rectangle
@@ -23257,11 +23930,13 @@ INDEX_HTML = r'''<!DOCTYPE html>
     }
     function place(b){
       // matrices of the copies of a batch, relative to the origin
+      stale = true;
       b.items.forEach(function(item, k){
         var m = matrixAt(item, frame);
         for (var a = 0; a < 12; a++) b.mats[12*k + a] = m[a];
         for (a = 0; a < 3; a++) b.mats[12*k + 4*a + 3] = m[4*a + 3] - origin[a];
       });
+      stale = true;
       if (gl) upload(b.buf, b.mats);
     }
     function measure(){
@@ -23372,8 +24047,9 @@ INDEX_HTML = r'''<!DOCTYPE html>
     function size(){
       // of the picture on the page
       var w = Math.round(box.clientWidth) || 560;
-      return [w, Math.round(Math.max(260, Math.min(480, w * 0.62)))];
+      return [w, Math.round(Math.max(300, Math.min(620, w * 0.62, window.innerHeight * 0.85)))];
     }
+    function room(){ return size()[0] * (1 - covered) / size()[1]; }  // shape of the part beside the panel
     function reset(){
       if (!data) return;
       var c = data.camera;
@@ -23382,7 +24058,7 @@ INDEX_HTML = r'''<!DOCTYPE html>
         var el = Math.asin(Math.max(-1, Math.min(1, c.m[10])));
         if (el > 0.02 && el < 1.4){ view.el = Math.max(0.15, el); view.az = Math.atan2(c.m[2], -c.m[6]); }
       }
-      var m = middle(focus), b = basis(), aspect = size()[0] / size()[1];
+      var m = middle(focus), b = basis(), aspect = room();
       view.t = m;
       view.dist = 0;
       for (var i = 0; i < 8; i++){
@@ -23399,7 +24075,7 @@ INDEX_HTML = r'''<!DOCTYPE html>
       var d = Math.max(-dot([m[0]-p[0], m[1]-p[1], m[2]-p[2]], b), focus.size * 0.05);
       var len = Math.hypot(b[0], b[1], b[2]) || 1;
       b = b.map(function(v){ return v / len; });
-      var aspect = size()[0] / size()[1];
+      var aspect = room();
       // straight up or down only the direction of "up" gives the angle
       var steep = Math.hypot(b[0], b[1]) < 1e-3;
       view = { el: Math.asin(b[2]), dist: d, ortho: c.ortho,
@@ -23430,6 +24106,7 @@ INDEX_HTML = r'''<!DOCTYPE html>
              z.map(function(v, i){ return -v*(far+near)/(far-near) - (i === 3 ? 2*far*near/(far-near) : 0); }),
              z.map(function(v){ return -v; })];
       }
+      m[0] = m[0].map(function(v, i){ return v - covered * m[3][i]; });
       return { m: m, eye: eye, b: b, near: near };
     }
 
@@ -23443,30 +24120,71 @@ INDEX_HTML = r'''<!DOCTYPE html>
       + ' V0 = pick.x == 0 ? uv : pick.x == 1 ? uv2 : vec2(0); V1 = pick.y == 0 ? uv : pick.y == 1 ? uv2 : vec2(0);\n'
       + ' nn = vec3(dot(cross(m1.xyz, m2.xyz), n), dot(cross(m2.xyz, m0.xyz), n), dot(cross(m0.xyz, m1.xyz), n));\n'
       + ' gl_Position = vp * vec4(w, 1.0); }';
-    var FRAGMENT = '#version 300 es\n'
-      + 'precision highp float; precision highp int; in vec3 at; in vec3 nn; in vec2 tc; in vec2 V0; in vec2 V1; in vec3 vcol; in vec3 vo; in vec3 vn; out vec4 result;\n'
-      + 'uniform mat3 cam; uniform vec4 color; uniform vec4 look; uniform int kind; uniform bool ortho; uniform sampler2D tex;\n'
+    var FRAGMENT = 'precision highp float; precision highp int; in vec3 at; in vec3 nn; in vec2 tc; in vec2 V0; in vec2 V1; in vec3 vcol; in vec3 vo; in vec3 vn; out vec4 result;\n'
+      + 'uniform mat3 cam; uniform vec3 eye; uniform vec4 color; uniform vec4 look; uniform int kind; uniform bool ortho; uniform sampler2D tex;\n'
       + 'vec3 facing_way(vec3 v){\n'
       + ' vec3 g = cross(dFdx(at), dFdy(at)); float len = length(g); g = len > 0.0 ? g / len : v;\n'
       + ' if (dot(g, v) < 0.0) g = -g;\n'
       + ' if (look.w > 0.5 && dot(nn, nn) > 0.0){ vec3 s = normalize(nn); if (dot(s, g) < 0.0) s = -s; if (dot(s, g) > 0.35) g = s; }\n'
       + ' return g; }\n'
+      + '#ifdef REAL\n'
+      // the lights of the scene. La: place, kind; Lb: power, first shadow map; Lc: direction, cosine of
+      // the cone; Ld: soft part of the cone, size of the lamp, size of a pixel of the map, number of maps
+      + 'uniform int lamps; uniform int film; uniform vec2 dev; uniform vec3 world; uniform vec4 La[8]; uniform vec4 Lb[8]; uniform vec4 Lc[8]; uniform vec4 Ld[8];\n'
+      + 'uniform mat4 Lm[8]; uniform highp sampler2DArrayShadow shade;\n'
+      + 'float shadow(int i, vec3 p, vec3 n, vec3 l, float d){ int k = int(Lb[i].w); if (k < 0) return 1.0;\n'
+      + ' if (Ld[i].w > 1.5){ vec3 a = abs(l); k += a.x > a.y && a.x > a.z ? (l.x < 0.0 ? 0 : 1) : a.y > a.z ? (l.y < 0.0 ? 2 : 3) : (l.z < 0.0 ? 4 : 5); }\n'
+      + ' vec4 q = Lm[k] * vec4(p + n * Ld[i].z * d * 2.5, 1.0); vec3 c = q.xyz / q.w * 0.5 + 0.5; float h = 1.0 / float(textureSize(shade, 0).x), s = 0.0;\n'
+      + ' if (q.w <= 0.0 || min(c.x, c.y) < 0.0 || max(c.x, max(c.y, c.z)) > 1.0) return 1.0;\n'
+      + ' for (int x = -1; x < 2; x++) for (int y = -1; y < 2; y++) s += texture(shade, vec4(c.xy + 1.3 * h * vec2(x, y), float(k), c.z - 0.0002));\n'
+      + ' return s / 9.0; }\n'
+      + 'vec3 lamp(int i, vec3 p, vec3 n, out vec3 l, out float wide){ int t = int(La[i].w); vec3 to = La[i].xyz - p; float d = 1.0, f = 1.0; l = -Lc[i].xyz; wide = 0.0;\n'
+      + ' if (t != 1){ d = max(length(to), 1e-5); l = to / d; f = 1.0 / max(d * d, Ld[i].y * Ld[i].y * 0.25 + 1e-9); wide = Ld[i].y / d * 0.25; }\n'
+      + ' if (t == 2) f *= smoothstep(0.0, 1.0, (dot(-l, Lc[i].xyz) - Lc[i].w) / max(1e-4, (1.0 - Lc[i].w) * Ld[i].x));\n'
+      + ' if (t == 4) f *= max(dot(-l, Lc[i].xyz), 0.0);\n'
+      + ' if (dot(n, l) <= 0.0 || f <= 0.0) return vec3(0); return Lb[i].rgb * f * shadow(i, p, n, l, d); }\n'
+      + 'float light(vec3 n){ vec3 s = world, l; float w; for (int i = 0; i < lamps; i++){ vec3 e = lamp(i, at + eye, n, l, w); s += e * max(dot(n, l), 0.0); } return 0.2 + dot(s, vec3(0.3333)); }\n'
+      + 'vec3 lighted(vec3 base, vec3 n, vec3 v, float metal, float rough){\n'
+      + ' vec3 f0 = mix(vec3(0.04), min(base, vec3(1.0)), metal), flat_ = base * (1.0 - metal), l, sum; float nv = max(dot(n, v), 0.001), w;\n'
+      + ' sum = world * (flat_ + f0 + (max(vec3(1.0 - rough), f0) - f0) * pow(1.0 - nv, 5.0));\n'
+      + ' for (int i = 0; i < lamps; i++){ vec3 e = lamp(i, at + eye, n, l, w); float nl = max(dot(n, l), 0.0); if (nl * dot(e, e) <= 0.0) continue;\n'
+      + '  vec3 h = normalize(l + v); float a = clamp(rough * rough + w, 0.004, 1.0), nh = max(dot(n, h), 0.0), k = a * 0.5, q = nh * nh * (a * a - 1.0) + 1.0;\n'
+      + '  float shine = a * a / (q * q) / (4.0 * (nl * (1.0 - k) + k) * (nv * (1.0 - k) + k)) * pow(clamp((rough * rough + 0.002) / a, 0.0, 1.0), 2.0);\n'
+      + '  sum += e * nl * (flat_ + shine * (f0 + (1.0 - f0) * pow(1.0 - max(dot(v, h), 0.0), 5.0))); }\n'
+      + ' return sum; }\n'
+      // the view transforms of Blender: AgX and Filmic as a curve over the logarithm
+      + 'vec3 shown(vec3 c){ c = max(c, 0.0) * dev.x;\n'
+      + ' if (film == 1){ c = mat3(0.84247906, 0.04232824, 0.04237565, 0.0784336, 0.87846864, 0.0784336, 0.07922375, 0.07916613, 0.87914297) * c;\n'
+      + '  c = clamp((log2(max(c, 1e-10)) + 12.47393) / 16.5, 0.0, 1.0); c = (((((38.142 * c - 107.54089) * c + 107.18599) * c - 45.634626) * c + 9.721015) * c - 0.8819272) * c + 0.0247865;\n'
+      + '  c = mat3(1.196879, -0.05289685, -0.05297163, -0.09802088, 1.15190313, -0.09804345, -0.09902974, -0.09896118, 1.15107367) * c; }\n'
+      + ' else if (film == 2){ c = clamp((log2(max(c, 1e-10)) + 12.473931) / 16.5, 0.0, 1.0); c = (((((28.638793 * c - 80.783182) * c + 78.963217) * c - 31.905665) * c + 6.5541427) * c - 0.4728419) * c + 0.0137552; }\n'
+      + ' else { if (film == 3){ float x = min(c.r, min(c.g, c.b)), o = x < 0.08 ? x - 6.25 * x * x : 0.04; c -= o; float t = max(c.r, max(c.g, c.b));\n'
+      + '   if (t > 0.76){ float u = 1.0 - 0.0576 / (t - 0.52); c = mix(c * u / t, vec3(u), 1.0 - 1.0 / (0.15 * (t - u) + 1.0)); } }\n'
+      + '  c = mix(c * 12.92, 1.055 * pow(max(c, 0.0), vec3(0.4166667)) - 0.055, step(0.0031308, c)); }\n'
+      + ' return pow(clamp(c, 0.0, 1.0), vec3(dev.y)); }\n'
+      + '#else\n'
       + 'vec3 l1(){ return normalize(cam * vec3(-0.5, 0.75, 0.65)); }\n'
       + 'float light(vec3 n){ return 0.2 + 0.16 * (n.z * 0.5 + 0.5) + 0.72 * max(dot(n, l1()), 0.0) + 0.2 * max(dot(n, normalize(cam * vec3(0.85, 0.1, 0.4))), 0.0); }\n'
       + 'vec3 lighted(vec3 base, vec3 n, vec3 v, float metal, float rough){\n'
       + ' float shine = pow(max(dot(n, normalize(l1() + v)), 0.0), mix(140.0, 8.0, rough)) * mix(0.8, 0.06, rough);\n'
       + ' float rim = pow(1.0 - max(dot(n, v), 0.0), 4.0) * 0.25 * (1.0 - rough * 0.7);\n'
-      + ' return base * light(n) * (1.0 - 0.35 * metal) + mix(vec3(1.0), base * 2.5, metal) * (shine * (0.35 + metal) + rim); }\n';
+      + ' return base * light(n) * (1.0 - 0.35 * metal) + mix(vec3(1.0), base * 2.5, metal) * (shine * (0.35 + metal) + rim); }\n'
+      + 'vec3 shown(vec3 c){ return pow(min(c, vec3(1.0)), vec3(0.4545)); }\n'
+      + '#endif\n';
     var SIMPLE = 'void main(){\n'
       + ' if (kind == 3){ result = vec4(pow(color.rgb, vec3(0.4545)), color.a); return; }\n'
       + ' vec3 base = color.rgb;\n'
       + ' if (kind > 0){ vec4 t = texture(tex, tc); if (kind == 2 && t.a < 0.4) discard; if (kind == 1) base *= t.rgb; }\n'
       + ' vec3 v = ortho ? cam[2] : normalize(-at); vec3 n = facing_way(v);\n'
       + ' vec3 c = mix(lighted(base, n, v, look.x, look.y), base * 1.1, look.z);\n'
-      + ' result = vec4(pow(min(c, vec3(1.0)), vec3(0.4545)), color.a); }';
+      + ' result = vec4(shown(c), color.a); }';
+    // The outline of what is selected, from a picture of it in white.
+    var OUTLINE = 'precision highp float; uniform sampler2D tex; uniform int kind; out vec4 result; void main(){ ivec2 c = ivec2(gl_FragCoord.xy), z = textureSize(tex, 0) - 1; float m = 0.0;\n'
+      + ' if (texelFetch(tex, c, 0).r > 0.5) discard; for (int x = -kind; x <= kind; x++) for (int y = -kind; y <= kind; y++) if (x * x + y * y <= kind * kind + 1) m = max(m, texelFetch(tex, clamp(c + ivec2(x, y), ivec2(0), z), 0).r);\n'
+      + ' if (m < 0.5) discard; result = vec4(1.0, 0.627, 0.157, 1.0); }';
     // Materials with textures bring the function surface() of their node tree.
     var MATERIAL = 'struct S { vec3 c; vec3 g; float a; float m; float r; };\n'
-      + 'uniform vec3 low; uniform vec3 size; uniform vec3 eye; uniform bool cut;\n'
+      + 'uniform vec3 low; uniform vec3 size; uniform bool cut;\n'
       + 'vec3 rest, normal, color_, facing, seen; vec2 U0, U1;\n'
       + '#define color color_\n'
       + 'vec3 ray(){ return seen; }\n'
@@ -23483,10 +24201,13 @@ INDEX_HTML = r'''<!DOCTYPE html>
     var SHADED = 'void main(){ seen = ortho ? cam[2] : normalize(-at); normal = facing_way(seen); rest = vo; color_ = vcol; facing = normalize(vn + 1e-9); U0 = V0; U1 = V1;\n'
       + ' S s = surface(); s.a = clamp(s.a, 0.0, 1.0); if (cut){ if (s.a < 0.5) discard; s.a = 1.0; } if (s.a < 0.01) discard;\n'
       + ' vec3 c = max(lighted(max(s.c, 0.0), normal, seen, clamp(s.m, 0.0, 1.0), clamp(s.r, 0.0, 1.0)) + s.g, 0.0);\n'
-      + ' result = vec4(pow(min(c, vec3(1.0)), vec3(0.4545)), s.a); }';
-    function program(fragment, names){
-      var prog = gl.createProgram(), uni = { prog: prog };
-      [[gl.VERTEX_SHADER, VERTEX], [gl.FRAGMENT_SHADER, fragment]].forEach(function(s){
+      + ' result = vec4(shown(c), s.a); }';
+    var UNIFORMS = ['vp', 'eye', 'scale', 'cam', 'color', 'look', 'kind', 'ortho', 'tex', 'pick', 'low', 'size', 'cut', 'K',
+                    'lamps', 'film', 'dev', 'world', 'La', 'Lb', 'Lc', 'Ld', 'Lm', 'shade'];
+    function program(fragment, lit, vertex){
+      // lit: with the lights of the scene
+      var prog = gl.createProgram(), uni = { prog: prog, lit: lit };
+      [[gl.VERTEX_SHADER, vertex || VERTEX], [gl.FRAGMENT_SHADER, '#version 300 es\n' + (lit ? '#define REAL\n' : '') + fragment]].forEach(function(s){
         var sh = gl.createShader(s[0]);
         gl.shaderSource(sh, s[1]); gl.compileShader(sh);
         if (!gl.getShaderParameter(sh, gl.COMPILE_STATUS)) throw new Error(gl.getShaderInfoLog(sh));
@@ -23495,26 +24216,26 @@ INDEX_HTML = r'''<!DOCTYPE html>
       ['p', 'n', 'uv', 'm0', 'm1', 'm2', 'uv2', 'col', 'o'].forEach(function(name, i){ gl.bindAttribLocation(prog, i, name); });
       gl.linkProgram(prog);
       if (!gl.getProgramParameter(prog, gl.LINK_STATUS)) throw new Error(gl.getProgramInfoLog(prog));
-      ['vp', 'eye', 'scale', 'cam', 'color', 'look', 'kind', 'ortho', 'tex', 'pick', 'low', 'size', 'cut', 'K'].forEach(function(name){
-        uni[name] = gl.getUniformLocation(prog, name);
-      });
+      UNIFORMS.forEach(function(name){ uni[name] = gl.getUniformLocation(prog, name); });
+      gl.useProgram(prog);
+      if (uni.shade) gl.uniform1i(uni.shade, 15);
       return uni;
     }
     function programOf(x){
       // the program of a material with a node tree, null if it does not work
-      if (programs[x.code] === undefined){
+      var name = x.code + (mode === 3 ? 'r' : '');
+      if (programs[name] === undefined){
         try {
           var code = FRAGMENT + MATERIAL + 'uniform vec4 K[' + Math.max(1, Math.ceil(x.k.length / 4)) + '];\n'
             + x.i.map(function(_, i){ return 'uniform sampler2D t' + i + ';\n'; }).join('') + data.codes[x.code] + SHADED;
-          var u = programs[x.code] = program(code);
-          gl.useProgram(u.prog);
+          var u = programs[name] = program(code, mode === 3);
           x.i.forEach(function(_, i){ gl.uniform1i(gl.getUniformLocation(u.prog, 't' + i), i); });
         } catch (e){
-          programs[x.code] = null;
+          programs[name] = null;
           if (window.console) console.warn('Material shown without its nodes: ' + e.message);
         }
       }
-      return programs[x.code];
+      return programs[name];
     }
     function upload(buf, values){
       gl.bindBuffer(gl.ARRAY_BUFFER, buf);
@@ -23527,7 +24248,7 @@ INDEX_HTML = r'''<!DOCTYPE html>
         gl = canvas.getContext('webgl2', { antialias: true, alpha: true, premultipliedAlpha: false, preserveDrawingBuffer: true });
         if (!gl) return false;
         uni = program(FRAGMENT + SIMPLE);
-        programs = {}; blank = null;
+        programs = {}; blank = real = dark = mask = shades = null;
         gl.enable(gl.DEPTH_TEST);
         gl.pixelStorei(gl.UNPACK_FLIP_Y_WEBGL, true);
         gl.blendFuncSeparate(gl.SRC_ALPHA, gl.ONE_MINUS_SRC_ALPHA, gl.ONE, gl.ONE_MINUS_SRC_ALPHA);
@@ -23542,9 +24263,8 @@ INDEX_HTML = r'''<!DOCTYPE html>
       if (canvas) box.removeChild(canvas);
       canvas = document.createElement('canvas');
       canvas.id = 'previewCanvas'; canvas.tabIndex = 0;
-      canvas.setAttribute('aria-label', '3D preview: drag to orbit, mouse wheel to zoom, arrow keys to rotate');
-      canvas.title = 'Drag to orbit · wheel to zoom · Shift+drag to pan';
-      box.appendChild(canvas);
+      canvas.setAttribute('aria-label', '3D viewer: drag to orbit, mouse wheel to zoom, arrow keys to rotate, click to select, G to move');
+      box.insertBefore(canvas, box.firstChild);
       gl = null;
       if (software || !start3d()){
         if (gl){ gl = null; newCanvas(true); return; }
@@ -23622,12 +24342,130 @@ INDEX_HTML = r'''<!DOCTYPE html>
       }
       return blank;
     }
+    // -- Lights of the scene --
+    var KINDS = { POINT: 0, SUN: 1, SPOT: 2, AREA: 4 };
+    function norm(v){ var l = Math.hypot(v[0], v[1], v[2]) || 1; return [v[0]/l, v[1]/l, v[2]/l]; }
+    function cross(a, b){ return [a[1]*b[2] - a[2]*b[1], a[2]*b[0] - a[0]*b[2], a[0]*b[1] - a[1]*b[0]]; }
+    function lights(){
+      // the eight strongest ones: place (seen from the origin), direction, power
+      var m0 = middle(focus), list = [];
+      data.marks.forEach(function(k){
+        if (k.k !== 'LIGHT') return;
+        var m = matrixAt(k, frame), t = KINDS[k.t] || 0, at = [m[3], m[7], m[11]];
+        if (!(m[2] || m[6] || m[10])) return;
+        var d = t === 1 ? 1 : Math.max(Math.hypot(at[0]-m0[0], at[1]-m0[1], at[2]-m0[2]), focus.size / 4);
+        list.push({ t: t, at: at.map(function(v, a){ return v - origin[a]; }), dir: norm([-m[2], -m[6], -m[10]]), p: k.p,
+                    cone: k.cone || [0, 0], size: (k.s[0] + k.s[1]) / 2, sh: k.sh, strength: Math.max(k.p[0], k.p[1], k.p[2]) / d / d, maps: [] });
+      });
+      list.sort(function(a, b){ return b.strength - a.strength; });
+      return list.filter(function(l){ return l.strength > 0; }).slice(0, 8);
+    }
+    function through(eye, dir, tan, near, far){
+      // matrix (row by row) of the picture that a light sees; tan < 0: parallel light, half the width
+      var b = [-dir[0], -dir[1], -dir[2]], r = norm(cross(Math.abs(b[2]) > 0.99 ? [0, 1, 0] : [0, 0, 1], b)), u = cross(b, r);
+      function row(v, f){ return v.map(function(x){ return x * f; }).concat(-dot(v, eye) * f); }
+      if (tan < 0) return [row(r, -1 / tan), row(u, -1 / tan), row(b, -2 / (far - near)).map(function(v, i){ return i === 3 ? v - (far + near) / (far - near) : v; }), [0, 0, 0, 1]];
+      return [row(r, 1 / tan), row(u, 1 / tan), row(b, -(far + near) / (far - near)).map(function(v, i){ return i === 3 ? v - 2 * far * near / (far - near) : v; }), row(b, -1)];
+    }
+    function aim(list){
+      // which pictures the lights need for their shadows, at most eight
+      var c = middle(focus).map(function(v, a){ return v - origin[a]; }), R = Math.min(reach, focus.size * 3) / 2 * 1.05, n = 0;
+      list.forEach(function(l){
+        if (!l.sh) return;
+        // a little beside the lamp: a corner exactly at its height upsets some graphics cards
+        var from = l.at.map(function(v, a){ return v + R * [0.0007, 0.0009, 0.0005][a]; });
+        var way = [0, 1, 2].map(function(a){ return c[a] - from[a]; }), d = Math.hypot(way[0], way[1], way[2]);
+        if (l.t === 1){
+          if (n < 8) l.maps.push(through(c.map(function(v, a){ return v - l.dir[a] * (reach + R); }), l.dir, -R, 0, 2 * (reach + R)));
+          l.pixel = 2 * R;
+        } else if (d > R * 1.15 || l.t === 2){
+          var tan = R / Math.sqrt(Math.max(d*d - R*R, R*R * 0.01)), dir = norm(way);
+          if (l.t === 2 && (d <= R * 1.15 || Math.tan(Math.acos(Math.max(0.05, l.cone[0]))) < tan)){ dir = l.dir; tan = Math.tan(Math.acos(Math.max(0.05, l.cone[0]))) * 1.03; }
+          if (n < 8) l.maps.push(through(from, dir, tan, Math.max(d - reach, R * 0.01), d + reach));
+          l.pixel = 2 * tan;
+        } else {  // in the middle of the scene: all six directions
+          if (n < 3) l.maps = [[1,0,0], [-1,0,0], [0,1,0], [0,-1,0], [0,0,1], [0,0,-1]].map(function(v){ return through(from, v, 1.02, R * 0.01, d + reach); });
+          l.pixel = 2;
+        }
+        l.first = n; n += l.maps.length;
+      });
+      return n;
+    }
+    function shadows(list){
+      // depth of the scene as each light sees it
+      var n = aim(list), wide = n > 2 ? 1024 : 2048;
+      list.forEach(function(l){ l.pixel = (l.pixel || 0) / wide; });
+      if (!n) n = 1;
+      if (!shades || shades.n !== n){
+        if (shades) gl.deleteTexture(shades.t);
+        shades = { n: n, wide: wide, t: gl.createTexture(), f: shades ? shades.f : gl.createFramebuffer() };
+        gl.activeTexture(gl.TEXTURE15); gl.bindTexture(gl.TEXTURE_2D_ARRAY, shades.t);
+        gl.texStorage3D(gl.TEXTURE_2D_ARRAY, 1, gl.DEPTH_COMPONENT24, wide, wide, n);
+        [[gl.TEXTURE_COMPARE_MODE, gl.COMPARE_REF_TO_TEXTURE], [gl.TEXTURE_MIN_FILTER, gl.LINEAR], [gl.TEXTURE_MAG_FILTER, gl.LINEAR],
+         [gl.TEXTURE_WRAP_S, gl.CLAMP_TO_EDGE], [gl.TEXTURE_WRAP_T, gl.CLAMP_TO_EDGE]].forEach(function(p){ gl.texParameteri(gl.TEXTURE_2D_ARRAY, p[0], p[1]); });
+        stale = true;
+      }
+      if (!stale) return;
+      stale = false;
+      dark = dark || program('void main(){}');
+      gl.useProgram(dark.prog);
+      gl.bindFramebuffer(gl.FRAMEBUFFER, shades.f);
+      gl.viewport(0, 0, wide, wide); gl.depthMask(true); gl.disable(gl.BLEND);
+      gl.enable(gl.POLYGON_OFFSET_FILL); gl.polygonOffset(1.5, 2);
+      gl.activeTexture(gl.TEXTURE15); gl.bindTexture(gl.TEXTURE_2D_ARRAY, null);
+      gl.drawBuffers([gl.NONE]);
+      list.forEach(function(l){ l.maps.forEach(function(m, i){
+        gl.framebufferTextureLayer(gl.FRAMEBUFFER, gl.DEPTH_ATTACHMENT, shades.t, 0, l.first + i);
+        gl.clear(gl.DEPTH_BUFFER_BIT);
+        gl.uniformMatrix4fv(dark.vp, true, [].concat(m[0], m[1], m[2], m[3]));
+        batches.forEach(function(b){
+          if (b.wire) return;
+          gl.bindVertexArray(b.vao); gl.bindBuffer(gl.ELEMENT_ARRAY_BUFFER, b.g.bufs.index);
+          b.g.groups.forEach(function(group){
+            var look = lookOf(b, group.tag);
+            if (look.a > 0.99 && !(look.x && look.x.cut) && !b.g.mask) gl.drawElementsInstanced(gl.TRIANGLES, group.count, gl.UNSIGNED_INT, 4 * group.start, b.items.length);
+          });
+        });
+      }); });
+      gl.bindFramebuffer(gl.FRAMEBUFFER, null);
+      gl.enable(gl.BLEND);
+    }
+    var FILMS = { AgX: 1, Filmic: 2, 'Khronos PBR Neutral': 3 };
+    function filmed(c){
+      // the same as shown() in the shader
+      var f = data.film, kind = FILMS[f[0]] || 0;
+      function by(m, c){ return [0, 1, 2].map(function(a){ return m[a]*c[0] + m[3+a]*c[1] + m[6+a]*c[2]; }); }
+      function curve(k, c){ return c.map(function(v){
+        var t = Math.max(0, Math.min(1, (Math.log2(Math.max(v, 1e-10)) + 12.47393) / 16.5));
+        return k.reduce(function(s, x){ return s * t + x; }, 0);
+      }); }
+      c = c.map(function(v){ return Math.max(0, v) * Math.pow(2, f[1]); });
+      if (kind === 1) c = by([1.196879, -0.05289685, -0.05297163, -0.09802088, 1.15190313, -0.09804345, -0.09902974, -0.09896118, 1.15107367],
+        curve([38.142, -107.54089, 107.18599, -45.634626, 9.721015, -0.8819272, 0.0247865],
+          by([0.84247906, 0.04232824, 0.04237565, 0.0784336, 0.87846864, 0.0784336, 0.07922375, 0.07916613, 0.87914297], c)));
+      else if (kind === 2) c = curve([28.638793, -80.783182, 78.963217, -31.905665, 6.5541427, -0.4728419, 0.0137552], c);
+      else {
+        if (kind === 3){
+          var x = Math.min(c[0], c[1], c[2]), o = x < 0.08 ? x - 6.25*x*x : 0.04;
+          c = c.map(function(v){ return v - o; });
+          var t = Math.max(c[0], c[1], c[2]), u = 1 - 0.0576 / (t - 0.52), g = 1 - 1 / (0.15 * (t - u) + 1);
+          if (t > 0.76) c = c.map(function(v){ return v * u / t * (1 - g) + u * g; });
+        }
+        c = c.map(function(v){ return v < 0.0031308 ? v * 12.92 : 1.055 * Math.pow(v, 1 / 2.4) - 0.055; });
+      }
+      return c.map(function(v){ return Math.pow(Math.max(0, Math.min(1, v)), 1 / (f[2] || 1)); });
+    }
+    function isPicked(item){ return sel && !sel[1] && (item.n === sel[0] || item.of === sel[0]); }
+
     function draw3d(W, H, dpr){
-      var p = projection(W / H), m = p.m, b = p.b;
+      var p = projection(W / H), m = p.m, b = p.b, ready = [], list = null, plain = uni;
+      if (mode === 3){
+        list = lights(); shadows(list);
+        plain = real = real || program(FRAGMENT + SIMPLE, true);
+      }
       gl.viewport(0, 0, canvas.width, canvas.height);
       gl.clearColor(0, 0, 0, 0); gl.depthMask(true);
       gl.clear(gl.COLOR_BUFFER_BIT | gl.DEPTH_BUFFER_BIT);
-      var ready = [];
       function use(u){
         gl.useProgram(u.prog);
         if (ready.indexOf(u) >= 0) return;
@@ -23636,17 +24474,40 @@ INDEX_HTML = r'''<!DOCTYPE html>
         gl.uniform3fv(u.eye, p.eye);
         gl.uniformMatrix3fv(u.cam, false, [].concat(b.r, b.u, b.b));
         gl.uniform1i(u.ortho, view.ortho ? 1 : 0);
+        if (!u.lit) return;
+        gl.uniform1i(u.lamps, list.length);
+        gl.uniform1i(u.film, FILMS[data.film[0]] || 0);
+        gl.uniform2f(u.dev, Math.pow(2, data.film[1]), 1 / (data.film[2] || 1));
+        gl.uniform3fv(u.world, data.world);
+        gl.activeTexture(gl.TEXTURE15); gl.bindTexture(gl.TEXTURE_2D_ARRAY, shades.t);
+        if (!list.length) return;
+        function all(fn){ return [].concat.apply([], list.map(fn)); }
+        gl.uniform4fv(u.La, all(function(l){ return l.at.concat(l.t); }));
+        gl.uniform4fv(u.Lb, all(function(l){ return l.p.concat(l.maps.length ? l.first : -1); }));
+        gl.uniform4fv(u.Lc, all(function(l){ return l.dir.concat(l.cone[0]); }));
+        gl.uniform4fv(u.Ld, all(function(l){ return [l.cone[1], l.size, l.pixel, l.maps.length]; }));
+        var mats = all(function(l){ return [].concat.apply([], l.maps.map(function(q){ return [].concat(q[0], q[1], q[2], q[3]); })); });
+        if (mats.length) gl.uniformMatrix4fv(u.Lm, true, mats);
       }
       gl.enable(gl.BLEND);
       gl.enable(gl.POLYGON_OFFSET_FILL); gl.polygonOffset(1, 1);
-      function lines(batch, which, color){
+      function each(batch, fn){
+        // the copies of a batch that are selected, one by one
+        batch.items.forEach(function(item, k){
+          if (!isPicked(item)) return;
+          gl.bindVertexArray(batch.vao); gl.bindBuffer(gl.ARRAY_BUFFER, batch.buf);
+          function point(o){ for (var j = 0; j < 3; j++) gl.vertexAttribPointer(3 + j, 4, gl.FLOAT, false, 48, o + 16 * j); }
+          point(48 * k); fn(); point(0);
+        });
+      }
+      function lines(batch, which, color, one){
         var g = batch.g, count = (which === 'loose' ? g.loose : edgesOf(g)).length;
         if (!count) return;
         use(uni);
         gl.uniform1i(uni.kind, 3); gl.uniform4fv(uni.color, color);
         gl.bindVertexArray(batch.vao);
         gl.bindBuffer(gl.ELEMENT_ARRAY_BUFFER, lineBuffer(g, which));
-        gl.drawElementsInstanced(gl.LINES, count, gl.UNSIGNED_INT, 0, batch.items.length);
+        gl.drawElementsInstanced(gl.LINES, count, gl.UNSIGNED_INT, 0, one ? 1 : batch.items.length);
       }
       function material(u, look, g, group){
         var x = look.x, box = g.box || g.lo.concat(g.hi), k = new Float32Array(4 * Math.max(1, Math.ceil(x.k.length / 4)));
@@ -23662,7 +24523,7 @@ INDEX_HTML = r'''<!DOCTYPE html>
       }
       function fill(clear){
         batches.forEach(function(batch){
-          if (batch.wire || mode === 1) return;
+          if (batch.wire || !mode) return;
           batch.g.groups.forEach(function(group){
             var look = lookOf(batch, group.tag), image = batch.g.mask || images[look.t];
             if ((look.a < 0.99) !== clear || look.a < 0.02) return;
@@ -23671,30 +24532,70 @@ INDEX_HTML = r'''<!DOCTYPE html>
             gl.bindBuffer(gl.ELEMENT_ARRAY_BUFFER, batch.g.bufs.index);
             if (u){ material(u, look, batch.g, group); gl.drawElementsInstanced(gl.TRIANGLES, group.count, gl.UNSIGNED_INT, 4 * group.start, batch.items.length); return; }
             var t = batch.g.uv && image && texture(image), s = look.s || [1, 1];
-            use(uni);
+            use(plain);
             gl.activeTexture(gl.TEXTURE0);
             if (t) gl.bindTexture(gl.TEXTURE_2D, t);
-            gl.uniform2fv(uni.scale, batch.g.mask ? [1, 1] : s);
-            gl.uniform1i(uni.kind, batch.g.mask ? 2 : (t ? 1 : 0));
-            gl.uniform4f(uni.color, look.c[0], look.c[1], look.c[2], look.a);
-            gl.uniform4f(uni.look, look.m, look.r, look.e, group.tag & 1);
+            gl.uniform2fv(plain.scale, batch.g.mask ? [1, 1] : s);
+            gl.uniform1i(plain.kind, batch.g.mask ? 2 : (t ? 1 : 0));
+            gl.uniform4f(plain.color, look.c[0], look.c[1], look.c[2], look.a);
+            gl.uniform4f(plain.look, look.m, look.r, look.e, group.tag & 1);
             gl.drawElementsInstanced(gl.TRIANGLES, group.count, gl.UNSIGNED_INT, 4 * group.start, batch.items.length);
           });
         });
       }
       fill(false);
       batches.forEach(function(batch){
-        if (mode || batch.wire) lines(batch, 'lines', mode === 2 ? [0, 0, 0, 0.55] : WIRE.concat(mode === 1 ? 0.8 : 0.5));
+        if (!mode || batch.wire) lines(batch, 'lines', LINE.concat(mode ? 0.6 : 0.85));
         else if (batch.g.loose) lines(batch, 'loose', lookOf(batch, 0).c.concat(1));
       });
       gl.depthMask(false);
       lines(grid, 'lines', [0.5, 0.55, 0.65, 0.22]);
       fill(true);
       gl.depthMask(true);
+      if (sel && !sel[1] && tool){
+        gl.disable(gl.DEPTH_TEST);
+        batches.forEach(function(batch){ if (!mode || batch.wire || !batch.g.index.length) each(batch, function(){ lines(batch, 'lines', ORANGE.concat(1), true); }); });
+        if (mode) outline();
+        gl.enable(gl.DEPTH_TEST);
+      }
       gl.bindVertexArray(null);
+      function outline(){
+        var w = canvas.width, h = canvas.height;
+        if (!mask){
+          mask = { t: gl.createTexture(), f: gl.createFramebuffer(), v: gl.createVertexArray(),
+                   white: program('precision highp float; out vec4 result; void main(){ result = vec4(1.0); }'),
+                   edge: program(OUTLINE, false, '#version 300 es\nvoid main(){ gl_Position = vec4(gl_VertexID == 1 ? 3.0 : -1.0, gl_VertexID == 2 ? 3.0 : -1.0, 0.0, 1.0); }') };
+        }
+        gl.activeTexture(gl.TEXTURE0); gl.bindTexture(gl.TEXTURE_2D, mask.t);
+        if (mask.w !== w || mask.h !== h){
+          mask.w = w; mask.h = h;
+          gl.pixelStorei(gl.UNPACK_FLIP_Y_WEBGL, false);
+          gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA8, w, h, 0, gl.RGBA, gl.UNSIGNED_BYTE, null);
+          gl.pixelStorei(gl.UNPACK_FLIP_Y_WEBGL, true);
+          gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, gl.NEAREST); gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAG_FILTER, gl.NEAREST);
+          gl.bindFramebuffer(gl.FRAMEBUFFER, mask.f);
+          gl.framebufferTexture2D(gl.FRAMEBUFFER, gl.COLOR_ATTACHMENT0, gl.TEXTURE_2D, mask.t, 0);
+        }
+        gl.bindTexture(gl.TEXTURE_2D, null);
+        gl.bindFramebuffer(gl.FRAMEBUFFER, mask.f);
+        gl.clear(gl.COLOR_BUFFER_BIT);
+        use(mask.white);
+        batches.forEach(function(batch){ if (!batch.wire && batch.g.index.length) each(batch, function(){
+          gl.bindBuffer(gl.ELEMENT_ARRAY_BUFFER, batch.g.bufs.index);
+          gl.drawElementsInstanced(gl.TRIANGLES, batch.g.index.length, gl.UNSIGNED_INT, 0, 1);
+        }); });
+        gl.bindFramebuffer(gl.FRAMEBUFFER, null);
+        gl.bindTexture(gl.TEXTURE_2D, mask.t);
+        gl.useProgram(mask.edge.prog); gl.uniform1i(mask.edge.kind, dpr > 1.2 ? 3 : 2);
+        gl.bindVertexArray(mask.v); gl.drawArrays(gl.TRIANGLES, 0, 3);
+      }
     }
     function lookOf(batch, tag){
-      return data.looks[batch.looks[Math.min(tag >> 1, batch.looks.length - 1)]];
+      var look = data.looks[batch.looks[Math.min(tag >> 1, batch.looks.length - 1)]];
+      if (mode > 1) return look;
+      // Solid: the color for the viewport, without textures
+      var v = look.v || [0.8, 0.8, 0.8, 1];
+      return look.solid = look.solid || { c: v.slice(0, 3), a: v[3], m: 0, r: 0.6, e: 0 };
     }
 
     // -- Without WebGL --
@@ -23714,19 +24615,41 @@ INDEX_HTML = r'''<!DOCTYPE html>
       function unit(v){ var l = Math.hypot(v[0], v[1], v[2]) || 1; return [v[0]/l, v[1]/l, v[2]/l]; }
       function inWorld(v){ return unit([0, 1, 2].map(function(a){ return b.r[a]*v[0] + b.u[a]*v[1] + b.b[a]*v[2]; })); }
       var l1 = inWorld([-0.5, 0.75, 0.65]), l2 = inWorld([0.85, 0.1, 0.4]);
-      var gamma = new Uint8Array(1025);
+      var gamma = new Uint8Array(1025), list = mode === 3 ? lights() : null, curve = null, rgb = [0, 0, 0];
       for (var i = 0; i < 1025; i++) gamma[i] = Math.round(255 * Math.pow(i / 1024, 0.4545));
-      function shade(nx, ny, nz, dx, dy, dz){
-        // the same light as in the shader, without gloss
+      if (list){  // brightness on the screen, for the square root of a value up to 16
+        curve = new Uint8Array(1025);
+        for (i = 0; i < 1025; i++){ var gray = 16 * i * i / 1048576; curve[i] = Math.round(255 * filmed([gray, gray, gray])[0]); }
+      }
+      function shade(nx, ny, nz, dx, dy, dz, w, at){
+        // the same light as in the shader, without gloss and shadows
         var len = Math.sqrt(nx*nx + ny*ny + nz*nz) || 1;
         if (nx*dx + ny*dy + nz*dz < 0) len = -len;
         nx /= len; ny /= len; nz /= len;
-        return 0.24 + 0.16 * (nz * 0.5 + 0.5) + 0.72 * Math.max(0, nx*l1[0] + ny*l1[1] + nz*l1[2])
-          + 0.2 * Math.max(0, nx*l2[0] + ny*l2[1] + nz*l2[2]);
+        if (!list){
+          rgb[0] = rgb[1] = rgb[2] = 0.24 + 0.16 * (nz * 0.5 + 0.5) + 0.72 * Math.max(0, nx*l1[0] + ny*l1[1] + nz*l1[2])
+            + 0.2 * Math.max(0, nx*l2[0] + ny*l2[1] + nz*l2[2]);
+          return;
+        }
+        for (var k = 0; k < 3; k++) rgb[k] = data.world[k];
+        for (var i = 0; i < list.length; i++){
+          var l = list[i], x = -l.dir[0], y = -l.dir[1], z = -l.dir[2], f = 1;
+          if (l.t !== 1){
+            x = l.at[0] - w[at]; y = l.at[1] - w[at+1]; z = l.at[2] - w[at+2];
+            var d = Math.sqrt(x*x + y*y + z*z) || 1e-5;
+            x /= d; y /= d; z /= d; f = 1 / Math.max(d*d, l.size * l.size / 4 + 1e-9);
+          }
+          var c = -(x*l.dir[0] + y*l.dir[1] + z*l.dir[2]);
+          if (l.t === 2){ var e = Math.max(0, Math.min(1, (c - l.cone[0]) / Math.max(1e-4, (1 - l.cone[0]) * l.cone[1]))); f *= e*e*(3 - 2*e); }
+          if (l.t === 4) f *= Math.max(0, c);
+          f *= Math.max(0, nx*x + ny*y + nz*z);
+          for (k = 0; k < 3; k++) rgb[k] += f * l.p[k];
+        }
       }
       function put(o, c, light, a){
         for (var k = 0; k < 3; k++){
-          var v = gamma[Math.min(1024, (c[k] * light * 1024) | 0)];
+          var v = c[k] * (light ? light[k] : 1);
+          v = light && curve ? curve[Math.min(1024, (Math.sqrt(v) * 256) | 0)] : gamma[Math.min(1024, (v * 1024) | 0)];
           out[o + k] = a >= 1 ? v : out[o + k] * (1 - a) + v * a;
         }
         out[o + 3] = Math.max(out[o + 3], 255 * a);
@@ -23748,10 +24671,11 @@ INDEX_HTML = r'''<!DOCTYPE html>
         }
         return { s: s, w: w };
       }
-      function triangles(batch, k, group, look){
+      function triangles(batch, k, group, look, mask){
         var g = batch.g, c = corners(batch, k), s = c.s, w = c.w, t = batch.mats, o = 12 * k;
         var image = g.uv && (g.mask || images[look.t]), pix = image ? pixels(image) : null;
-        var ts = g.mask ? [1, 1] : (look.s || [1, 1]), light = [0, 0, 0], ids = [0, 0, 0];
+        var ts = g.mask ? [1, 1] : (look.s || [1, 1]), light = [[0, 0, 0], [0, 0, 0], [0, 0, 0]], sum = [0, 0, 0], ids = [0, 0, 0];
+        function lit(j, x, y, z, dx, dy, dz){ shade(x, y, z, dx, dy, dz, w, 3 * ids[j]); light[j][0] = rgb[0]; light[j][1] = rgb[1]; light[j][2] = rgb[2]; }
         for (var f = group.start; f < group.start + group.count; f += 3){
           ids[0] = g.index[f]; ids[1] = g.index[f+1]; ids[2] = g.index[f+2];
           var A = 3*ids[0], B = 3*ids[1], C = 3*ids[2];
@@ -23769,13 +24693,15 @@ INDEX_HTML = r'''<!DOCTYPE html>
           var dx = b.b[0], dy = b.b[1], dz = b.b[2];
           if (!view.ortho){ dx = p.eye[0]-w[A]; dy = p.eye[1]-w[A+1]; dz = p.eye[2]-w[A+2]; }
           if (nx*dx + ny*dy + nz*dz < 0){ nx = -nx; ny = -ny; nz = -nz; }
-          light[0] = light[1] = light[2] = shade(nx, ny, nz, dx, dy, dz);
-          if (group.tag & 1) for (var j = 0; j < 3; j++){
+          for (var j = 0; j < 3 && !mask; j++){
+            if (!j || list) lit(j, nx, ny, nz, dx, dy, dz); else light[j] = light[0].slice();
+          }
+          if (group.tag & 1 && !mask) for (j = 0; j < 3; j++){
             var q = 3*ids[j], a = g.nor[q], d = g.nor[q+1], e = g.nor[q+2];
             var r0 = t[o]*a + t[o+1]*d + t[o+2]*e, r1 = t[o+4]*a + t[o+5]*d + t[o+6]*e, r2 = t[o+8]*a + t[o+9]*d + t[o+10]*e;
             var cosine = (r0*nx + r1*ny + r2*nz) / (Math.hypot(r0, r1, r2) * Math.hypot(nx, ny, nz) || 1);
             if (cosine < 0){ r0 = -r0; r1 = -r1; r2 = -r2; cosine = -cosine; }
-            if (cosine > 0.35) light[j] = shade(r0, r1, r2, nx, ny, nz);
+            if (cosine > 0.35) lit(j, r0, r1, r2, nx, ny, nz);
           }
           for (var y = y0; y <= y1; y++) for (var xx = x0; xx <= x1; xx++){
             var wa = ((bx - xx - 0.5) * (cy - y - 0.5) - (by - y - 0.5) * (cx - xx - 0.5)) / size;
@@ -23783,6 +24709,7 @@ INDEX_HTML = r'''<!DOCTYPE html>
             var wc = 1 - wa - wb;
             if (wa < 0 || wb < 0 || wc < 0) continue;
             var z = wa*za + wb*zb + wc*zc, at = y * W + xx;
+            if (mask){ mask[at] = 1; continue; }
             if (z <= depth[at]) continue;
             var color = look.c;
             if (pix){
@@ -23795,12 +24722,14 @@ INDEX_HTML = r'''<!DOCTYPE html>
               if (!g.mask) color = [0, 1, 2].map(function(k){ return look.c[k] * Math.pow(pix.d[pp + k] / 255, 2.2); });
             }
             if (look.a >= 0.99) depth[at] = z;
-            put(4 * at, color, look.e + (1 - look.e) * (wa*light[0] + wb*light[1] + wc*light[2]), look.a);
+            for (j = 0; j < 3; j++) sum[j] = look.e + (1 - look.e) * (wa*light[0][j] + wb*light[1][j] + wc*light[2][j]);
+            put(4 * at, color, sum, look.a);
           }
         }
       }
-      function lines(batch, list, color, a){
+      function lines(batch, list, color, a, picked){
         for (var k = 0; k < batch.items.length; k++){
+          if (picked && !isPicked(batch.items[k])) continue;
           var s = corners(batch, k).s;
           for (var i = 0; i < list.length; i += 2){
             var A = 3*list[i], B = 3*list[i+1];
@@ -23809,13 +24738,13 @@ INDEX_HTML = r'''<!DOCTYPE html>
             for (var j = 0; j <= n; j++){
               var X = Math.floor(s[A] + dx*j/n), Y = Math.floor(s[A+1] + dy*j/n);
               if (X < 0 || Y < 0 || X >= W || Y >= H) continue;
-              if ((s[A+2] + (s[B+2]-s[A+2])*j/n) * 1.002 >= depth[Y*W + X]) put(4*(Y*W + X), color, 1, a);
+              if ((s[A+2] + (s[B+2]-s[A+2])*j/n) * 1.002 >= depth[Y*W + X] || picked) put(4*(Y*W + X), color, null, a);
             }
           }
         }
       }
       function fill(clear){
-        if (mode === 1) return;
+        if (!mode) return;
         batches.forEach(function(batch){
           if (!batch.wire) batch.g.groups.forEach(function(group){
             var look = lookOf(batch, group.tag);
@@ -23826,11 +24755,21 @@ INDEX_HTML = r'''<!DOCTYPE html>
       }
       fill(false);
       batches.forEach(function(batch){
-        if (mode || batch.wire) lines(batch, edgesOf(batch.g), mode === 2 ? [0, 0, 0] : WIRE, mode === 2 ? 0.55 : 0.8);
+        if (!mode || batch.wire) lines(batch, edgesOf(batch.g), LINE, mode ? 0.6 : 0.85);
         else if (batch.g.loose) lines(batch, batch.g.loose, lookOf(batch, 0).c, 1);
       });
       lines(grid, grid.g.lines, [0.5, 0.55, 0.65], 0.22);
       fill(true);
+      if (sel && !sel[1] && tool){
+        var mask = new Uint8Array(W * H), some = false;
+        batches.forEach(function(batch){
+          if (!mode || batch.wire || !batch.g.index.length) lines(batch, edgesOf(batch.g), ORANGE, 1, true);
+          else batch.items.forEach(function(item, k){ if (isPicked(item)){ some = true; triangles(batch, k, { start: 0, count: batch.g.index.length, tag: 0 }, lookOf(batch, 0), mask); } });
+        });
+        if (some) for (i = 0; i < W * H; i++) if (!mask[i] && (mask[i-1] || mask[i+1] || mask[i-W] || mask[i+W] || mask[i-2] || mask[i+2] || mask[i-2*W] || mask[i+2*W])){
+          out[4*i] = 255; out[4*i+1] = 160; out[4*i+2] = 40; out[4*i+3] = 255;
+        }
+      }
       x.putImageData(picture, 0, 0);
     }
 
@@ -23846,7 +24785,10 @@ INDEX_HTML = r'''<!DOCTYPE html>
         canvas.style.height = H + 'px';
         if (canvas.width !== Math.round(W * dpr)) canvas.width = Math.round(W * dpr);
         if (canvas.height !== Math.round(H * dpr)) canvas.height = Math.round(H * dpr);
+        var c = mode === 3 ? filmed(data.world).map(function(v){ return Math.round(255 * v); }) : [61, 61, 61];
+        canvas.style.background = 'rgb(' + c.join() + ')';
         if (gl) draw3d(W, H, dpr); else draw2d(W, H);
+        drawTop(W, H);
       });
     }
     function zoom(f){
@@ -23859,8 +24801,301 @@ INDEX_HTML = r'''<!DOCTYPE html>
     function turn(dx, dy){
       view.az -= dx; view.el = Math.max(-1.57, Math.min(1.57, view.el + dy));
     }
+    // -- Editor: what can be selected and moved --
+    var AXES = ['#ff3352', '#8bdc00', '#2890ff'];
+    var BONE = { co: [0,0,0, .1,.1,.1, .1,.1,-.1, -.1,.1,-.1, -.1,.1,.1, 0,1,0], lines: [0,1, 0,2, 0,3, 0,4, 1,2, 2,3, 3,4, 4,1, 1,5, 2,5, 3,5, 4,5] };
+    function camera(){
+      // from places in the world to pixels of the page: [x, y, depth]
+      var W = size()[0], H = size()[1], p = projection(W / H), m = p.m;
+      p.W = W; p.H = H;
+      p.at = function(x, y, z){
+        x -= origin[0]; y -= origin[1]; z -= origin[2];
+        var q = m[3][0]*x + m[3][1]*y + m[3][2]*z + m[3][3];
+        if (!view.ortho && q <= p.near) return null;
+        return [((m[0][0]*x + m[0][1]*y + m[0][2]*z + m[0][3]) / q * 0.5 + 0.5) * W,
+                (0.5 - (m[1][0]*x + m[1][1]*y + m[1][2]*z + m[1][3]) / q * 0.5) * H, view.ortho ? view.dist : q];
+      };
+      p.ray = function(x, y){
+        // [start, direction] of what lies behind a pixel, seen from the origin
+        var u = (2 * x / W - 1 + covered) * view.tan * W / H, v = (1 - 2 * y / H) * view.tan, b = p.b;
+        if (view.ortho) return [p.eye.map(function(e, a){ return e + (b.r[a]*u + b.u[a]*v) * view.dist; }), b.b.map(function(e){ return -e; })];
+        return [p.eye, [0, 1, 2].map(function(a){ return b.r[a]*u + b.u[a]*v - b.b[a]; })];
+      };
+      p.unit = function(q){ return 2 * view.tan * q[2] / H; };  // size of a pixel at a depth
+      return p;
+    }
+    function apply(m, o, x, y, z){
+      return [m[o]*x + m[o+1]*y + m[o+2]*z + m[o+3], m[o+4]*x + m[o+5]*y + m[o+6]*z + m[o+7], m[o+8]*x + m[o+9]*y + m[o+10]*z + m[o+11]];
+    }
+    function boneLines(p, r, i){
+      // the shape of a bone in the picture: [x0, y0, x1, y1, ...]
+      var b = r.bones[i], s = b[5] >= 0 ? data.shapes[b[5]] : BONE, out = [], seen = [];
+      function at(k){
+        if (seen[k] === undefined){ var w = apply(r.now, 12 * i, s.co[3*k], s.co[3*k+1], s.co[3*k+2]); seen[k] = p.at(w[0], w[1], w[2]); }
+        return seen[k];
+      }
+      for (var k = 0; k < s.lines.length; k += 2){
+        var a = at(s.lines[k]), c = at(s.lines[k+1]);
+        if (a && c) out.push(a[0], a[1], c[0], c[1]);
+      }
+      return out;
+    }
+    function bones(fn){
+      if (!data.id || only) return;
+      rigs.forEach(function(r){ r.bones.forEach(function(b, i){ if (b[7] || (sel && sel[0] === r.n && sel[1] === b[0])) fn(r, i, b); }); });
+    }
+    function toLine(x, y, l, i){
+      // distance to a piece of a line
+      var dx = l[i+2] - l[i], dy = l[i+3] - l[i+1], t = Math.max(0, Math.min(1, ((x - l[i]) * dx + (y - l[i+1]) * dy) / (dx*dx + dy*dy || 1)));
+      return Math.hypot(l[i] + t*dx - x, l[i+1] + t*dy - y);
+    }
+    function boneAt(x, y){
+      var p = camera(), best = null, near = 1e9;
+      bones(function(r, i, b){
+        var l = boneLines(p, r, i), d = 1e9, x0 = 1e9, y0 = 1e9, x1 = -1e9, y1 = -1e9;
+        for (var k = 0; k < l.length; k += 4){
+          d = Math.min(d, toLine(x, y, l, k));
+          x0 = Math.min(x0, l[k], l[k+2]); x1 = Math.max(x1, l[k], l[k+2]); y0 = Math.min(y0, l[k+1], l[k+3]); y1 = Math.max(y1, l[k+1], l[k+3]);
+        }
+        var big = Math.max(x1 - x0, y1 - y0), inside = x >= x0 - 2 && x <= x1 + 2 && y >= y0 - 2 && y <= y1 + 2;
+        // small handles and bones can be taken anywhere, large rings at their line
+        if (inside && (big < 30 || b[5] < 0)) d = Math.min(d, 6);
+        if (d <= 7 && d * 20 + big < near){ near = d * 20 + big; best = [r.n, b[0]]; }
+      });
+      return best;
+    }
+    function marks(fn){
+      // lights, cameras and empties: fn(mark, matrix, middle in the picture)
+      var p = camera();
+      if (data.id && !only) data.marks.forEach(function(k){
+        var m = matrixAt(k, frame), q = k.k !== 'ARMATURE' && (m[0] || m[4] || m[8]) && p.at(m[3], m[7], m[11]);
+        if (q) fn(k, m, q, p);
+      });
+    }
+    function objectAt(x, y){
+      // the first surface behind a pixel, or a line close to it
+      var found = null, near = 14;
+      marks(function(k, m, q){ var d = Math.hypot(q[0] - x, q[1] - y); if (d < near){ near = d; found = k; } });
+      if (found) return found;
+      var p = camera(), ray = p.ray(x, y), best = 1e30, o = ray[0], d = ray[1];
+      batches.forEach(function(b){
+        var g = b.g, pos = g.pos, index = g.index;
+        b.items.forEach(function(item, k){
+          var t = b.mats, s = 12 * k, c = cross([t[s], t[s+4], t[s+8]], [t[s+1], t[s+5], t[s+9]]), det = dot(c, [t[s+2], t[s+6], t[s+10]]);
+          if (!det) return;
+          // the ray in the space of the object
+          var X = [t[s], t[s+4], t[s+8]], Y = [t[s+1], t[s+5], t[s+9]], Z = [t[s+2], t[s+6], t[s+10]];
+          var rows = [cross(Y, Z), cross(Z, X), c], a = [o[0]-t[s+3], o[1]-t[s+7], o[2]-t[s+11]];
+          var e = rows.map(function(r){ return dot(r, a) / det; }), v = rows.map(function(r){ return dot(r, d) / det; });
+          var from = 0, to = best;
+          for (var i = 0; i < 3; i++){
+            var edge = (g.hi[i] - g.lo[i]) * 1e-4 + 1e-9, t0 = (g.lo[i] - edge - e[i]) / v[i], t1 = (g.hi[i] + edge - e[i]) / v[i];
+            if (!v[i]){ if (e[i] < g.lo[i] - edge || e[i] > g.hi[i] + edge) return; continue; }
+            from = Math.max(from, Math.min(t0, t1)); to = Math.min(to, Math.max(t0, t1));
+          }
+          if (from > to) return;
+          for (var f = 0; f < index.length; f += 3){
+            var A = 3*index[f], B = 3*index[f+1], C = 3*index[f+2];
+            var ux = pos[B]-pos[A], uy = pos[B+1]-pos[A+1], uz = pos[B+2]-pos[A+2], wx = pos[C]-pos[A], wy = pos[C+1]-pos[A+1], wz = pos[C+2]-pos[A+2];
+            var px = v[1]*wz - v[2]*wy, py = v[2]*wx - v[0]*wz, pz = v[0]*wy - v[1]*wx, D = ux*px + uy*py + uz*pz;
+            if (!D) continue;
+            var sx = e[0]-pos[A], sy = e[1]-pos[A+1], sz = e[2]-pos[A+2], h = (sx*px + sy*py + sz*pz) / D;
+            if (h < 0 || h > 1) continue;
+            var qx = sy*uz - sz*uy, qy = sz*ux - sx*uz, qz = sx*uy - sy*ux, j = (v[0]*qx + v[1]*qy + v[2]*qz) / D;
+            if (j < 0 || h + j > 1) continue;
+            var T = (wx*qx + wy*qy + wz*qz) / D;
+            if (T > 0 && T < best){ best = T; found = item; }
+          }
+        });
+      });
+      if (found) return found;
+      near = 7;
+      batches.forEach(function(b){
+        var list = b.g.index.length ? b.g.loose && !b.g.uv ? b.g.loose : [] : edgesOf(b.g), pos = b.g.pos;
+        if (list.length * b.items.length > 400000) return;
+        b.items.forEach(function(item, k){
+          for (var i = 0; i < list.length; i += 2){
+            var q = [0, 1].map(function(j){ var n = 3 * list[i+j], w = apply(b.mats, 12*k, pos[n], pos[n+1], pos[n+2]); return p.at(w[0] + origin[0], w[1] + origin[1], w[2] + origin[2]); });
+            var far = q[0] && q[1] ? toLine(x, y, [q[0][0], q[0][1], q[1][0], q[1][1]], 0) : 1e9;
+            if (far < near){ near = far; found = item; }
+          }
+        });
+      });
+      return found;
+    }
+    function select(what){
+      // [object, bone or null], or null for nothing
+      if (key(what) === key(sel)) return;
+      sel = what; grip = null;
+      if (pull) pull.done = true;
+      drag = null;
+      onEdit(); draw(); ask();
+    }
+    function isOf(id, whose){
+      // whether a change belongs to an object or a bone
+      var k = JSON.parse(id), bone = /^pose\.bones\["((?:[^"\\]|\\.)*)"\]\.(location|rotation_euler|scale)$/.exec(k[2]);
+      return k[0] === 'OBJECT' && k[1] === whose[0] && (whose[1] ? !!bone && bone[1].replace(/\\(.)/g, '$1') === whose[1]
+        : /^(location|rotation_euler|scale)$/.test(k[2]));
+    }
+    function resetSelected(){
+      if (!sel) return;
+      pull = drag = null;
+      Object.keys(changes).forEach(function(id){ if (isOf(id, sel)) delete changes[id]; });
+      ask();
+    }
+    // -- Handles --
+    function ready(){ return tool && sel && grip && grip.of === key(sel); }
+    function handles(p){
+      // [middle, [end of each arrow or null]] in the picture
+      var c = p.at(grip.at[0], grip.at[1], grip.at[2]);
+      if (!c) return null;
+      var far = 84 * p.unit(c);
+      return [c, [0, 1, 2].map(function(a){
+        var e = p.at(grip.at[0] + (a === 0) * far, grip.at[1] + (a === 1) * far, grip.at[2] + (a === 2) * far);
+        return e && Math.hypot(e[0] - c[0], e[1] - c[1]) > 14 ? e : null;
+      })];
+    }
+    function handleAt(x, y){
+      if (!ready() || !grip.free) return null;
+      var h = handles(camera()), best = null, near = 9;
+      if (!h) return null;
+      var c = h[0], r = Math.hypot(x - c[0], y - c[1]);
+      if (!(grip.free & 7)) return Math.abs(r - 46) < 9 || r < 11 ? { axis: -1 } : null;
+      if (r < 13) return { axis: -1 };
+      h[1].forEach(function(e, a){
+        var d = e && toLine(x, y, [c[0], c[1], e[0], e[1]], 0);
+        if (e && d < near){ near = d; best = { axis: a }; }
+      });
+      return best;
+    }
+    function pullTo(x, y){
+      // move what is selected with the mouse since the start of the drag
+      if (!drag || !ready()) return;
+      if (!drag.at){ drag.at = grip.at.slice(); drag.start = Object.assign({}, changes); }
+      if (!grip.free) return;
+      var p = camera(), c = p.at(drag.at[0], drag.at[1], drag.at[2]);
+      if (!c) return;
+      if (!pull || pull !== drag.pull) pull = drag.pull = { start: drag.start };
+      if (grip.free & 7){
+        if (drag.axis < 0){
+          var k = p.unit(c), dx = (x - drag.x) * k, dy = (y - drag.y) * k;
+          pull.by = [0, 1, 2].map(function(a){ return p.b.r[a] * dx - p.b.u[a] * dy; });
+        } else {
+          // the point of the axis that is closest to the ray of the mouse
+          var way = [0, 1, 2].map(function(a){ return +(a === drag.axis); });
+          var on = function(x, y){
+            var ray = p.ray(x, y), d = norm(ray[1]), w = [0, 1, 2].map(function(a){ return drag.at[a] - origin[a] - ray[0][a]; }), f = dot(way, d);
+            return (f * dot(d, w) - dot(way, w)) / Math.max(1e-3, 1 - f * f);
+          };
+          var t = on(x, y) - on(drag.x, drag.y);
+          pull.by = way.map(function(v){ return v * t; });
+        }
+      } else {
+        var angle = Math.atan2(c[1] - y, x - c[0]) - Math.atan2(c[1] - drag.y, drag.x - c[0]);
+        pull.turn = [p.b.b, Math.atan2(Math.sin(angle), Math.cos(angle))];
+      }
+      ask();
+    }
+    function drop(keep){
+      // end of a drag
+      if (!drag) return;
+      if (drag.pull && !keep){ pull = null; changes = drag.start; ask(); }
+      else if (drag.pull && pull === drag.pull){ pull.done = true; if (!asking) pull = null; }
+      drag = null;
+      onEdit(); draw();
+    }
+    function grab(){
+      if (ready() && grip.free && !drag) drag = { axis: -1, x: mouse[0], y: mouse[1], free: true };
+      draw();
+    }
+    // -- What lies over the picture --
+    function drawTop(W, H){
+      var dpr = Math.min(window.devicePixelRatio || 1, 2), x = top.getContext('2d');
+      if (top.width !== Math.round(W * dpr)) top.width = Math.round(W * dpr);
+      if (top.height !== Math.round(H * dpr)) top.height = Math.round(H * dpr);
+      top.style.width = W + 'px'; top.style.height = H + 'px';
+      x.setTransform(dpr, 0, 0, dpr, 0, 0);
+      x.clearRect(0, 0, W, H);
+      if (!tool) return;
+      x.lineCap = x.lineJoin = 'round';
+      function path(l, color, width){
+        x.beginPath();
+        for (var k = 0; k < l.length; k += 4){ x.moveTo(l[k], l[k+1]); x.lineTo(l[k+2], l[k+3]); }
+        x.strokeStyle = color; x.lineWidth = width; x.stroke();
+      }
+      marks(function(k, m, q, p){
+        var color = sel && !sel[1] && sel[0] === k.n ? '#ffa028' : '#a9adb8', l = [], s = k.s || 1;
+        function line(a, b){
+          var A = apply(m, 0, a[0], a[1], a[2]), B = apply(m, 0, b[0], b[1], b[2]);
+          A = p.at(A[0], A[1], A[2]); B = p.at(B[0], B[1], B[2]);
+          if (A && B) l.push(A[0], A[1], B[0], B[1]);
+        }
+        function ring(a, b, r){
+          for (var i = 0; i < 24; i++){
+            var u = [0, 0, 0], v = [0, 0, 0], f = Math.PI / 12;
+            u[a] = r * Math.cos(i * f); u[b] = r * Math.sin(i * f); v[a] = r * Math.cos((i+1) * f); v[b] = r * Math.sin((i+1) * f);
+            line(u, v);
+          }
+        }
+        if (k.k === 'EMPTY'){
+          if (k.t === 'CUBE') for (var i = 0; i < 8; i++) [1, 2, 4].forEach(function(bit){
+            if (!(i & bit)) line([i & 1 ? s : -s, i & 2 ? s : -s, i & 4 ? s : -s], [(i | bit) & 1 ? s : -s, (i | bit) & 2 ? s : -s, (i | bit) & 4 ? s : -s]);
+          });
+          else if (k.t === 'SPHERE'){ ring(0, 1, s); ring(1, 2, s); ring(0, 2, s); }
+          else if (k.t === 'CIRCLE') ring(0, 2, s);
+          else if (k.t === 'CONE'){ ring(0, 2, s); [[s,0,0], [-s,0,0], [0,0,s], [0,0,-s]].forEach(function(v){ line(v, [0, 2*s, 0]); }); }
+          else for (i = k.t === 'SINGLE_ARROW' ? 2 : 0; i < 3; i++){ var e = [0, 0, 0], f = [0, 0, 0]; e[i] = s; f[i] = k.t === 'PLAIN_AXES' ? -s : 0; line(f, e); }
+          path(l, color, 1.2);
+          return;
+        }
+        var len = Math.hypot(m[2], m[6], m[10]) || 1, unit = p.unit(q) / len;
+        if (k.k === 'CAMERA'){
+          s = 26 * unit;
+          var c = [[-s, -.6*s, -1.6*s], [s, -.6*s, -1.6*s], [s, .6*s, -1.6*s], [-s, .6*s, -1.6*s]];
+          c.forEach(function(v, i){ line(v, c[(i + 1) % 4]); line([0, 0, 0], v); });
+          line([-.5*s, .7*s, -1.6*s], [0, 1.2*s, -1.6*s]); line([.5*s, .7*s, -1.6*s], [0, 1.2*s, -1.6*s]);
+        } else {
+          if (k.t !== 'POINT') line([0, 0, 0], [0, 0, -46 * unit]);
+          for (i = 0; i < 8; i++){ var X = Math.cos(i * Math.PI / 4), Y = Math.sin(i * Math.PI / 4); l.push(q[0] + 9*X, q[1] + 9*Y, q[0] + 13*X, q[1] + 13*Y); }
+          x.beginPath(); x.arc(q[0], q[1], 5.5, 0, 7); x.strokeStyle = color; x.lineWidth = 1.4; x.stroke();
+        }
+        path(l, color, 1.4);
+      });
+      var p = camera(), late = null;
+      bones(function(r, i, b){
+        var mine = sel && sel[1] === b[0] && sel[0] === r.n, over = hover && hover[1] === b[0] && hover[0] === r.n;
+        if (mine) late = [r, i];
+        else path(boneLines(p, r, i), over ? '#ffffff' : b[6] || '#c3c7d0', over ? 2.2 : b[5] >= 0 ? 1.7 : 1);
+      });
+      if (late){ path(boneLines(p, late[0], late[1]), 'rgba(0,0,0,.6)', 4.5); path(boneLines(p, late[0], late[1]), '#50c8ff', 2.4); }
+      if (!ready() || !grip.free) return;
+      var h = handles(p);
+      if (!h) return;
+      var c = h[0];
+      if (!(grip.free & 7)){
+        x.beginPath(); x.arc(c[0], c[1], 46, 0, 7); x.strokeStyle = 'rgba(0,0,0,.5)'; x.lineWidth = 4.5; x.stroke();
+        x.strokeStyle = drag ? '#ffffff' : '#dfe2ea'; x.lineWidth = 2; x.stroke();
+        if (drag) path([c[0], c[1], mouse[0], mouse[1]], 'rgba(255,255,255,.7)', 1);
+        return;
+      }
+      h[1].map(function(e, a){ return [e, a]; }).filter(function(v){ return v[0]; }).sort(function(a, b){ return b[0][2] - a[0][2]; }).forEach(function(v){
+        var e = v[0], a = v[1], d = Math.hypot(e[0] - c[0], e[1] - c[1]), ux = (e[0] - c[0]) / d, uy = (e[1] - c[1]) / d;
+        if (drag && drag.axis >= 0 && drag.axis !== a) return;
+        if (drag && drag.axis === a) path([c[0] - ux * 2000, c[1] - uy * 2000, c[0] + ux * 2000, c[1] + uy * 2000], AXES[a], 1);
+        if (drag && drag.axis < 0) return;
+        path([c[0] + ux * 13, c[1] + uy * 13, e[0] - ux * 9, e[1] - uy * 9], AXES[a], 2.6);
+        x.beginPath(); x.moveTo(e[0] + ux * 5, e[1] + uy * 5);
+        x.lineTo(e[0] - ux * 11 - uy * 6, e[1] - uy * 11 + ux * 6); x.lineTo(e[0] - ux * 11 + uy * 6, e[1] - uy * 11 - ux * 6);
+        x.closePath(); x.fillStyle = AXES[a]; x.fill();
+        x.fillStyle = '#ffffff'; x.font = '600 11px system-ui, sans-serif'; x.textAlign = 'center'; x.textBaseline = 'middle';
+        x.fillText('XYZ'[a], e[0] + ux * 15, e[1] + uy * 15);
+      });
+      x.beginPath(); x.arc(c[0], c[1], 9, 0, 7); x.strokeStyle = 'rgba(0,0,0,.45)'; x.lineWidth = 4; x.stroke();
+      x.strokeStyle = '#ffffff'; x.lineWidth = 1.8; x.stroke();
+    }
+
     function listen(cv){
-      var fingers = {}, last = null, gap = 0, panning = false;
+      var fingers = {}, last = null, gap = 0, panning = false, down = null;
       function at(e){ var r = cv.getBoundingClientRect(); return { x: e.clientX - r.left, y: e.clientY - r.top }; }
       function state(){
         // centre of all fingers and the distance between two
@@ -23871,17 +25106,45 @@ INDEX_HTML = r'''<!DOCTYPE html>
       }
       cv.addEventListener('contextmenu', function(e){ e.preventDefault(); });
       cv.addEventListener('pointerdown', function(e){
+        if (!view || !data) return;
+        var q = at(e), plain = e.button === 0 && !e.shiftKey;
+        mouse = [q.x, q.y];
+        if (drag && drag.free){ e.preventDefault(); drop(plain); return; }  // a click ends G
         try { cv.setPointerCapture(e.pointerId); } catch (err) {}
-        fingers[e.pointerId] = at(e);
-        panning = !!(e.shiftKey || e.button === 1 || e.button === 2);
-        last = state();
+        fingers[e.pointerId] = q;
+        panning = !plain;
+        last = state(); down = null;
+        if (last.n > 1){ drop(true); return; }
+        if (!plain || !tool || !data.id) return;
+        var h = handleAt(q.x, q.y), b = h ? null : boneAt(q.x, q.y);
+        if (b) select(b);
+        if (h || b) drag = { axis: h ? h.axis : -1, x: q.x, y: q.y, touched: false };
+        else down = q;
+        draw();
       });
       cv.addEventListener('pointermove', function(e){
-        if (!fingers[e.pointerId] || !view) return;
+        if (!view || !data) return;
+        var q = at(e);
+        mouse = [q.x, q.y];
+        if (drag && (drag.free || fingers[e.pointerId])){
+          if (drag.free || drag.touched || Math.hypot(q.x - drag.x, q.y - drag.y) > 3){ drag.touched = true; pullTo(q.x, q.y); }
+          if (fingers[e.pointerId]) fingers[e.pointerId] = q;
+          last = state();
+          return;
+        }
+        if (!fingers[e.pointerId]){
+          // show what a click would take
+          if (!tool || !data.id || e.pointerType === 'touch' || animPlaying) return;
+          var over = handleAt(q.x, q.y), b = over ? null : boneAt(q.x, q.y);
+          cv.style.cursor = over || b ? 'move' : '';
+          if (key(b) !== key(hover)){ hover = b; draw(); }
+          return;
+        }
+        if (down && Math.hypot(q.x - down.x, q.y - down.y) > 4) down = null;
         var before = gap;
-        fingers[e.pointerId] = at(e);
+        fingers[e.pointerId] = q;
         var now = state();
-        if (last && last.n === now.n){
+        if (last && last.n === now.n && !down){
           if (now.n > 1){ pan(now.x - last.x, now.y - last.y); if (before && gap) zoom(before / gap); }
           else if (panning) pan(now.x - last.x, now.y - last.y);
           else turn((now.x - last.x) * 0.01, (now.y - last.y) * 0.01);
@@ -23890,27 +25153,43 @@ INDEX_HTML = r'''<!DOCTYPE html>
         draw();
       });
       ['pointerup', 'pointercancel'].forEach(function(name){
-        cv.addEventListener(name, function(e){ delete fingers[e.pointerId]; last = state(); });
+        cv.addEventListener(name, function(e){
+          if (drag && !drag.free) drop(name === 'pointerup');
+          if (down && name === 'pointerup'){
+            var item = objectAt(down.x, down.y);
+            select(item ? [item.of || item.n, null] : null);
+          }
+          down = null; delete fingers[e.pointerId]; last = state();
+        });
       });
+      cv.addEventListener('pointerleave', function(){ if (hover){ hover = null; draw(); } });
       cv.addEventListener('wheel', function(e){
         if (!view) return;
         e.preventDefault();
         zoom(Math.exp(Math.max(-60, Math.min(60, e.deltaY * (e.deltaMode ? 20 : 1))) * 0.004)); draw();
       }, { passive: false });
-      cv.addEventListener('dblclick', reset);
+      cv.addEventListener('dblclick', function(){ if (!sel) reset(); });
       cv.addEventListener('keydown', function(e){
-        if (!view || e.ctrlKey || e.metaKey || e.altKey) return;
+        if (!view || e.ctrlKey || e.metaKey) return;
+        var name = e.key.length === 1 ? e.key.toLowerCase() : e.key;
+        if (e.altKey){ if (e.code === 'KeyG'){ e.preventDefault(); resetSelected(); } return; }
+        if (drag && 'xyz'.indexOf(name) >= 0){
+          // only along one axis; the same key again: free
+          var a = 'xyz'.indexOf(name);
+          drag.axis = drag.axis === a ? -1 : a; pullTo(mouse[0], mouse[1]); draw(); e.preventDefault(); return;
+        }
         var keys = { ArrowLeft: function(){ turn(0.12, 0); }, ArrowRight: function(){ turn(-0.12, 0); },
                      ArrowUp: function(){ turn(0, 0.12); }, ArrowDown: function(){ turn(0, -0.12); },
                      '+': function(){ zoom(0.87); }, '=': function(){ zoom(0.87); },
-                     '-': function(){ zoom(1.15); }, '0': reset };
-        if (!keys[e.key]) return;
-        e.preventDefault(); keys[e.key](); draw();
+                     '-': function(){ zoom(1.15); }, '0': reset, g: grab,
+                     Escape: function(){ if (drag) drop(false); else select(null); }, Enter: function(){ drop(true); } };
+        if (!keys[name]) return;
+        e.preventDefault(); keys[name](); draw();
       });
     }
     window.addEventListener('resize', draw);
 
-    var state = null, changes = {}, asking = false, again = false, onState = function(){};
+    var state = null, changes = {}, asking = false, again = false, onState = function(){}, onEdit = function(){};
 
     // -- Images --
     var added = {};  // files of the user: name in small letters -> File
@@ -24161,8 +25440,10 @@ INDEX_HTML = r'''<!DOCTYPE html>
         if (!canvas) newCanvas(false);
         geoms = scene.geoms.map(makeGeom);
         geoms.forEach(function(g, i){ g.number = i; });
-        scene.items.forEach(function(item, i){ item.number = i; });
-        state = null; changes = {}; again = false;
+        scene.items.concat(scene.marks || []).forEach(function(item, i){ item.number = i; });
+        rigs = (scene.rigs || []).map(function(r){ var m = decode(r.m, Float32Array); return { n: r.n, bones: r.bones, saved: m, now: m }; });
+        state = null; changes = {}; again = false; stale = true;
+        sel = grip = pull = drag = hover = null;
         images = scene.images.map(function(d){ return { source: null, texture: null, info: d }; });
         images.forEach(loadImage);
         data = scene;
@@ -24174,20 +25455,34 @@ INDEX_HTML = r'''<!DOCTYPE html>
       show: function(name){ only = name || ''; rebuild(); reset(); },
       setFrame: function(i){
         if (!data || !data.anim || i === frame) return;
-        frame = i;
-        if (Object.keys(changes).length){ ask(); return; }
+        frame = i; stale = true;
+        if (pull || Object.keys(changes).length){ ask(); return; }
         refresh(i);
         batches.forEach(function(b){ if (b.moves) place(b); });
-        draw();
+        draw(); ask();
       },
       setSlider: function(ids, value){
         // value null: as saved
+        pull = drag = null;
         ids.forEach(function(id){ if (value === null) delete changes[id]; else changes[id] = value; });
         ask();
       },
-      resetSliders: function(){ changes = {}; ask(); },
+      resetSliders: function(){ pull = drag = null; changes = {}; ask(); },
+      resetSelected: resetSelected,
+      select: select,
       onState: function(fn){ onState = fn; },
-      setMode: function(m){ mode = m; draw(); },
+      onEdit: function(fn){ onEdit = fn; fn(); },
+      edits: function(){ return changes; },
+      setEdits: function(found){ changes = Object.assign({}, found); if (Object.keys(changes).length) ask(); },
+      setMode: function(m){ mode = m; stale = true; draw(); },
+      setTool: function(on){ tool = on; if (!on) select(null); draw(); },
+      setSide: function(px){ var before = covered; covered = px / (box.clientWidth || 1); if (before !== covered) draw(); },
+      reach: function(){ return focus ? focus.size : 1; },
+      selected: function(){ return { sel: sel, grip: sel && grip && grip.of === key(sel) ? grip : null, moving: !!drag, mode: mode }; },
+      dark: function(){
+        // whether nothing gives light in the mode Rendered
+        return !!data && Math.max.apply(null, data.world) < 0.02 && !lights().length;
+      },
       addFiles: function(files){
         // texture files that the .blend only refers to
         files.forEach(function(f){ added[f.name.toLowerCase()] = f; });
@@ -24201,8 +25496,8 @@ INDEX_HTML = r'''<!DOCTYPE html>
       reset: reset, toCamera: toCamera, redraw: draw
     };
   })();
-  var sceneNow = null, animIdx = 0, animPos = 0, animPlaying = false, animLastTs = 0, viewMode = 0;
-  function setupPreview(scene){
+  var sceneNow = null, animIdx = 0, animPos = 0, animPlaying = false, animLastTs = 0;
+  function setupPreview(scene, edits){
     setAnimPlaying(false);
     sceneNow = scene || null;
     var card = document.getElementById('previewCard');
@@ -24235,9 +25530,10 @@ INDEX_HTML = r'''<!DOCTYPE html>
       document.getElementById('animSlider').max = anim.count - 1;
       setAnimFrame(Math.round((anim.now - anim.start) / anim.step));
     }
+    setupSliders(scene);
     viewer.show('');
     showMissing();
-    setupSliders(scene);
+    if (edits) viewer.setEdits(edits);
   }
   // ---- Animation of the preview ----
   function setAnimFrame(idx){
@@ -24294,11 +25590,6 @@ INDEX_HTML = r'''<!DOCTYPE html>
   document.getElementById('previewSel').addEventListener('change', function(){ viewer.show(this.value); });
   document.getElementById('resetViewBtn').addEventListener('click', viewer.reset);
   document.getElementById('cameraBtn').addEventListener('click', viewer.toCamera);
-  document.getElementById('wireBtn').addEventListener('click', function(){
-    viewMode = (viewMode + 1) % 3;
-    viewer.setMode(viewMode);
-    this.textContent = ['Wireframe', 'Solid + wire', 'Solid'][viewMode];
-  });
   document.getElementById('preset').addEventListener('change', function(){
     var v = this.value;
     function set(id, val){ document.getElementById(id).checked = val; }
@@ -24706,6 +25997,21 @@ def _textures(keys):
     return {name.lower(): data for name, data in found}
 
 
+_EDITS = {}  # what was moved in the viewer, for the script: id -> changes
+
+
+def _add_edits(data):
+    """Id for changes of the viewer; ValueError if they are damaged."""
+    changes = {str(k): float(v) for k, v in json.loads(data).items()}
+    ScenePreview._changes(changes)
+    key = secrets.token_urlsafe(12)
+    with _JOBS_LOCK:
+        for old in list(_EDITS)[:-7]:
+            del _EDITS[old]
+        _EDITS[key] = changes
+    return key
+
+
 class _ThreadingHTTPServer(ThreadingHTTPServer):
     # On Windows this option lets two servers share a port, and requests
     # reach only one of them
@@ -24778,7 +26084,9 @@ class _SingleHandler(_BaseHTTPRequestHandler):
             with view.lock:
                 found = view.state(
                     None if frame is None else float(frame),
-                    {str(k): float(v) for k, v in wish["changes"].items()})
+                    {str(k): float(v) for k, v in wish["changes"].items()},
+                    wish.get("only"), bool(wish.get("rigs")),
+                    wish.get("grip"), wish.get("pull"))
         except (ValueError, KeyError, TypeError, AttributeError,
                 IndexError, RecursionError, ArithmeticError) as e:
             self._send_json(400, {"error": f"Slider not possible: {e}"})
@@ -24896,7 +26204,8 @@ class _SingleHandler(_BaseHTTPRequestHandler):
         parsed = _urlparse.urlparse(self.path)
         path = parsed.path.rstrip("/")
         if path not in ("/api/check", "/api/analyze", "/api/convert",
-                        "/api/parse", "/api/texture", "/api/preview/state"):
+                        "/api/parse", "/api/texture", "/api/edits",
+                        "/api/preview/state"):
             try:
                 unread = int(self.headers.get("Content-Length") or 0)
             except ValueError:
@@ -24923,6 +26232,12 @@ class _SingleHandler(_BaseHTTPRequestHandler):
         filename = self._filename()
         if path == "/api/preview/state":
             self._send_state(data)
+            return
+        if path == "/api/edits":
+            try:
+                self._send_json(200, {"id": _add_edits(data)})
+            except (ValueError, TypeError, AttributeError) as e:
+                self._send_json(400, {"error": f"Damaged changes: {e}"})
             return
         if path == "/api/texture":
             self._send_json(200, {"id": _add_texture(filename, data)})
@@ -24951,6 +26266,7 @@ class _SingleHandler(_BaseHTTPRequestHandler):
             "preview": path == "/api/convert",
             "keep_preview": True,
             "textures": _textures(q("textures", "").split(",")),
+            "edits": _EDITS.get(q("edits", "")),
             "rekonstruktiv": mode == "rekonstruktiv",
             "kompakt": mode == "kompakt",
             "comments": q("comments", "0") == "1",
