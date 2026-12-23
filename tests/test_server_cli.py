@@ -1,0 +1,176 @@
+"""Command line, web server and zstd decoder. Needs only pytest."""
+
+import http.client
+import json
+import os
+import pathlib
+import socket
+import subprocess
+import sys
+import threading
+
+import pytest
+
+ROOT = pathlib.Path(__file__).resolve().parent.parent
+sys.path.insert(0, str(ROOT))
+import main as b2c  # noqa: E402
+
+
+# --------------------------------------------------------------------- CLI
+def cli(*args, **env):
+    return subprocess.run(
+        [sys.executable, str(ROOT / "main.py"), *map(str, args)],
+        capture_output=True, text=True, encoding="utf-8", timeout=60,
+        env={**os.environ, **env})
+
+
+@pytest.mark.parametrize("args", [
+    ["scene.blend", "--unknown"], ["scene.blend", "--target-verts", "many"],
+    ["scene.blend", "--jobs", "-1"], ["99999999"], ["--info"],
+    ["a.blend", "b.blend"]])
+def test_wrong_arguments(args):
+    result = cli(*args)
+    assert result.returncode == 2
+    assert "usage:" in result.stderr
+
+
+@pytest.mark.parametrize("option", [[], ["--info"]])
+def test_unreadable_files(option, tmp_path):
+    bad = tmp_path / "bad.blend1"
+    bad.write_bytes(b"BLENDER-v405" + b"x" * 50)
+    for path in (bad, tmp_path / "missing.blend"):
+        result = cli(path, *option)
+        assert result.returncode == 1
+        assert result.stderr.startswith("ERROR: ")
+        assert "Traceback" not in result.stderr
+
+
+def test_output_must_not_replace_the_input(tmp_path):
+    path = tmp_path / "scene.blend"
+    path.write_bytes(b"data")
+    assert cli(path, "-o", path).returncode == 1
+    assert path.read_bytes() == b"data"
+
+
+def test_benchmark_must_not_replace_a_blend_file(tmp_path):
+    path = tmp_path / "scene.blend"
+    path.write_bytes(b"data")
+    assert cli("--benchmark", path).returncode == 2
+    assert path.read_bytes() == b"data"
+
+
+def test_busy_port_and_port_argument():
+    with socket.socket() as busy:
+        busy.bind(("127.0.0.1", 0))
+        busy.listen()
+        port = busy.getsockname()[1]
+        process = subprocess.Popen(
+            [sys.executable, str(ROOT / "main.py"), str(port), "--no-browser"],
+            stdout=subprocess.PIPE, text=True, env={**os.environ, "PORT": "9"})
+        try:
+            url = process.stdout.readline().split()[-1]
+        finally:
+            process.kill()
+            process.wait()
+            process.stdout.close()
+    assert url.startswith("http://127.0.0.1:")
+    assert port < int(url.rstrip("/").rsplit(":", 1)[1]) <= port + 20
+
+
+def test_help_and_version():
+    assert b2c.__version__ in cli("--version").stdout
+    text = cli("--help").stdout
+    for option in ("--info", "--host", "--no-uvs", "--ohne-bilder"):
+        assert option in text
+
+
+# -------------------------------------------------------------------- zstd
+@pytest.mark.parametrize("data", [
+    "28b52ffd0000", "28b52ffd", "28b52ffd2005", "28b52ffd200529000068656c",
+    "502a4d18ff000000"])
+def test_incomplete_zstd_data(data):
+    with pytest.raises(b2c._PzError):
+        b2c._pzstd_decompress(bytes.fromhex(data))
+
+
+def test_small_zstd_frames():
+    raw = bytes.fromhex("28b52ffd2005290000") + b"hello"
+    repeated = bytes.fromhex("28b52ffd2005" + "2b0000") + b"a"
+    assert b2c._pzstd_decompress(raw + repeated) == b"helloaaaaa"
+
+
+# ------------------------------------------------------------------ server
+@pytest.fixture
+def server(monkeypatch):
+    monkeypatch.setattr(b2c, "_SINGLE_MAX_UPLOAD", 3 * 1024 * 1024)
+    monkeypatch.setattr(b2c._SingleHandler, "log_message", lambda *a: None)
+    srv = b2c._ThreadingHTTPServer(("127.0.0.1", 0), b2c._SingleHandler)
+    srv.local_only = True
+    threading.Thread(target=srv.serve_forever, daemon=True).start()
+    yield srv
+    srv.shutdown()
+    srv.server_close()
+
+
+def request(server, method, path, body=None, headers=None):
+    con = http.client.HTTPConnection("127.0.0.1", server.server_port,
+                                     timeout=20)
+    try:
+        con.request(method, path, body, headers or {})
+        answer = con.getresponse()
+        return answer.status, answer.read()
+    finally:
+        con.close()
+
+
+def test_pages(server):
+    assert request(server, "GET", "/")[0] == 200
+    assert request(server, "HEAD", "/")[0] == 200
+    assert request(server, "GET", "/api/health")[0] == 200
+    assert request(server, "GET", "/nothing")[0] == 404
+
+
+@pytest.mark.parametrize("path", ["/api/check", "/api/analyze",
+                                  "/api/convert", "/api/parse"])
+def test_upload_limit(server, path):
+    status, body = request(server, "POST", path, b"#" * (6 * 1024 * 1024))
+    assert status == 413 and b"too large" in body
+    assert request(server, "POST", path)[0] == 400
+
+
+def test_unknown_endpoint_with_upload(server):
+    assert request(server, "POST", "/x", b"#" * (6 * 1024 * 1024))[0] == 404
+
+
+def test_incomplete_upload(server):
+    with socket.create_connection(("127.0.0.1", server.server_port)) as con:
+        con.sendall(b"POST /api/analyze HTTP/1.1\r\nHost: localhost\r\n"
+                    b"Content-Length: 1000\r\n\r\nBLENDER")
+        con.shutdown(socket.SHUT_WR)
+        answer = b""
+        while part := con.recv(65536):
+            answer += part
+    assert b" 400 " in answer and b"incomplete" in answer
+
+
+def test_other_sites_are_refused(server):
+    own = f"127.0.0.1:{server.server_port}"
+    for headers, status in (
+            ({"Host": "evil.example"}, 403),
+            ({"Origin": "https://evil.example"}, 403),
+            ({"Origin": f"http://{own}"}, 200)):
+        assert request(server, "POST", "/api/check", b"a = 1",
+                       headers)[0] == status
+
+
+def test_job_ids_cannot_be_guessed(server):
+    ids = {json.loads(request(server, "POST", "/api/convert", b"x")[1])["job"]
+           for _ in range(12)}
+    assert len(ids) == 12 and all(len(i) >= 20 for i in ids)
+    assert request(server, "GET", "/api/convert/status?id=job1")[0] == 404
+
+
+def test_syntax_check(server):
+    for code, ok in (("a = 1", True), ("a = (", False)):
+        _status, body = request(server, "POST", "/api/check", code.encode())
+        assert json.loads(body)["ok"] is ok

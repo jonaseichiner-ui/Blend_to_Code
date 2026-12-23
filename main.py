@@ -2,7 +2,7 @@
 # -*- coding: utf-8 -*-
 """
 ======================================================================
- Blend -> Code  (all-in-one file, build 22.12.2026 - with Blender 5.3 support)
+ Blend -> Code  (all-in-one file)
 ======================================================================
  Just run:  python main.py
  -> starts the web server and opens the browser automatically.
@@ -13,16 +13,12 @@
     python main.py 8010             different port
     python main.py --no-browser     do not open the browser
     python main.py scene.blend      CLI: print code to stdout
-    python main.py scene.blend -o out.py [--kompakt] [--rekonstruktiv]
-        [--ohne-kommentare] [--ohne-auto-reduce] [--save-blend]
-        [--target-verts N] [--weld] [--max-output-mb N] [--jobs N]
+    python main.py scene.blend -o out.py
+    python main.py --help           all options
 
  Requirements: Python 3.10+ (standard library only).
- Zstd-compressed .blend files (modern Blender) are decoded
- automatically - built-in pure-Python decoder, nothing to install.
- When the web server starts, a missing optional 'zstandard' package
- is installed automatically via pip (faster decompression; disable
- with BLEND2CODE_NO_AUTOINSTALL=1).
+ Compressed .blend files are read with a built-in decoder, or faster
+ with the optional package 'zstandard' (--install-zstandard).
 
  This file contains: the tinyblend SDNA parser (MIT license, see the
  comment before the parser code), the exporter and the web UI.
@@ -32,7 +28,7 @@
 
 # ======================================================================
 
-# SDNA-Parser: tinyblend (MIT-Lizenz, Copyright Gabriel Dube)
+# SDNA parser: tinyblend (MIT license, Copyright Gabriel Dube)
 
 # ======================================================================
 
@@ -87,6 +83,8 @@ from struct import Struct
 from enum import Enum
 from collections import namedtuple
 from weakref import ref
+import io
+import keyword
 import re
 
 # List of base types found in blend fields and their struct char representation.
@@ -151,7 +149,6 @@ class NamedStruct(object):
         if (x > y) and (x % y == 0):
             return tuple(self.iter_unpack(data))
 
-        values = self.format.unpack(data)
         return self.names(*self.format.unpack(data))
 
     def unpack_from(self, data, offset):
@@ -347,6 +344,9 @@ class BlenderObjectFactory(object):
                 name = (fix_name(f.name+('_{}_{}'.format(i, count))) for i in range(f.count))
             else:
                 name = (fix_name(f.name),)
+                if not f.ptr and keyword.iskeyword(f.name):
+                    # e.g. LaplacianSmoothModifierData.lambda -> .lambda_
+                    name = (f.name + "_",)
 
             # If type is a pointer
             if f.ptr:
@@ -532,22 +532,19 @@ class BlenderFile(object):
 
     @staticmethod
     def _blend_header_size(header):
-        """Laenge des Datei-Headers: 12 (alt) oder der im neuen Header
-        angegebene Wert (z.B. 17 ab Blender 5.0)."""
+        """Length of the file header: 12 (old) or the value given in the new
+        header (e.g. 17 since Blender 5.0)."""
         if len(header) >= 9 and header[0:7] == b'BLENDER':
             _j = 7
             while _j < len(header) and 48 <= header[_j] <= 57:
                 _j += 1
             if _j > 7:
-                try:
-                    return int(header[7:_j])
-                except Exception:
-                    pass
+                return int(header[7:_j])
         return 12
 
     @staticmethod
     def _blend_format_version(header):
-        """Datei-Formatversion: 1 = neuer Header (Blender >= 5.0), 0 = alt."""
+        """File format version: 1 = new header (Blender >= 5.0), 0 = old."""
         if len(header) >= 10 and header[0:7] == b'BLENDER':
             _j = 7
             while _j < len(header) and 48 <= header[_j] <= 57:
@@ -572,9 +569,9 @@ class BlenderFile(object):
         if len(header) < 12 or header[0:7] != b'BLENDER':
             return None
 
-        # Neuer Header (Blender >= 5.0):
-        # "BLENDER" + <Headergroesse> + <Architektur> + <Formatversion 2-stellig>
-        #         + <Endian> + <4-stellige Version, z.B. 0503 = 5.3>
+        # New header (Blender >= 5.0):
+        # "BLENDER" + <header size> + <pointer size> + <format version, 2 digits>
+        #         + <endianness> + <version, 4 digits, e.g. 0503 = 5.3>
         _j = 7
         while _j < len(header) and 48 <= header[_j] <= 57:
             _j += 1
@@ -788,12 +785,9 @@ class BlenderFile(object):
             structures=tuple(structures)
         )
         if _ckey is not None:
-            try:
-                if len(_cache) > 8:
-                    _cache.clear()
-                _cache[_ckey] = _result
-            except Exception:
-                pass
+            if len(_cache) > 8:
+                _cache.clear()
+            _cache[_ckey] = _result
         return _result
 
 
@@ -806,8 +800,8 @@ class BlenderFile(object):
         """
         handle = self.handle
         if getattr(self, 'blend_format_version', 0) >= 1:
-            # Format v1 (Blender >= 5.0): 32-Byte-Kopf in der Reihenfolge
-            # code(4s), sdna(i32), addr(u64), laenge(u64), anzahl(u64)
+            # Format v1 (Blender >= 5.0): 32-byte block header in this order:
+            # code(4s), sdna(i32), addr(u64), length(u64), count(u64)
             _v1_fmt = self._fmt_strct('4siQQQ')
             header_block_size = struct.calcsize(_v1_fmt)
             def _unpack_head(buf):
@@ -867,9 +861,9 @@ class BlenderFile(object):
             Author: Gabriel Dube
         """
         block, offset  = None, None
-        for _block, _offset in self.blocks:
-            if _block.addr == ptr:
-                block, offset  = _block, _offset
+        if self._by_address is None:
+            self._by_address = {b.addr: (b, o) for b, o in self.blocks}
+        block, offset = self._by_address.get(ptr, (None, None))
 
         if offset is None:
             raise BlenderFileReadException('Cannot find the address {} in the blend file'.format(hex(ptr)))
@@ -877,27 +871,23 @@ class BlenderFile(object):
         struct = self.index.structures[block.sdna]
         block_data = self._read_block(block, offset)
         _tname = self.index.type_names[struct.index]
-        if _tname in _BASE_TYPES or _tname == 'raw_data' or len(struct.fields)==0:
+        # Blocks without a type have struct number 0, which is also the
+        # number of a real struct before Blender 4.3.
+        if block.sdna == 0 or _tname in _BASE_TYPES or len(struct.fields)==0:
             return block_data
         obj, _ = BlenderObjectFactory._build_objects(self, struct)
         if obj.FMT.format.size == 0:
             return block_data
         if block.count == 1:
             _o = obj(ref(self), block_data)
-            try:
-                _o._blk_off = offset
-            except Exception:
-                pass
+            _o._blk_off = offset
             return _o
         else:
             ref_self = ref(self)
             step = obj.FMT.format.size
             _lst = [obj(ref_self, block_data[x:x+step]) for x in range(0, block.size, step)]
             for _i, _o in enumerate(_lst):
-                try:
-                    _o._blk_off = offset + _i * step
-                except Exception:
-                    pass
+                _o._blk_off = offset + _i * step
             return tuple(_lst)
 
     def _from_addresses(self, ptr_list):
@@ -905,6 +895,9 @@ class BlenderFile(object):
 
     @staticmethod
     def _get_file_handler(path):
+        """`path` is a file name or the (decompressed) file content."""
+        if isinstance(path, (bytes, bytearray, memoryview)):
+            return io.BytesIO(path)
         return open(path, 'rb')
 
     def __init__(self, blend_file_name):
@@ -919,6 +912,7 @@ class BlenderFile(object):
         self.header_size = BlenderFile._blend_header_size(_raw_head)
         self.blend_format_version = BlenderFile._blend_format_version(_raw_head)
         self.handle = handle
+        self._by_address = None
         self.blocks, self.index = self._parse_blocks()
 
         if BlenderObjectFactory.CACHE.get(header.version) is None:
@@ -996,47 +990,45 @@ class BlenderFile(object):
 
 # ======================================================================
 
-# Exporter: .blend -> bpy-Code
+# Exporter: .blend -> bpy code
 
 # ======================================================================
 
-# -*- coding: utf-8 -*-
-"""
-blend_to_code.py - .blend in bpy-Python-Code umwandeln.
-
-Liest eine Blender-Datei (.blend, auch gzip-/zstd-komprimiert) aus und erzeugt
-reinen Python-Code (bpy), den man 1:1 in einen KI-Chat kopieren kann.
-Ohne Blender-Installation. SDNA-Parser: vendored "tinyblend" (MIT, siehe vendor/).
-
-Verwendung (Kommandozeile):
-    python3 blend_export.py datei.blend            # Code auf stdout
-    python3 blend_export.py datei.blend -o aus.py   # in Datei schreiben
-    python3 blend_export.py datei.blend --kompakt   # weniger Geometrie (chat-sicher)
-"""
-
 import sys
 import os
-import io
+import argparse
+import base64
+import errno
 import gzip
+import secrets
 import struct
 import math
-import re
 import gc
 import json
-import tempfile
+import threading
+import unicodedata
 import warnings
+
+__version__ = "1.7.0"
 
 warnings.filterwarnings("ignore")
 
-# (tinyblend ist in dieser All-in-one-Datei oberhalb eingebettet)
+# (tinyblend is embedded above in this all-in-one file)
 
 
 class BlendExportError(Exception):
     pass
 
 
+def _env_int(name, default):
+    try:
+        return int(os.environ.get(name, "") or default)
+    except ValueError:
+        return default
+
+
 # ----------------------------------------------------------------------
-# Kleine Helfer
+# Small helpers
 # ----------------------------------------------------------------------
 
 def safe_get(obj, attr, default=None):
@@ -1048,13 +1040,23 @@ def safe_get(obj, attr, default=None):
         return default
 
 
+def has_fake_user(block):
+    return bool(int_val(safe_get(safe_get(block, "id"), "flag")) & 512)
+
+
+def one_line(text):
+    """Replace line breaks and other control characters by spaces."""
+    return "".join(" " if unicodedata.category(c) in ("Cc", "Zl", "Zp") else c
+                   for c in text)
+
+
 def ptr_of(obj, attr):
     v = safe_get(obj, "ptr_" + attr, 0)
     return v if isinstance(v, int) else 0
 
 
 def byte_val(v):
-    """tinyblend liefert char-Felder als bytes der Laenge 1, uchar als int."""
+    """tinyblend returns char fields as bytes of length 1, uchar as int."""
     if isinstance(v, bytes):
         return v[0] if len(v) == 1 else v
     return v
@@ -1072,7 +1074,7 @@ def int_val(v, default=0):
 
 
 def cstr(v):
-    """bytes (char-Array) -> str bis zum ersten Nullbyte."""
+    """bytes (char array) -> str up to the first null byte."""
     if v is None:
         return ""
     if isinstance(v, bytes):
@@ -1084,8 +1086,14 @@ def cstr(v):
     return str(v)
 
 
+def _some(names, limit=5):
+    """The first names for a message."""
+    more = f" and {len(names) - limit} more" if len(names) > limit else ""
+    return ", ".join(f"'{n}'" for n in names[:limit]) + more
+
+
 def id_field_name(idobj):
-    """Name aus einem ID-Feld (2 Zeichen ID-Prefix + Name + Padding)."""
+    """Name from an ID field (2 characters ID prefix + name + padding)."""
     if idobj is None:
         return None
     raw = safe_get(idobj, "name")
@@ -1098,7 +1106,7 @@ def id_field_name(idobj):
 
 
 def obj_name(obj):
-    """Name eines Datenblocks (Objekt mit verschachteltem ID-Feld oder direkt)."""
+    """Name of a data-block (object with a nested ID field, or directly)."""
     if obj is None:
         return None
     idf = safe_get(obj, "id")
@@ -1131,12 +1139,11 @@ def fnum(x):
         return hit
     result = None
     try:
-        # float32-Werte (fast alle Geometrie): kuerzeste Darstellung, die
-        # nach float32-Rundung exakt denselben Wert ergibt. Blender speichert
-        # Geometrie als float32, daher bleibt der Nachbau bitgenau - aber die
-        # .py wird moeglichst klein (z.B. "30" statt "3e+01", "0" statt "0.0").
-        # Ganzzahl-Literale sind fuer bpy unkritisch: from_pydata und
-        # Float-Properties akzeptieren int und wandeln in float um.
+        # float32 values (almost all geometry): the shortest text that gives
+        # exactly the same value after rounding to float32. Blender stores
+        # geometry as float32, so the result stays exact and the .py small
+        # ("30" instead of "3e+01", "0" instead of "0.0"). Integers are fine
+        # for bpy: from_pydata and float properties convert them.
         packed = struct.pack("<f", xf)
         if struct.unpack("<f", packed)[0] == xf:
             cands = []
@@ -1162,8 +1169,8 @@ def fnum(x):
 
 
 def _mesh_geom_key(info):
-    """Hash der Geometrie (Vertices+Polygone) zur Duplikat-Erkennung:
-    identische Geometrie wird im Code nur einmal ausgegeben."""
+    """Hash of the geometry (vertices and polygons): the same geometry is
+    written only once."""
     import hashlib
     h = hashlib.blake2b(digest_size=16)
     for v in info["verts"]:
@@ -1482,10 +1489,9 @@ def _decimate_geometry(verts, polys, mat_idx, sharp, uv_layers, target):
         if res is not None:
             _nv, _np, _nm, _ns, _nuv = res
             if len(_nv) > target:
-                # EC hat das Ziel (Zeitbudget) nicht erreicht: das
-                # Teilergebnis ist schon deutlich besser als das
-                # Ausgangsnetz - Clustering reduziert von dort aus
-                # schnell auf das Ziel.
+                # The time budget ended before the target was reached: the
+                # partial result is much better than the original mesh, so
+                # clustering continues quickly from there.
                 return _decimate_cluster(_nv, _np, _nm, _ns, _nuv, target)
             _mat_ok = True
             if mat_idx:
@@ -1598,9 +1604,13 @@ def _decimate_cluster(verts, polys, mat_idx, sharp, uv_layers, target):
                 npoly.append(c)
                 nloops.append(base + k)
                 prev = c
-        if not valid or len(npoly) < 3:
+        if npoly and npoly[0] == npoly[-1]:
+            npoly.pop()
+            nloops.pop()
+        # Blender does not allow a vertex twice in a face
+        if not valid or len(npoly) < 3 or len(set(npoly)) < len(npoly):
             continue
-        key = tuple(npoly)
+        key = tuple(sorted(npoly))  # faces on top of each other
         if key in seen:
             continue
         seen.add(key)
@@ -1610,9 +1620,8 @@ def _decimate_cluster(verts, polys, mat_idx, sharp, uv_layers, target):
             for li in nloops:
                 for uvi, (_nm, uv) in enumerate(uv_layers):
                     new_uv[uvi].append(uv[li])
-    # Clustering-Ergebnis nutzen, wenn es tragfaehig ist (genug Faces und
-    # Vertex-Budget eingehalten); sonst auf die Auswahl der groessten
-    # Faces innerhalb des Budgets ausweichen.
+    # Use the clustering result if it is good enough (enough faces, vertex
+    # budget kept); otherwise pick the largest faces within the budget.
     _min_faces = max(3, int(0.01 * len(polys)))
     vert_new = None
     new_verts = new_polys = new_mat = new_sharp = new_uv_layers = None
@@ -1641,7 +1650,7 @@ def _decimate_cluster(verts, polys, mat_idx, sharp, uv_layers, target):
                              if rebuild_uv else [])
             vert_new = [remap.get(assign[v]) for v in range(n)]
     if vert_new is None:
-        # Fallback: groesste Faces zuerst, bis das Vertex-Budget voll ist
+        # Fallback: largest faces first until the vertex budget is used up
         new_uv = [[] for _ in uv_layers] if rebuild_uv else []
         _order = sorted(range(len(polys)), key=lambda _fi: -_face_area(_fi, verts))
         _used = {}
@@ -1689,12 +1698,11 @@ def _decimate_cluster(verts, polys, mat_idx, sharp, uv_layers, target):
         new_uv_layers = ([(nm, new_uv[i]) for i, (nm, _uv) in enumerate(uv_layers)]
                          if rebuild_uv else [])
         vert_new = [_used.get(_v) for _v in range(n)]
-    # Material-Index-Erhaltung: Beim Vergroebers fallen kleine Bauteile
-    # (z.B. Zaunpfosten mit eigenem Material) komplett weg, wenn ihre
-    # Faces auf Cluster anderer Materialien kollabieren. Fuer jeden im
-    # Ergebnis verschwundenen Index ein vorhandenes Face (dessen Material
-    # mehrfach vertreten ist) auf diesen Index umfaerben - das erhaelt
-    # die Materialvielfalt mit minimalem sichtbarem Fehler.
+    # Keep all material indices: small parts (e.g. fence posts with their own
+    # material) disappear when their faces collapse onto clusters of other
+    # materials. For each index lost this way, give an existing face, whose
+    # material is used several times, that index. This keeps all materials with
+    # little visible error.
     if new_mat is not None and mat_idx:
         _present = set(new_mat)
         _missing = [_m for _m in set(mat_idx) if _m not in _present]
@@ -1738,9 +1746,8 @@ def _decimate_cluster(verts, polys, mat_idx, sharp, uv_layers, target):
                         _best_len = len(_cp)
                         _best_j = _j
                 if _best_j is None:
-                    # Kein exakter Kandidat: das naechste behaltene Face
-                    # zur groessten verlorenen Flaeche dieses Materials
-                    # umfaerben.
+                    # No exact candidate: recolor the kept face that is closest
+                    # to the largest lost face of this material.
                     _src_fi = None
                     _src_area = -1.0
                     for _fi in range(len(polys)):
@@ -1850,13 +1857,13 @@ def _weld_geometry(verts, polys, mat_idx, sharp, uv_layers, eps=1e-5):
 
 
 def _emit_compact_rows(ap, varname, row_texts, expr):
-    """Kompakt-Modus: Zahlenreihen als zlib+Base64-Text in einer Variablen.
+    """Compact scope: rows of numbers as zlib + Base64 text in a variable.
 
-    row_texts: Iterator mit je einer Textzeile pro Element (Zahlen durch
-    Leerzeichen getrennt). Erzeugt eine Zuweisung der Form:
-        varname = [expr fuer _s in _zlib.decompress(_b64.b64decode(...))
-                   .decode("ascii").split("|") wenn _s]
-    (expr nutzt _s als die jeweilige Element-Zeile.)
+    row_texts: iterator with one line of text per element (numbers separated
+    by spaces). Writes an assignment of the form:
+        varname = [expr for _s in _zlib.decompress(_b64.b64decode(...))
+                   .decode("ascii").split("|") if _s]
+    (expr uses _s as the line of the element.)
     """
     import zlib as _zl
     import base64 as _b64m
@@ -1892,6 +1899,19 @@ def py_repr(v):
     return repr(str(v))
 
 
+def prop_repr(v):
+    """Literal for custom properties: 1.0 must stay a float there."""
+    if isinstance(v, float) and math.isfinite(v):
+        text = fnum(v)
+        return text if any(c in text for c in ".e") else text + ".0"
+    if isinstance(v, (list, tuple)):
+        return "[" + ", ".join(prop_repr(x) for x in v) + "]"
+    if isinstance(v, dict):
+        return "{" + ", ".join(f"{k!r}: {prop_repr(x)}"
+                               for k, x in v.items()) + "}"
+    return py_repr(v)
+
+
 def camel_to_bpy(stem):
     s = re.sub(r"(.)([A-Z][a-z]+)", r"\1_\2", stem)
     s = re.sub(r"([a-z0-9])([A-Z])", r"\1_\2", s)
@@ -1899,8 +1919,8 @@ def camel_to_bpy(stem):
 
 
 # ----------------------------------------------------------------------
-# Eingebetteter reiner Python-zstd-Dekoder (RFC 8478) als Fallback,
-# damit zstd-komprimierte .blend-Dateien ganz ohne Installation laufen.
+# Built-in pure Python zstd decoder (RFC 8478) as fallback, so that
+# compressed .blend files can be read without installing anything.
 # ----------------------------------------------------------------------
 
 class _PzError(Exception):
@@ -1940,14 +1960,14 @@ class _PzRevBits:
 
     def __init__(self, data):
         if not data or data[-1] == 0:
-            raise _PzError("ungueltiger Rueckwaerts-Bitstream (Endmarke fehlt)")
-        hb = data[-1].bit_length() - 1  # hoechstes gesetztes Bit = Sentinel
+            raise _PzError("invalid bit stream (no end mark)")
+        hb = data[-1].bit_length() - 1  # highest set bit = end mark
         self.d = data
-        self.pos = (len(data) - 1) * 8 + hb  # naechstes zu lesendes Bit: pos-1
+        self.pos = (len(data) - 1) * 8 + hb  # next bit to read: pos-1
 
     def read(self, n):
-        # Rueckwaerts: erstes gelesenes Bit ist das MSB des Wertes
-        # (Werte werden vorwaerts LSB-first geschrieben, Rueckwaerts-Lesen kehrt um)
+        # Backwards: the first bit read is the MSB of the value (values are
+        # written forwards LSB first, reading backwards reverses them)
         p = self.pos
         v = 0
         d = self.d
@@ -1959,7 +1979,7 @@ class _PzRevBits:
         return v
 
     def peek_huff(self, n):
-        # Peek n Bits; erstes gelesenes Bit = MSB (Huffman-Praefixcodes)
+        # Peek n bits; the first bit read = MSB (Huffman prefix codes)
         p = self.pos
         v = 0
         d = self.d
@@ -1978,12 +1998,12 @@ def _pz_fse_read_ncount(fwd, max_sym, max_acc_log):
     """Normalisierte Haeufigkeiten lesen (RFC 8478, Abschnitt 4.1.1)."""
     acc_log = fwd.read(4) + 5
     if acc_log > max_acc_log or acc_log > 24:
-        raise _PzError("Accuracy_Log ungueltig")
+        raise _PzError("invalid accuracy log")
     table_size = 1 << acc_log
     counts = []
     allocated = 0
     while allocated < table_size:
-        remaining = table_size - allocated + 1  # max. dekodierter Wert
+        remaining = table_size - allocated + 1  # highest decoded value
         n_values = remaining + 1
         nb_bits = (n_values - 1).bit_length()
         threshold = (1 << nb_bits) - n_values
@@ -2001,13 +2021,13 @@ def _pz_fse_read_ncount(fwd, max_sym, max_acc_log):
         prob = decoded - 1
         counts.append(prob)
         if len(counts) > max_sym + 1:
-            raise _PzError("zu viele Symbole in FSE-Beschreibung")
+            raise _PzError("too many symbols in the FSE description")
         if prob == 0:
             while True:
                 rep = fwd.read(2)
                 counts.extend([0] * rep)
                 if len(counts) > max_sym + 1:
-                    raise _PzError("zu viele Symbole in FSE-Beschreibung")
+                    raise _PzError("too many symbols in the FSE description")
                 if rep < 3:
                     break
         else:
@@ -2016,7 +2036,7 @@ def _pz_fse_read_ncount(fwd, max_sym, max_acc_log):
 
 
 def _pz_fse_build_table(counts, acc_log):
-    """Dekodiertabelle (Symbol, Num_Bits, Baseline) je Zustand aufbauen."""
+    """Build the decoding table (symbol, num_bits, baseline) per state."""
     table_size = 1 << acc_log
     sym_table = [-1] * table_size
     high = table_size - 1
@@ -2071,7 +2091,7 @@ def _pz_fse_build_table(counts, acc_log):
 
 
 def _pz_fse_decode_two_state(rev, table, acc_log):
-    """Zwei interleaved FSE-States (fuer Huffman-Gewichte)."""
+    """Two interleaved FSE states (for Huffman weights)."""
     sym_t, nb_t, base_t = table
     s1 = rev.read(acc_log)
     s2 = rev.read(acc_log)
@@ -2090,14 +2110,14 @@ def _pz_fse_decode_two_state(rev, table, acc_log):
             s1 = base_t[s1] + rev.read(nb_t[s1])
             break
         if len(out) > 300:
-            raise _PzError("zu viele Huffman-Gewichte")
+            raise _PzError("too many Huffman weights")
     return out
 
 
 def _pz_huff_read_weights(data):
     """Huffman-Baum: Gewichte lesen + letztes Gewicht deduzieren."""
     if not data:
-        raise _PzError("leere Huffman-Beschreibung")
+        raise _PzError("empty Huffman description")
     hb = data[0]
     if hb >= 128:
         n = hb - 127
@@ -2108,7 +2128,7 @@ def _pz_huff_read_weights(data):
         consumed = 1 + (n + 1) // 2
     else:
         if hb == 0:
-            raise _PzError("ungueltige Huffman-Beschreibung")
+            raise _PzError("invalid Huffman description")
         fwd = _PzFwdBits(data[1:])
         counts, acc_log = _pz_fse_read_ncount(fwd, max_sym=63, max_acc_log=6)
         table = _pz_fse_build_table(counts, acc_log)
@@ -2116,17 +2136,17 @@ def _pz_huff_read_weights(data):
         rev = _PzRevBits(data[start:1 + hb])
         weights = _pz_fse_decode_two_state(rev, table, acc_log)
         consumed = 1 + hb
-    # Letztes Gewicht deduzieren ("naechste Zweierpotenz")
+    # Derive the last weight ("next power of two")
     total = 0
     for w in weights:
         if w > 0:
             total += 1 << (w - 1)
     if total == 0:
-        raise _PzError("Huffman-Gewichte alle null")
-    power = 1 << total.bit_length()  # kleinste Zweierpotenz > total
+        raise _PzError("all Huffman weights are zero")
+    power = 1 << total.bit_length()  # smallest power of two > total
     last_contrib = power - total
     if last_contrib & (last_contrib - 1):
-        raise _PzError("Huffman-Gewichte inkonsistent")
+        raise _PzError("inconsistent Huffman weights")
     weights.append(last_contrib.bit_length())  # 2^(w-1) = last_contrib
     max_bits = power.bit_length() - 1
     return weights, max_bits, consumed
@@ -2158,7 +2178,7 @@ def _pz_huff_decode_stream(data, table, max_bits, n_symbols):
     for _ in range(n_symbols):
         entry = table[rev.peek_huff(max_bits)]
         if entry is None:
-            raise _PzError("ungueltiger Huffman-Code")
+            raise _PzError("invalid Huffman code")
         sym, length = entry
         rev.read(length)
         out.append(sym)
@@ -2186,7 +2206,7 @@ _PZ_ML_DEFAULT = [1, 4, 3, 2, 2, 2, 2, 2, 2, 1, 1, 1, 1, 1, 1, 1,
 _PZ_OF_DEFAULT = [1, 1, 1, 1, 1, 1, 2, 2, 2, 1, 1, 1, 1, 1, 1, 1,
                1, 1, 1, 1, 1, 1, 1, 1, -1, -1, -1, -1, -1]
 
-# FSE-Tabellen-Cache fuer die Default-Verteilungen
+# Cache of the FSE tables for the default distributions
 _PZ_DEFAULT_TABLES = {}
 
 
@@ -2202,7 +2222,8 @@ def _pz_default_table(kind):
 
 
 def _pz_read_fse_table(data, pos, kind, max_sym, max_acc, prev):
-    """Je nach Modus eine FSE-Tabelle lesen: (table, acc_log, neue_pos, table_obj)."""
+    """Read an FSE table, depending on the mode: (table, acc_log, new_pos,
+    table_obj)."""
     mode = kind[1]
     if mode == 0:  # Predefined
         table, acc = _pz_default_table(kind[0])
@@ -2211,7 +2232,7 @@ def _pz_read_fse_table(data, pos, kind, max_sym, max_acc, prev):
         return None, 0, pos + 1, ("rle", data[pos])
     if mode == 3:  # Repeat
         if prev is None:
-            raise _PzError("Repeat_Mode ohne vorherige Tabelle")
+            raise _PzError("repeat mode without an earlier table")
         if prev[0] == "rle":
             return None, 0, pos, prev
         return prev[1], prev[2], pos, prev
@@ -2240,7 +2261,7 @@ def _pz_decode_literals(block, prev_huff):
         if lit_type == 0:
             return bytes(block[hdr:hdr + regen]), hdr + regen, prev_huff
         return bytes([block[hdr]]) * regen, hdr + 1, prev_huff
-    # Huffman-komprimiert
+    # Huffman compressed
     if sf == 0:
         bits = 10
         hdr = 3
@@ -2269,7 +2290,7 @@ def _pz_decode_literals(block, prev_huff):
         streams_data = block[hdr + wconsumed:content_end]
     else:
         if prev_huff is None:
-            raise _PzError("Treeless-Literals ohne vorherige Huffman-Tabelle")
+            raise _PzError("literals without an earlier Huffman table")
         table, max_bits = prev_huff
         huff_state = prev_huff
         streams_data = block[hdr:content_end]
@@ -2294,7 +2315,7 @@ def _pz_decode_literals(block, prev_huff):
 
 
 def _pz_decode_block(block, out, frame_start, rep, state):
-    """state: dict mit prev_huff, prev_ll, prev_of, prev_ml (pro Frame)."""
+    """state: dict with prev_huff, prev_ll, prev_of, prev_ml (per frame)."""
     literals, consumed, huff_state = _pz_decode_literals(block, state.get("huff"))
     state["huff"] = huff_state
     seq = block[consumed:]
@@ -2340,7 +2361,7 @@ def _pz_decode_block(block, out, frame_start, rep, state):
     lit_pos = 0
     rep = list(rep)
     for i in range(nb_seq):
-        # Symbole aus aktuellem Zustand
+        # Symbols of the current state
         t_ll, _, tobj_ll = tables["ll"]
         t_ml, _, tobj_ml = tables["ml"]
         t_of, _, tobj_of = tables["of"]
@@ -2351,7 +2372,7 @@ def _pz_decode_block(block, out, frame_start, rep, state):
         of_val = (1 << of_sym) + rev.read(of_sym)
         ml_len = _PZ_ML_BASE[ml_sym] + rev.read(_PZ_ML_EXTRA[ml_sym])
         ll_len = _PZ_LL_BASE[ll_sym] + rev.read(_PZ_LL_EXTRA[ll_sym])
-        # Ausfuehren
+        # Execute
         out += literals[lit_pos:lit_pos + ll_len]
         lit_pos += ll_len
         if of_val > 3:
@@ -2366,42 +2387,43 @@ def _pz_decode_block(block, out, frame_start, rep, state):
         else:
             offset = rep[of_val - 1]
         if offset <= 0:
-            raise _PzError("ungueltiger Offset 0")
+            raise _PzError("invalid offset 0")
         start = len(out) - offset
         if start < frame_start:
-            raise _PzError("Offset vor Frame-Anfang")
+            raise _PzError("offset before the start of the frame")
         if offset >= ml_len:
             out += out[start:start + ml_len]
         else:
             pat = bytes(out[start:])
             q, r = divmod(ml_len, offset)
             out += pat * q + pat[:r]
-        # Repeat-Historie nach RFC 8878, 3.1.1.5: Update abhaengig vom
-        # Offset-CODE (nicht vom aufgeloesten Wert!). Nicht-Repeat-Codes
-        # (of_val > 3, oder of_val == 3 bei ll == 0) schieben die History;
-        # Repeat-Codes rotieren das gewaehlte Element an die Spitze.
+        # Repeat history after RFC 8878, 3.1.1.5: the update depends on the
+        # offset CODE, not on the resolved value. Codes that are no repeats
+        # (of_val > 3, or of_val == 3 with ll == 0) push the history; repeat
+        # codes move the chosen element to the front.
         if of_val > 3 or (of_val == 3 and ll_len == 0):
             rep[2] = rep[1]
             rep[1] = rep[0]
             rep[0] = offset
         elif ll_len == 0:
-            if of_val == 1:      # RO2 gewaehlt -> RO1/RO2 tauschen
+            if of_val == 1:      # RO2 chosen -> swap RO1/RO2
                 rep[1] = rep[0]
                 rep[0] = offset
-            else:                # of_val == 2: RO3 gewaehlt -> rotieren
+            else:                # of_val == 2: RO3 chosen -> rotate
                 rep[2] = rep[1]
                 rep[1] = rep[0]
                 rep[0] = offset
         else:
-            if of_val == 2:      # RO2 gewaehlt -> tauschen
+            if of_val == 2:      # RO2 chosen -> swap
                 rep[1] = rep[0]
                 rep[0] = offset
-            elif of_val == 3:    # RO3 gewaehlt -> rotieren
+            elif of_val == 3:    # RO3 chosen -> rotate
                 rep[2] = rep[1]
                 rep[1] = rep[0]
                 rep[0] = offset
-            # of_val == 1: RO1 gewaehlt -> unveraendert
-        # States updaten (LL, ML, OF) - nicht nach letzter Sequenz noetig
+            # of_val == 1: RO1 chosen -> unchanged
+            # Update the states (LL, ML, OF), not needed after the last
+            # sequence
         if i < nb_seq - 1:
             if tobj_ll[0] == "fse":
                 st_ll = t_ll[2][st_ll] + rev.read(t_ll[1][st_ll])
@@ -2413,89 +2435,100 @@ def _pz_decode_block(block, out, frame_start, rep, state):
     return rep
 
 
-def _pzstd_decompress(data):
-    """Komplette zstd-Frame(s) dekodieren (ohne Dictionary-Unterstuetzung)."""
-    out = bytearray()
-    pos = 0
-    n = len(data)
+def _zstd_frames(data):
+    """Walk all zstd frames without decoding them.
+
+    Returns [(checksum flag, [(type, position, size)], size limit)]. Raises
+    _PzError if the data ends early, which the fast decoders below do not
+    always report. "size limit" is an upper bound of the decoded size."""
+    frames = []
+    pos, n = 0, len(data)
+
+    def need(count):
+        if pos + count > n:
+            raise _PzError("the file is incomplete")
     while pos < n:
-        if pos + 4 > n:
-            raise _PzError("abgeschnittener Frame")
+        need(4)
         magic = struct.unpack_from("<I", data, pos)[0]
-        if 0x184D2A50 <= magic <= 0x184D2A5F:  # Skippable Frame
+        if 0x184D2A50 <= magic <= 0x184D2A5F:  # skippable frame
+            need(8)
             size = struct.unpack_from("<I", data, pos + 4)[0]
+            need(8 + size)
             pos += 8 + size
             continue
         if magic != 0xFD2FB528:
-            raise _PzError("kein zstd-Frame (Magic falsch)")
-        pos += 4
-        fh = data[pos]
-        pos += 1
-        fcs_flag = fh >> 6
+            raise _PzError("not a zstd frame")
+        need(6)
+        fh = data[pos + 4]
+        pos += 5
         single_seg = (fh >> 5) & 1
-        checksum = (fh >> 2) & 1
-        did_flag = fh & 3
-        did_size = (0, 1, 2, 4)[did_flag]
-        if fcs_flag == 0:
-            fcs_size = 1 if single_seg else 0
-        elif fcs_flag == 1:
-            fcs_size = 2
-        elif fcs_flag == 2:
-            fcs_size = 4
-        else:
-            fcs_size = 8
-        if not single_seg:
-            pos += 1  # Window Descriptor (Groesse hier nicht benoetigt)
-        if did_size:
-            did = int.from_bytes(data[pos:pos + did_size], "little")
-            if did != 0:
-                raise _PzError("Dictionary-zstd wird nicht unterstuetzt")
-            pos += did_size
+        did_size = (0, 1, 2, 4)[fh & 3]
+        fcs_size = (single_seg, 2, 4, 8)[fh >> 6]
+        pos += 0 if single_seg else 1  # window descriptor
+        need(did_size + fcs_size)
+        if any(data[pos:pos + did_size]):
+            raise _PzError("zstd dictionaries are not supported")
+        pos += did_size
+        content = int.from_bytes(data[pos:pos + fcs_size], "little")
+        if fcs_size == 2:
+            content += 256
         pos += fcs_size
+        blocks = []
+        last = 0
+        while not last:
+            need(3)
+            bh = int.from_bytes(data[pos:pos + 3], "little")
+            pos += 3
+            last, btype, bsize = bh & 1, (bh >> 1) & 3, bh >> 3
+            if btype == 3:
+                raise _PzError("reserved block type")
+            stored = 1 if btype == 1 else bsize
+            need(stored)
+            blocks.append((btype, pos, bsize))
+            pos += stored
+        checksum = (fh >> 2) & 1
+        if checksum:
+            need(4)
+            pos += 4
+        frames.append((checksum, blocks,
+                       content if fcs_size else len(blocks) * 131072))
+    return frames
+
+
+def _pzstd_decompress(data):
+    """Decode complete zstd frames (without dictionary support)."""
+    out = bytearray()
+    for _checksum, blocks, _limit in _zstd_frames(data):
         frame_start = len(out)
         rep = [1, 4, 8]
         state = {}
-        while True:
-            bh = int.from_bytes(data[pos:pos + 3], "little")
-            pos += 3
-            last = bh & 1
-            btype = (bh >> 1) & 3
-            bsize = bh >> 3
+        for btype, pos, bsize in blocks:
             if btype == 0:
                 out += data[pos:pos + bsize]
-                pos += bsize
             elif btype == 1:
-                out += bytes([data[pos]]) * bsize
-                pos += 1
-            elif btype == 2:
-                rep = _pz_decode_block(data[pos:pos + bsize], out,
-                                    frame_start, rep, state)
-                pos += bsize
+                out += data[pos:pos + 1] * bsize
             else:
-                raise _PzError("reserierter Blocktyp")
-            if last:
-                break
-        if checksum:
-            pos += 4
+                rep = _pz_decode_block(data[pos:pos + bsize], out,
+                                       frame_start, rep, state)
     return bytes(out)
 
 
 def _zstd_decompress_any(data):
-    """zstd-Dekomprimierung mit Fallback-Kette (schnell -> universell)."""
+    """Decompress zstd data with the first decoder that works."""
     # 1) Python >= 3.14: Stdlib compression.zstd
     try:
         from compression import zstd as _czstd
         return _czstd.decompress(data)
     except Exception:
         pass
-    # 2) pip-Paket 'zstandard' (falls installiert: am schnellsten)
+    # 2) pip package 'zstandard' (if installed: fastest)
     try:
         import zstandard as _zsmod
         rdr = _zsmod.ZstdDecompressor().stream_reader(io.BytesIO(data))
         return rdr.read()
     except Exception:
         pass
-    # 3) externes zstd-Programm auf dem System
+    # 3) external zstd program
     try:
         import shutil as _shutil
         import subprocess as _subprocess
@@ -2509,7 +2542,7 @@ def _zstd_decompress_any(data):
                 return p.stdout
     except Exception:
         pass
-    # 4) System-Bibliothek libzstd via ctypes (nur Ein-Frame-Streams)
+    # 4) system library libzstd through ctypes (single frame only)
     try:
         import ctypes
         import ctypes.util
@@ -2533,12 +2566,12 @@ def _zstd_decompress_any(data):
                         return dst.raw
     except Exception:
         pass
-    # 5) Eingebauter reiner Python-Dekoder (langsam, aber ueberall verfuegbar)
+    # 5) built-in pure Python decoder (slow, but always available)
     return _pzstd_decompress(data)
 
 
 def _magic_hint(data):
-    """Erkennt das Dateiformat an den ersten Bytes (fuer Fehlermeldungen)."""
+    """Recognize the file format by its first bytes (for error messages)."""
     if data[:4] == b"\x28\xb5\x2f\xfd":
         return "zstd"
     if data[:3] == b"\x1f\x8b\x08":
@@ -2548,10 +2581,10 @@ def _magic_hint(data):
     if data[:4] == b"PK\x03\x04":
         return "ZIP"
     if data[:7] == b"BLENDER" and len(data) > 9 and 48 <= data[7] <= 57:
-        return "BLENDER (neues Format ab Blender 5.0)"
+        return "BLENDER (format since Blender 5.0)"
     if data[:7] == b"BLENDER":
-        return "BLENDER-Header (Architektur-/Endian-Byte ungueltig)"
-    return "unbekannt"
+        return "BLENDER header with invalid architecture or byte order"
+    return "unknown"
 
 
 _DECOMPRESS_CACHE = {}
@@ -2574,41 +2607,56 @@ def decompress_blend(data):
     if _hit is not None:
         return _hit
     _out = _decompress_blend_uncached(data)
-    try:
-        if len(_DECOMPRESS_CACHE) >= 4:
-            _DECOMPRESS_CACHE.clear()
-        _DECOMPRESS_CACHE[_key] = _out
-    except Exception:
-        pass
+    if len(_DECOMPRESS_CACHE) >= 4:
+        _DECOMPRESS_CACHE.clear()
+    _DECOMPRESS_CACHE[_key] = _out
     return _out
 
 
+# Refuse files that unpack to more than this (default 8 GB)
+_MAX_UNPACKED = max(1, _env_int("BLEND2CODE_MAX_UNPACKED_MB", 8192)) * 1024 * 1024
+
+
+def _check_unpacked(size):
+    if size > _MAX_UNPACKED:
+        raise BlendExportError(
+            f"The file unpacks to more than {_MAX_UNPACKED // (1024 * 1024)} "
+            "MB. Raise BLEND2CODE_MAX_UNPACKED_MB if that is intended.")
+
+
 def _decompress_blend_uncached(data):
-    if data[:3] == b"\xef\xbb\xbf":  # UTF-8-BOM vor dem Header tolerieren
+    if data[:3] == b"\xef\xbb\xbf":  # accept a UTF-8 BOM before the header
         data = data[3:]
     if data[:7] == b"BLENDER":
         return data
     if data[:3] == b"\x1f\x8b\x08":
         try:
-            return gzip.decompress(data)
+            with gzip.GzipFile(fileobj=io.BytesIO(data)) as fh:
+                out = bytearray()
+                while chunk := fh.read(1 << 24):
+                    out += chunk
+                    _check_unpacked(len(out))
+        except BlendExportError:
+            raise
         except Exception as e:
-            raise BlendExportError(f"Gzip-Dekomprimierung fehlgeschlagen: {e}")
-    if data[:4] == b"\x28\xb5\x2f\xfd":  # zstd (Blender >= 4.x komprimiert)
+            raise BlendExportError(f"The gzip data could not be decompressed: {e}")
+        return bytes(out)
+    if data[:4] == b"\x28\xb5\x2f\xfd":  # zstd (since Blender 3.0)
         try:
+            _check_unpacked(sum(f[2] for f in _zstd_frames(data)))
             return _zstd_decompress_any(data)
         except BlendExportError:
             raise
         except Exception as e:
             raise BlendExportError(
-                "Die .blend ist zstd-komprimiert, konnte aber nicht dekodiert "
-                "werden (" + str(e) + "). Tipp: In Blender unkomprimiert "
-                "speichern (Voreinstellungen > Speichern > Komprimieren "
-                "ausschalten) oder 'pip install zstandard' installieren.")
+                f"The zstd data could not be decompressed: {e}. If the file "
+                "opens in Blender, save it there without compression "
+                "(File > Save As > Compress off).")
     _is_xz = data[:6] == b"\xfd7zXZ\x00"
     _is_lzma = _is_xz or (len(data) > 13 and data[0] <= 224
                           and 4096 <= int.from_bytes(data[1:5], "little") < 2 ** 31)
     if _is_lzma:
-        # xz/LZMA: alte Blender-Versionen (ca. 2.6x-4.1) komprimierten damit
+        # xz/LZMA: not written by Blender, but accepted
         try:
             import lzma
             out = lzma.decompress(data)
@@ -2617,16 +2665,15 @@ def _decompress_blend_uncached(data):
         except Exception as e:
             if _is_xz:
                 raise BlendExportError(
-                    f"LZMA-Dekomprimierung fehlgeschlagen: {e}")
+                    f"The LZMA data could not be decompressed: {e}")
     raise BlendExportError(
-        "Keine gueltige .blend-Datei (falsches Format / kein BLENDER-Header). "
-        f"Erkanntes Format: {_magic_hint(data)}; erste Bytes: {data[:16]!r}. "
-        "Bitte die Original-.blend direkt aus Blender hochladen "
-        "(nicht umbenannt oder durch andere Tools umgepackt).")
+        "This is not a .blend file (no BLENDER header). "
+        f"Detected format: {_magic_hint(data)}; first bytes: {data[:16]!r}. "
+        "Please use the original file as saved by Blender.")
 
 
 # ----------------------------------------------------------------------
-# Enums / Mappings (empirisch gegen Blender 4.5 geprueft)
+# Enums / mappings (checked with Blender 4.5)
 # ----------------------------------------------------------------------
 
 OBJ_TYPE_MAP = {
@@ -2643,11 +2690,21 @@ DATA_CLASS_TO_BPY = {
 }
 LAMP_TYPE_MAP = {0: "POINT", 1: "SUN", 2: "SPOT", 4: "AREA"}
 CAMERA_TYPE_MAP = {0: "PERSP", 1: "ORTHO", 2: "PANO"}
-DRIVER_TYPE_MAP = {0: "AVERAGE", 1: "SCRIPTED", 2: "SUM"}
-DRIVER_VAR_TYPE_MAP = {0: "SINGLE_PROP", 1: "TRANSFORM", 2: "ROTATION_DIFF", 3: "LOC_DIFF"}
-INTERP_MAP = {0: "CONSTANT", 1: "LINEAR", 2: "BEZIER"}
-HANDLE_MAP = {0: "FREE", 1: "AUTO", 2: "VECTOR", 3: "ALIGNED"}
-SPLINE_TYPE_MAP = {0: "POLY", 1: "BEZIER", 2: "BSPLINE", 3: "NURBS", 4: "CARDINAL"}
+DRIVER_TYPE_MAP = {0: "AVERAGE", 1: "SCRIPTED", 2: "SUM", 3: "MIN", 4: "MAX"}
+DRIVER_VAR_TYPE_MAP = {0: "SINGLE_PROP", 1: "ROTATION_DIFF", 2: "LOC_DIFF",
+                       3: "TRANSFORMS", 4: "CONTEXT_PROP"}
+DRIVER_CHANNEL_MAP = ("LOC_X", "LOC_Y", "LOC_Z", "ROT_X", "ROT_Y", "ROT_Z",
+                      "SCALE_X", "SCALE_Y", "SCALE_Z", "SCALE_AVG", "ROT_W")
+DRIVER_ROTATION_MAP = ("AUTO", "XYZ", "XZY", "YXZ", "YZX", "ZXY", "ZYX",
+                       "QUATERNION", "SWING_TWIST_X", "SWING_TWIST_Y",
+                       "SWING_TWIST_Z")
+INTERP_MAP = {0: "CONSTANT", 1: "LINEAR", 2: "BEZIER", 3: "BACK", 4: "BOUNCE",
+              5: "CIRC", 6: "CUBIC", 7: "ELASTIC", 8: "EXPO", 9: "QUAD",
+              10: "QUART", 11: "QUINT", 12: "SINE"}
+EASING_MAP = {0: "AUTO", 1: "EASE_IN", 2: "EASE_OUT", 3: "EASE_IN_OUT"}
+HANDLE_MAP = {0: "FREE", 1: "AUTO", 2: "VECTOR", 3: "ALIGNED",
+              4: "AUTO_CLAMPED", 5: "ALIGNED"}
+SPLINE_TYPE_MAP = {0: "POLY", 1: "BEZIER", 2: "BSPLINE", 3: "CARDINAL", 4: "NURBS"}
 
 MODIFIER_EXCEPTIONS = {
     "SubsurfModifierData": "SUBSURF",
@@ -2657,12 +2714,12 @@ MODIFIER_EXCEPTIONS = {
     "LaplacianDeformModifierData": "LAPLACIANDEFORM",
 }
 
-# Modifier-Typen, die es in modernen Blender-Versionen nicht mehr gibt
-# (die Erzeugung wuerde dort mit einer Exception abbrechen -> nur Kommentar)
+# Modifier types that newer Blender versions no longer have (creating them
+# would fail there, so only a comment is written)
 MODIFIER_SKIP_TYPES = {"SMOKE", "FLUIDSIM", "NURBS_PATH"}
 
-RB_SHAPE_MAP = {0: "BOX", 1: "SPHERE", 2: "CAPSULE", 4: "CONE",
-                5: "CONVEX_HULL", 6: "MESH"}
+RB_SHAPE_MAP = {0: "BOX", 1: "SPHERE", 2: "CAPSULE", 3: "CYLINDER", 4: "CONE",
+                5: "CONVEX_HULL", 6: "MESH", 7: "COMPOUND"}
 PARTICLE_RENDER_MAP = {0: "NONE", 1: "HALO", 5: "LINE", 6: "PATH",
                        7: "OBJECT", 8: "COLLECTION"}
 SOFT_COLLISION_MAP = {0: "MANUAL", 1: "AVERAGE", 2: "MINIMAL",
@@ -2705,8 +2762,2840 @@ CONSTRAINT_TYPE_MAP = {
     "bLockTrackConstraint": "LOCKED_TRACK",
 }
 
+# ----------------------------------------------------------------------
+# Stored field (DNA) <-> Python property (RNA)
+#
+# Entry: (python_attribute, stored_path, kind, argument, default)
+#   stored_path  "a.b", "a.0" (array item), "r+g+b" (joined), "x|y" (first
+#                one that exists)
+#   kind         v value, S scaled, O offset, s string, r data-block,
+#                b flag bit (mask, inverted), B flag bits as a bool array,
+#                e enum (mask, {stored: identifier}), E enum set
+#   default      left out of the generated script when equal; None = always
+#                written
+# "<GROUP>/*" holds entries shared by the group; specific ones win.
+# ----------------------------------------------------------------------
+
+# BEGIN GENERATED FIELD MAPS
+# Measured with tools/generate_field_maps.py on Blender 5.0.1, 4.5.18 LTS, 4.2.23 LTS. Do not edit by hand.
+DNA_CLASS_TYPES = {
+    'ArmatureModifierData': 'MOD/ARMATURE',
+    'ArrayModifierData': 'MOD/ARRAY',
+    'BevelModifierData': 'MOD/BEVEL',
+    'BooleanModifierData': 'MOD/BOOLEAN',
+    'BuildModifierData': 'MOD/BUILD',
+    'CastModifierData': 'MOD/CAST',
+    'CorrectiveSmoothModifierData': 'MOD/CORRECTIVE_SMOOTH',
+    'CurveModifierData': 'MOD/CURVE',
+    'DataTransferModifierData': 'MOD/DATA_TRANSFER',
+    'DecimateModifierData': 'MOD/DECIMATE',
+    'DisplaceModifierData': 'MOD/DISPLACE',
+    'EdgeSplitModifierData': 'MOD/EDGE_SPLIT',
+    'ExplodeModifierData': 'MOD/EXPLODE',
+    'HookModifierData': 'MOD/HOOK',
+    'LaplacianDeformModifierData': 'MOD/LAPLACIANDEFORM',
+    'LaplacianSmoothModifierData': 'MOD/LAPLACIANSMOOTH',
+    'LatticeModifierData': 'MOD/LATTICE',
+    'MaskModifierData': 'MOD/MASK',
+    'MeshCacheModifierData': 'MOD/MESH_CACHE',
+    'MeshDeformModifierData': 'MOD/MESH_DEFORM',
+    'MeshSeqCacheModifierData': 'MOD/MESH_SEQUENCE_CACHE',
+    'MirrorModifierData': 'MOD/MIRROR',
+    'MultiresModifierData': 'MOD/MULTIRES',
+    'NormalEditModifierData': 'MOD/NORMAL_EDIT',
+    'OceanModifierData': 'MOD/OCEAN',
+    'ParticleInstanceModifierData': 'MOD/PARTICLE_INSTANCE',
+    'RemeshModifierData': 'MOD/REMESH',
+    'ScrewModifierData': 'MOD/SCREW',
+    'ShrinkwrapModifierData': 'MOD/SHRINKWRAP',
+    'SimpleDeformModifierData': 'MOD/SIMPLE_DEFORM',
+    'SkinModifierData': 'MOD/SKIN',
+    'SmoothModifierData': 'MOD/SMOOTH',
+    'SolidifyModifierData': 'MOD/SOLIDIFY',
+    'SubsurfModifierData': 'MOD/SUBSURF',
+    'SurfaceDeformModifierData': 'MOD/SURFACE_DEFORM',
+    'TriangulateModifierData': 'MOD/TRIANGULATE',
+    'UVProjectModifierData': 'MOD/UV_PROJECT',
+    'UVWarpModifierData': 'MOD/UV_WARP',
+    'VolumeToMeshModifierData': 'MOD/VOLUME_TO_MESH',
+    'WarpModifierData': 'MOD/WARP',
+    'WaveModifierData': 'MOD/WAVE',
+    'WeightVGEditModifierData': 'MOD/VERTEX_WEIGHT_EDIT',
+    'WeightVGMixModifierData': 'MOD/VERTEX_WEIGHT_MIX',
+    'WeightVGProximityModifierData': 'MOD/VERTEX_WEIGHT_PROXIMITY',
+    'WeightedNormalModifierData': 'MOD/WEIGHTED_NORMAL',
+    'WeldModifierData': 'MOD/WELD',
+    'WireframeModifierData': 'MOD/WIREFRAME',
+    'bActionConstraint': 'CON/ACTION',
+    'bArmatureConstraint': 'CON/ARMATURE',
+    'bCameraSolverConstraint': 'CON/CAMERA_SOLVER',
+    'bChildOfConstraint': 'CON/CHILD_OF',
+    'bClampToConstraint': 'CON/CLAMP_TO',
+    'bDampTrackConstraint': 'CON/DAMPED_TRACK',
+    'bDistLimitConstraint': 'CON/LIMIT_DISTANCE',
+    'bFollowPathConstraint': 'CON/FOLLOW_PATH',
+    'bFollowTrackConstraint': 'CON/FOLLOW_TRACK',
+    'bGeometryAttributeConstraint': 'CON/GEOMETRY_ATTRIBUTE',
+    'bKinematicConstraint': 'CON/IK',
+    'bLocLimitConstraint': 'CON/LIMIT_LOCATION',
+    'bLocateLikeConstraint': 'CON/COPY_LOCATION',
+    'bLockTrackConstraint': 'CON/LOCKED_TRACK',
+    'bMinMaxConstraint': 'CON/FLOOR',
+    'bObjectSolverConstraint': 'CON/OBJECT_SOLVER',
+    'bPivotConstraint': 'CON/PIVOT',
+    'bRotLimitConstraint': 'CON/LIMIT_ROTATION',
+    'bRotateLikeConstraint': 'CON/COPY_ROTATION',
+    'bSameVolumeConstraint': 'CON/MAINTAIN_VOLUME',
+    'bShrinkwrapConstraint': 'CON/SHRINKWRAP',
+    'bSizeLikeConstraint': 'CON/COPY_SCALE',
+    'bSizeLimitConstraint': 'CON/LIMIT_SCALE',
+    'bSplineIKConstraint': 'CON/SPLINE_IK',
+    'bStretchToConstraint': 'CON/STRETCH_TO',
+    'bTrackToConstraint': 'CON/TRACK_TO',
+    'bTransLikeConstraint': 'CON/COPY_TRANSFORMS',
+    'bTransformCacheConstraint': 'CON/TRANSFORM_CACHE',
+    'bTransformConstraint': 'CON/TRANSFORM',
+}
+KNOWN_NODE_TYPES = set("""
+FunctionNodeAlignEulerToVector FunctionNodeAlignRotationToVector
+FunctionNodeAxesToRotation FunctionNodeAxisAngleToRotation FunctionNodeBitMath
+FunctionNodeBooleanMath FunctionNodeCombineColor FunctionNodeCombineMatrix
+FunctionNodeCombineTransform FunctionNodeCompare FunctionNodeEulerToRotation
+FunctionNodeFindInString FunctionNodeFloatToInt FunctionNodeFormatString
+FunctionNodeHashValue FunctionNodeInputBool FunctionNodeInputColor
+FunctionNodeInputInt FunctionNodeInputRotation
+FunctionNodeInputSpecialCharacters FunctionNodeInputString
+FunctionNodeInputVector FunctionNodeIntegerMath FunctionNodeInvertMatrix
+FunctionNodeInvertRotation FunctionNodeMatchString
+FunctionNodeMatrixDeterminant FunctionNodeMatrixMultiply
+FunctionNodeProjectPoint FunctionNodeQuaternionToRotation
+FunctionNodeRandomValue FunctionNodeReplaceString FunctionNodeRotateEuler
+FunctionNodeRotateRotation FunctionNodeRotateVector
+FunctionNodeRotationToAxisAngle FunctionNodeRotationToEuler
+FunctionNodeRotationToQuaternion FunctionNodeSeparateColor
+FunctionNodeSeparateMatrix FunctionNodeSeparateTransform
+FunctionNodeSliceString FunctionNodeStringLength FunctionNodeStringToValue
+FunctionNodeTransformDirection FunctionNodeTransformPoint
+FunctionNodeTransposeMatrix FunctionNodeValueToString
+GeometryNodeAccumulateField GeometryNodeAttributeDomainSize
+GeometryNodeAttributeStatistic GeometryNodeBake GeometryNodeBlurAttribute
+GeometryNodeBoundBox GeometryNodeCameraInfo GeometryNodeCaptureAttribute
+GeometryNodeClosureInput GeometryNodeClosureOutput GeometryNodeCollectionInfo
+GeometryNodeCombineBundle GeometryNodeConvexHull GeometryNodeCornersOfEdge
+GeometryNodeCornersOfFace GeometryNodeCornersOfVertex GeometryNodeCurveArc
+GeometryNodeCurveEndpointSelection GeometryNodeCurveHandleTypeSelection
+GeometryNodeCurveLength GeometryNodeCurveOfPoint
+GeometryNodeCurvePrimitiveBezierSegment GeometryNodeCurvePrimitiveCircle
+GeometryNodeCurvePrimitiveLine GeometryNodeCurvePrimitiveQuadrilateral
+GeometryNodeCurveQuadraticBezier GeometryNodeCurveSetHandles
+GeometryNodeCurveSpiral GeometryNodeCurveSplineType GeometryNodeCurveStar
+GeometryNodeCurveToMesh GeometryNodeCurveToPoints
+GeometryNodeCurvesToGreasePencil GeometryNodeDeformCurvesOnSurface
+GeometryNodeDeleteGeometry GeometryNodeDistributePointsInGrid
+GeometryNodeDistributePointsInVolume GeometryNodeDistributePointsOnFaces
+GeometryNodeDualMesh GeometryNodeDuplicateElements
+GeometryNodeEdgePathsToCurves GeometryNodeEdgePathsToSelection
+GeometryNodeEdgesOfCorner GeometryNodeEdgesOfVertex
+GeometryNodeEdgesToFaceGroups GeometryNodeEvaluateClosure
+GeometryNodeExtrudeMesh GeometryNodeFaceOfCorner GeometryNodeFieldAtIndex
+GeometryNodeFieldAverage GeometryNodeFieldMinAndMax GeometryNodeFieldOnDomain
+GeometryNodeFieldToGrid GeometryNodeFieldVariance GeometryNodeFillCurve
+GeometryNodeFilletCurve GeometryNodeFlipFaces
+GeometryNodeForeachGeometryElementInput
+GeometryNodeForeachGeometryElementOutput GeometryNodeGeometryToInstance
+GeometryNodeGetNamedGrid GeometryNodeGizmoDial GeometryNodeGizmoLinear
+GeometryNodeGizmoTransform GeometryNodeGreasePencilToCurves
+GeometryNodeGridAdvect GeometryNodeGridCurl GeometryNodeGridDivergence
+GeometryNodeGridGradient GeometryNodeGridInfo GeometryNodeGridLaplacian
+GeometryNodeGridPrune GeometryNodeGridToMesh GeometryNodeGridVoxelize
+GeometryNodeGroup GeometryNodeImageInfo GeometryNodeImageTexture
+GeometryNodeImportCSV GeometryNodeImportOBJ GeometryNodeImportPLY
+GeometryNodeImportSTL GeometryNodeImportText GeometryNodeImportVDB
+GeometryNodeIndexOfNearest GeometryNodeIndexSwitch
+GeometryNodeInputActiveCamera GeometryNodeInputCollection
+GeometryNodeInputCurveHandlePositions GeometryNodeInputCurveTilt
+GeometryNodeInputEdgeSmooth GeometryNodeInputID GeometryNodeInputImage
+GeometryNodeInputIndex GeometryNodeInputInstanceBounds
+GeometryNodeInputInstanceRotation GeometryNodeInputInstanceScale
+GeometryNodeInputMaterial GeometryNodeInputMaterialIndex
+GeometryNodeInputMeshEdgeAngle GeometryNodeInputMeshEdgeNeighbors
+GeometryNodeInputMeshEdgeVertices GeometryNodeInputMeshFaceArea
+GeometryNodeInputMeshFaceIsPlanar GeometryNodeInputMeshFaceNeighbors
+GeometryNodeInputMeshIsland GeometryNodeInputMeshVertexNeighbors
+GeometryNodeInputNamedAttribute GeometryNodeInputNamedLayerSelection
+GeometryNodeInputNormal GeometryNodeInputObject GeometryNodeInputPosition
+GeometryNodeInputRadius GeometryNodeInputSceneTime
+GeometryNodeInputShadeSmooth GeometryNodeInputShortestEdgePaths
+GeometryNodeInputSplineCyclic GeometryNodeInputSplineResolution
+GeometryNodeInputTangent GeometryNodeInputVoxelIndex
+GeometryNodeInstanceOnPoints GeometryNodeInstanceTransform
+GeometryNodeInstancesToPoints GeometryNodeInterpolateCurves
+GeometryNodeIsViewport GeometryNodeJoinGeometry GeometryNodeList
+GeometryNodeListGetItem GeometryNodeListLength GeometryNodeMaterialSelection
+GeometryNodeMenuSwitch GeometryNodeMergeByDistance GeometryNodeMergeLayers
+GeometryNodeMeshBoolean GeometryNodeMeshCircle GeometryNodeMeshCone
+GeometryNodeMeshCube GeometryNodeMeshCylinder
+GeometryNodeMeshFaceSetBoundaries GeometryNodeMeshGrid
+GeometryNodeMeshIcoSphere GeometryNodeMeshLine GeometryNodeMeshToCurve
+GeometryNodeMeshToDensityGrid GeometryNodeMeshToPoints
+GeometryNodeMeshToSDFGrid GeometryNodeMeshToVolume GeometryNodeMeshUVSphere
+GeometryNodeObjectInfo GeometryNodeOffsetCornerInFace
+GeometryNodeOffsetPointInCurve GeometryNodePoints GeometryNodePointsOfCurve
+GeometryNodePointsToCurves GeometryNodePointsToSDFGrid
+GeometryNodePointsToVertices GeometryNodePointsToVolume GeometryNodeProximity
+GeometryNodeRaycast GeometryNodeRealizeInstances GeometryNodeRemoveAttribute
+GeometryNodeRepeatInput GeometryNodeRepeatOutput GeometryNodeReplaceMaterial
+GeometryNodeResampleCurve GeometryNodeReverseCurve GeometryNodeRotateInstances
+GeometryNodeSDFGridBoolean GeometryNodeSDFGridFillet
+GeometryNodeSDFGridLaplacian GeometryNodeSDFGridMean
+GeometryNodeSDFGridMeanCurvature GeometryNodeSDFGridMedian
+GeometryNodeSDFGridOffset GeometryNodeSampleCurve GeometryNodeSampleGrid
+GeometryNodeSampleGridIndex GeometryNodeSampleIndex GeometryNodeSampleNearest
+GeometryNodeSampleNearestSurface GeometryNodeSampleUVSurface
+GeometryNodeScaleElements GeometryNodeScaleInstances GeometryNodeSelfObject
+GeometryNodeSeparateBundle GeometryNodeSeparateComponents
+GeometryNodeSeparateGeometry GeometryNodeSetCurveHandlePositions
+GeometryNodeSetCurveNormal GeometryNodeSetCurveRadius GeometryNodeSetCurveTilt
+GeometryNodeSetGeometryName GeometryNodeSetGreasePencilColor
+GeometryNodeSetGreasePencilDepth GeometryNodeSetGreasePencilSoftness
+GeometryNodeSetGridBackground GeometryNodeSetGridTransform GeometryNodeSetID
+GeometryNodeSetInstanceTransform GeometryNodeSetMaterial
+GeometryNodeSetMaterialIndex GeometryNodeSetMeshNormal
+GeometryNodeSetPointRadius GeometryNodeSetPosition GeometryNodeSetShadeSmooth
+GeometryNodeSetSplineCyclic GeometryNodeSetSplineResolution
+GeometryNodeSimulationInput GeometryNodeSimulationOutput
+GeometryNodeSortElements GeometryNodeSplineLength GeometryNodeSplineParameter
+GeometryNodeSplitEdges GeometryNodeSplitToInstances
+GeometryNodeStoreNamedAttribute GeometryNodeStoreNamedGrid
+GeometryNodeStringJoin GeometryNodeStringToCurves GeometryNodeSubdivideCurve
+GeometryNodeSubdivideMesh GeometryNodeSubdivisionSurface GeometryNodeSwitch
+GeometryNodeTool3DCursor GeometryNodeToolActiveElement GeometryNodeToolFaceSet
+GeometryNodeToolMousePosition GeometryNodeToolSelection
+GeometryNodeToolSetFaceSet GeometryNodeToolSetSelection GeometryNodeTransform
+GeometryNodeTranslateInstances GeometryNodeTriangulate GeometryNodeTrimCurve
+GeometryNodeUVPackIslands GeometryNodeUVTangent GeometryNodeUVUnwrap
+GeometryNodeVertexOfCorner GeometryNodeViewer GeometryNodeViewportTransform
+GeometryNodeVolumeCube GeometryNodeVolumeToMesh GeometryNodeWarning
+ShaderNodeAddShader ShaderNodeAmbientOcclusion ShaderNodeAttribute
+ShaderNodeBackground ShaderNodeBevel ShaderNodeBlackbody
+ShaderNodeBrightContrast ShaderNodeBsdfAnisotropic ShaderNodeBsdfDiffuse
+ShaderNodeBsdfGlass ShaderNodeBsdfHair ShaderNodeBsdfHairPrincipled
+ShaderNodeBsdfMetallic ShaderNodeBsdfPrincipled ShaderNodeBsdfRayPortal
+ShaderNodeBsdfRefraction ShaderNodeBsdfSheen ShaderNodeBsdfToon
+ShaderNodeBsdfTranslucent ShaderNodeBsdfTransparent ShaderNodeBump
+ShaderNodeCameraData ShaderNodeClamp ShaderNodeCombineColor
+ShaderNodeCombineHSV ShaderNodeCombineRGB ShaderNodeCombineXYZ
+ShaderNodeDisplacement ShaderNodeEeveeSpecular ShaderNodeEmission
+ShaderNodeFloatCurve ShaderNodeFresnel ShaderNodeGamma ShaderNodeGroup
+ShaderNodeHairInfo ShaderNodeHoldout ShaderNodeHueSaturation ShaderNodeInvert
+ShaderNodeLayerWeight ShaderNodeLightFalloff ShaderNodeLightPath
+ShaderNodeMapRange ShaderNodeMapping ShaderNodeMath ShaderNodeMix
+ShaderNodeMixRGB ShaderNodeMixShader ShaderNodeNewGeometry ShaderNodeNormal
+ShaderNodeNormalMap ShaderNodeObjectInfo ShaderNodeOutputAOV
+ShaderNodeOutputLight ShaderNodeOutputLineStyle ShaderNodeOutputMaterial
+ShaderNodeOutputWorld ShaderNodeParticleInfo ShaderNodePointInfo ShaderNodeRGB
+ShaderNodeRGBCurve ShaderNodeRGBToBW ShaderNodeRadialTiling ShaderNodeScript
+ShaderNodeSeparateColor ShaderNodeSeparateHSV ShaderNodeSeparateRGB
+ShaderNodeSeparateXYZ ShaderNodeShaderToRGB ShaderNodeSqueeze
+ShaderNodeSubsurfaceScattering ShaderNodeTangent ShaderNodeTexBrick
+ShaderNodeTexChecker ShaderNodeTexCoord ShaderNodeTexEnvironment
+ShaderNodeTexGabor ShaderNodeTexGradient ShaderNodeTexIES ShaderNodeTexImage
+ShaderNodeTexMagic ShaderNodeTexNoise ShaderNodeTexPointDensity
+ShaderNodeTexSky ShaderNodeTexVoronoi ShaderNodeTexWave
+ShaderNodeTexWhiteNoise ShaderNodeUVAlongStroke ShaderNodeUVMap
+ShaderNodeValToRGB ShaderNodeValue ShaderNodeVectorCurve
+ShaderNodeVectorDisplacement ShaderNodeVectorMath ShaderNodeVectorRotate
+ShaderNodeVectorTransform ShaderNodeVertexColor ShaderNodeVolumeAbsorption
+ShaderNodeVolumeCoefficients ShaderNodeVolumeInfo ShaderNodeVolumePrincipled
+ShaderNodeVolumeScatter ShaderNodeWavelength ShaderNodeWireframe
+""".split())
+FIELD_MAPS = {
+    'CAMERA': (
+        ('sensor_fit', 'sensor_fit', 'e', (0, {0: 'AUTO', 1: 'HORIZONTAL', 2: 'VERTICAL'}), 'AUTO'),
+        ('passepartout_alpha', 'passepartalpha', 'v', None, 0.5),
+        ('clip_start', 'clipsta', 'v', None, 0.1),
+        ('clip_end', 'clipend', 'v', None, 1000.0),
+        ('lens', 'lens', 'v', None, 50.0),
+        ('sensor_width', 'sensor_x', 'v', None, 36.0),
+        ('sensor_height', 'sensor_y', 'v', None, 24.0),
+        ('ortho_scale', 'ortho_scale', 'v', None, 6.0),
+        ('display_size', 'drawsize', 'v', None, 1.0),
+        ('shift_x', 'shiftx', 'v', None, 0.0),
+        ('shift_y', 'shifty', 'v', None, 0.0),
+        ('show_limits', 'flag', 'b', (1, False), False),
+        ('show_mist', 'flag', 'b', (2, False), False),
+        ('show_passepartout', 'flag', 'b', (4, False), True),
+        ('show_safe_areas', 'flag', 'b', (8, False), False),
+        ('show_safe_center', 'flag', 'b', (512, False), False),
+        ('show_name', 'flag', 'b', (16, False), False),
+        ('show_sensor', 'flag', 'b', (256, False), False),
+        ('show_background_images', 'flag', 'b', (1024, False), False),
+        ('composition_guide_color', 'composition_guide_color', 'v', None, (0.5, 0.5, 0.5, 1.0)),
+        ('show_composition_center', 'dtx', 'b', (1, False), False),
+        ('show_composition_center_diagonal', 'dtx', 'b', (2, False), False),
+        ('show_composition_thirds', 'dtx', 'b', (4, False), False),
+        ('show_composition_golden', 'dtx', 'b', (8, False), False),
+        ('show_composition_golden_tria_a', 'dtx', 'b', (16, False), False),
+        ('show_composition_golden_tria_b', 'dtx', 'b', (32, False), False),
+        ('show_composition_harmony_tri_a', 'dtx', 'b', (64, False), False),
+        ('show_composition_harmony_tri_b', 'dtx', 'b', (128, False), False),
+        ('panorama_type', 'panorama_type', 'e', (0, {0: 'EQUIRECTANGULAR', 1: 'FISHEYE_EQUIDISTANT', 2: 'FISHEYE_EQUISOLID', 3: 'MIRRORBALL', 4: 'FISHEYE_LENS_POLYNOMIAL', 5: 'EQUIANGULAR_CUBEMAP_FACE', 6: 'CENTRAL_CYLINDRICAL'}), 'FISHEYE_EQUISOLID'),
+        ('fisheye_fov', 'fisheye_fov', 'v', None, 3.141593),
+        ('fisheye_lens', 'fisheye_lens', 'v', None, 10.5),
+        ('latitude_min', 'latitude_min', 'v', None, -1.570796),
+        ('latitude_max', 'latitude_max', 'v', None, 1.570796),
+        ('longitude_min', 'longitude_min', 'v', None, -3.141593),
+        ('longitude_max', 'longitude_max', 'v', None, 3.141593),
+        ('fisheye_polynomial_k0', 'fisheye_polynomial_k0', 'v', None, -1.173514e-05),
+        ('fisheye_polynomial_k1', 'fisheye_polynomial_k1', 'v', None, -0.01998874),
+        ('fisheye_polynomial_k2', 'fisheye_polynomial_k2', 'v', None, -3.352532e-06),
+        ('fisheye_polynomial_k3', 'fisheye_polynomial_k3', 'v', None, 3.099275e-06),
+        ('fisheye_polynomial_k4', 'fisheye_polynomial_k4', 'v', None, -2.606465e-08),
+        ('central_cylindrical_range_u_min', 'central_cylindrical_range_u_min', 'v', None, -3.141593),
+        ('central_cylindrical_range_u_max', 'central_cylindrical_range_u_max', 'v', None, 3.141593),
+        ('central_cylindrical_range_v_min', 'central_cylindrical_range_v_min', 'v', None, -1.0),
+        ('central_cylindrical_range_v_max', 'central_cylindrical_range_v_max', 'v', None, 1.0),
+        ('central_cylindrical_radius', 'central_cylindrical_radius', 'v', None, 1.0),
+        ('custom_shader', 'custom_shader', 'r', None, None),
+        ('custom_mode', 'custom_mode', 'e', (0, {0: 'INTERNAL', 1: 'EXTERNAL'}), 'INTERNAL'),
+        ('custom_bytecode', 'custom_bytecode', 's', None, ''),
+        ('custom_bytecode_hash', 'custom_bytecode_hash', 's', None, ''),
+        ('dof.use_dof', 'dof.flag', 'b', (1, False), False),
+        ('dof.focus_object', 'dof.focus_object', 'r', None, None),
+        ('dof.focus_subtarget', 'dof.focus_subtarget', 's', None, ''),
+        ('dof.focus_distance', 'dof.focus_distance', 'v', None, 10.0),
+        ('dof.aperture_fstop', 'dof.aperture_fstop', 'v', None, 2.8),
+        ('dof.aperture_blades', 'dof.aperture_blades', 'v', None, 0),
+        ('dof.aperture_rotation', 'dof.aperture_rotation', 'v', None, 0.0),
+        ('dof.aperture_ratio', 'dof.aperture_ratio', 'v', None, 1.0),
+        ('lens_unit', 'flag', 'e', (32, {0: 'MILLIMETERS', 32: 'FOV'}), 'MILLIMETERS'),
+    ),
+    'CON/*': (
+        ('owner_space', 'ownspace', 'e', (0, {0: 'WORLD', 1: 'LOCAL', 2: 'POSE', 3: 'LOCAL_WITH_PARENT', 4: 'LOCAL_OWNER_ORIENT', 5: 'CUSTOM'}), 'WORLD'),
+        ('target_space', 'tarspace', 'e', (0, {0: 'WORLD', 1: 'LOCAL', 2: 'POSE', 3: 'LOCAL_WITH_PARENT', 4: 'LOCAL_OWNER_ORIENT', 5: 'CUSTOM'}), 'WORLD'),
+        ('space_object', 'space_object', 'r', None, None),
+        ('space_subtarget', 'space_subtarget', 's', None, ''),
+        ('mute', 'flag', 'b', (512, False), False),
+        ('influence', 'enforce', 'v', None, 1.0),
+    ),
+    'CON/ACTION': (
+        ('target', 'data.tar', 'r', None, None),
+        ('subtarget', 'data.subtarget', 's', None, ''),
+        ('mix_mode', 'data.mix_mode', 'e', (0, {0: 'AFTER_FULL', 1: 'AFTER', 2: 'BEFORE', 3: 'BEFORE_FULL', 4: 'AFTER_SPLIT', 5: 'BEFORE_SPLIT', 6: 'REPLACE'}), 'AFTER'),
+        ('transform_channel', 'data.type', 'e', (0, {0: 'ROTATION_X', 1: 'ROTATION_Y', 2: 'ROTATION_Z', 10: 'SCALE_X', 11: 'SCALE_Y', 12: 'SCALE_Z', 20: 'LOCATION_X', 21: 'LOCATION_Y', 22: 'LOCATION_Z'}), 'LOCATION_X'),
+        ('last_slot_identifier', 'data.action_slot_name', 's', None, ''),
+        ('use_bone_object_action', 'data.flag', 'b', (1, False), False),
+        ('frame_start', 'data.start', 'v', None, 0),
+        ('frame_end', 'data.end', 'v', None, 0),
+        ('max', 'data.max', 'v', None, 0.0),
+        ('min', 'data.min', 'v', None, 0.0),
+        ('eval_time', 'data.eval_time', 'v', None, 0.0),
+        ('use_eval_time', 'data.flag', 'b', (2, False), False),
+    ),
+    'CON/ARMATURE': (
+        ('use_deform_preserve_volume', 'data.flag', 'b', (1, False), False),
+        ('use_bone_envelopes', 'data.flag', 'b', (2, False), False),
+        ('use_current_location', 'data.flag', 'b', (4, False), False),
+    ),
+    'CON/CAMERA_SOLVER': (
+        ('use_active_clip', 'data.flag', 'b', (1, False), None),
+    ),
+    'CON/CHILD_OF': (
+        ('target', 'data.tar', 'r', None, None),
+        ('subtarget', 'data.subtarget', 's', None, ''),
+        ('use_location_x', 'data.flag', 'b', (1, False), True),
+        ('use_location_y', 'data.flag', 'b', (2, False), True),
+        ('use_location_z', 'data.flag', 'b', (4, False), True),
+        ('use_rotation_x', 'data.flag', 'b', (8, False), True),
+        ('use_rotation_y', 'data.flag', 'b', (16, False), True),
+        ('use_rotation_z', 'data.flag', 'b', (32, False), True),
+        ('use_scale_x', 'data.flag', 'b', (64, False), True),
+        ('use_scale_y', 'data.flag', 'b', (128, False), True),
+        ('use_scale_z', 'data.flag', 'b', (256, False), True),
+    ),
+    'CON/CLAMP_TO': (
+        ('target', 'data.tar', 'r', None, None),
+        ('main_axis', 'data.flag', 'e', (0, {0: 'CLAMPTO_AUTO', 1: 'CLAMPTO_X', 2: 'CLAMPTO_Y', 3: 'CLAMPTO_Z'}), 'CLAMPTO_AUTO'),
+        ('use_cyclic', 'data.flag2', 'b', (1, False), False),
+    ),
+    'CON/COPY_LOCATION': (
+        ('head_tail', 'headtail', 'v', None, 0.0),
+        ('use_bbone_shape', 'flag', 'b', (1024, False), False),
+        ('target', 'data.tar', 'r', None, None),
+        ('subtarget', 'data.subtarget', 's', None, ''),
+        ('use_x', 'data.flag', 'b', (1, False), True),
+        ('use_y', 'data.flag', 'b', (2, False), True),
+        ('use_z', 'data.flag', 'b', (4, False), True),
+        ('invert_x', 'data.flag', 'b', (16, False), False),
+        ('invert_y', 'data.flag', 'b', (32, False), False),
+        ('invert_z', 'data.flag', 'b', (64, False), False),
+        ('use_offset', 'data.flag', 'b', (128, False), False),
+    ),
+    'CON/COPY_ROTATION': (
+        ('target', 'data.tar', 'r', None, None),
+        ('subtarget', 'data.subtarget', 's', None, ''),
+        ('use_x', 'data.flag', 'b', (1, False), True),
+        ('use_y', 'data.flag', 'b', (2, False), True),
+        ('use_z', 'data.flag', 'b', (4, False), True),
+        ('invert_x', 'data.flag', 'b', (16, False), False),
+        ('invert_y', 'data.flag', 'b', (32, False), False),
+        ('invert_z', 'data.flag', 'b', (64, False), False),
+        ('euler_order', 'data.euler_order', 'e', (0, {0: 'AUTO', 1: 'XYZ', 2: 'XZY', 3: 'YXZ', 4: 'YZX', 5: 'ZXY', 6: 'ZYX'}), 'AUTO'),
+        ('mix_mode', 'data.mix_mode', 'e', (7, {0: 'REPLACE', 1: 'OFFSET', 2: 'ADD', 3: 'BEFORE', 4: 'AFTER'}), 'REPLACE'),
+    ),
+    'CON/COPY_SCALE': (
+        ('target', 'data.tar', 'r', None, None),
+        ('subtarget', 'data.subtarget', 's', None, ''),
+        ('use_x', 'data.flag', 'b', (1, False), True),
+        ('use_y', 'data.flag', 'b', (2, False), True),
+        ('use_z', 'data.flag', 'b', (4, False), True),
+        ('power', 'data.power', 'v', None, 1.0),
+        ('use_make_uniform', 'data.flag', 'b', (32, False), False),
+        ('use_offset', 'data.flag', 'b', (8, False), False),
+        ('use_add', 'data.flag', 'b', (16, True), False),
+    ),
+    'CON/COPY_TRANSFORMS': (
+        ('head_tail', 'headtail', 'v', None, 0.0),
+        ('use_bbone_shape', 'flag', 'b', (1024, False), False),
+        ('target', 'data.tar', 'r', None, None),
+        ('subtarget', 'data.subtarget', 's', None, ''),
+        ('remove_target_shear', 'data.flag', 'b', (1, False), False),
+        ('mix_mode', 'data.mix_mode', 'e', (0, {0: 'REPLACE', 1: 'BEFORE', 2: 'AFTER', 3: 'BEFORE_SPLIT', 4: 'AFTER_SPLIT', 5: 'BEFORE_FULL', 6: 'AFTER_FULL'}), 'REPLACE'),
+    ),
+    'CON/DAMPED_TRACK': (
+        ('head_tail', 'headtail', 'v', None, 0.0),
+        ('use_bbone_shape', 'flag', 'b', (1024, False), False),
+        ('target', 'data.tar', 'r', None, None),
+        ('subtarget', 'data.subtarget', 's', None, ''),
+        ('track_axis', 'data.trackflag', 'e', (0, {0: 'TRACK_X', 1: 'TRACK_Y', 2: 'TRACK_Z', 3: 'TRACK_NEGATIVE_X', 4: 'TRACK_NEGATIVE_Y', 5: 'TRACK_NEGATIVE_Z'}), 'TRACK_Y'),
+    ),
+    'CON/FLOOR': (
+        ('target', 'data.tar', 'r', None, None),
+        ('subtarget', 'data.subtarget', 's', None, ''),
+        ('floor_location', 'data.minmaxflag', 'e', (0, {0: 'FLOOR_X', 1: 'FLOOR_Y', 2: 'FLOOR_Z', 3: 'FLOOR_NEGATIVE_X', 4: 'FLOOR_NEGATIVE_Y', 5: 'FLOOR_NEGATIVE_Z'}), 'FLOOR_Z'),
+        ('use_rotation', 'data.flag', 'b', (4, False), False),
+        ('offset', 'data.offset', 'v', None, 0.0),
+    ),
+    'CON/FOLLOW_PATH': (
+        ('target', 'data.tar', 'r', None, None),
+        ('offset', 'data.offset', 'v', None, 0.0),
+        ('offset_factor', 'data.offset_fac', 'v', None, 0.0),
+        ('forward_axis', 'data.trackflag', 'e', (0, {0: 'FORWARD_X', 1: 'FORWARD_Y', 2: 'FORWARD_Z', 3: 'TRACK_NEGATIVE_X', 4: 'TRACK_NEGATIVE_Y', 5: 'TRACK_NEGATIVE_Z'}), 'FORWARD_Y'),
+        ('up_axis', 'data.upflag', 'e', (0, {0: 'UP_X', 1: 'UP_Y', 2: 'UP_Z'}), 'UP_Z'),
+        ('use_curve_follow', 'data.followflag', 'b', (1, False), False),
+        ('use_fixed_location', 'data.followflag', 'b', (2, False), False),
+        ('use_curve_radius', 'data.followflag', 'b', (4, False), False),
+    ),
+    'CON/FOLLOW_TRACK': (
+        ('track', 'data.track', 's', None, ''),
+        ('use_active_clip', 'data.flag', 'b', (1, False), None),
+        ('use_3d_position', 'data.flag', 'b', (2, False), False),
+        ('object', 'data.object', 's', None, ''),
+        ('camera', 'data.camera', 'r', None, None),
+        ('depth_object', 'data.depth_ob', 'r', None, None),
+        ('frame_method', 'data.frame_method', 'e', (0, {0: 'STRETCH', 1: 'FIT', 2: 'CROP'}), 'STRETCH'),
+        ('use_undistorted_position', 'data.flag', 'b', (4, False), False),
+    ),
+    'CON/GEOMETRY_ATTRIBUTE': (
+        ('target', 'data.target', 'r', None, None),
+        ('attribute_name', 'data.attribute_name', 's', None, 'position'),
+        ('domain', 'data.domain', 'e', (0, {0: 'POINT', 1: 'EDGE', 2: 'FACE', 3: 'FACE_CORNER', 4: 'CURVE', 5: 'INSTANCE'}), 'POINT'),
+        ('apply_target_transform', 'data.apply_target_transform', 'b', (1, False), False),
+        ('data_type', 'data.data_type', 'e', (0, {0: 'VECTOR', 1: 'QUATERNION', 2: 'FLOAT4X4'}), 'VECTOR'),
+        ('sample_index', 'data.sample_index', 'v', None, 0),
+        ('mix_loc', 'data.flags', 'b', (2, False), True),
+        ('mix_rot', 'data.flags', 'b', (4, False), True),
+        ('mix_scl', 'data.flags', 'b', (8, False), True),
+        ('mix_mode', 'data.mix_mode', 'e', (0, {0: 'REPLACE', 1: 'BEFORE_SPLIT', 2: 'AFTER_SPLIT', 3: 'BEFORE_FULL', 4: 'AFTER_FULL'}), 'REPLACE'),
+    ),
+    'CON/IK': (
+        ('target', 'data.tar', 'r', None, None),
+        ('subtarget', 'data.subtarget', 's', None, ''),
+        ('iterations', 'data.iterations', 'v', None, 500),
+        ('pole_target', 'data.poletar', 'r', None, None),
+        ('pole_subtarget', 'data.polesubtarget', 's', None, ''),
+        ('pole_angle', 'data.poleangle', 'v', None, 0.0),
+        ('weight', 'data.weight', 'v', None, 1.0),
+        ('orient_weight', 'data.orientweight', 'v', None, 1.0),
+        ('chain_count', 'data.rootbone', 'v', None, 0),
+        ('use_tail', 'data.flag', 'b', (1, False), True),
+        ('reference_axis', 'data.flag', 'e', (16384, {0: 'BONE', 16384: 'TARGET'}), 'BONE'),
+        ('use_location', 'data.flag', 'b', (32, False), True),
+        ('lock_location_x', 'data.flag', 'b', (256, True), True),
+        ('lock_location_y', 'data.flag', 'b', (512, True), True),
+        ('lock_location_z', 'data.flag', 'b', (1024, True), True),
+        ('use_rotation', 'data.flag', 'b', (2, False), False),
+        ('lock_rotation_x', 'data.flag', 'b', (2048, True), True),
+        ('lock_rotation_y', 'data.flag', 'b', (4096, True), True),
+        ('lock_rotation_z', 'data.flag', 'b', (8192, True), True),
+        ('use_stretch', 'data.flag', 'b', (16, False), True),
+        ('ik_type', 'data.type', 'e', (0, {0: 'COPY_POSE', 1: 'DISTANCE'}), 'COPY_POSE'),
+        ('limit_mode', 'data.mode', 'e', (0, {0: 'LIMITDIST_INSIDE', 1: 'LIMITDIST_OUTSIDE', 2: 'LIMITDIST_ONSURFACE'}), 'LIMITDIST_INSIDE'),
+        ('distance', 'data.dist', 'v', None, 1.0),
+    ),
+    'CON/LIMIT_DISTANCE': (
+        ('head_tail', 'headtail', 'v', None, 0.0),
+        ('use_bbone_shape', 'flag', 'b', (1024, False), False),
+        ('target', 'data.tar', 'r', None, None),
+        ('subtarget', 'data.subtarget', 's', None, ''),
+        ('distance', 'data.dist', 'v', None, 0.0),
+        ('limit_mode', 'data.mode', 'e', (0, {0: 'LIMITDIST_INSIDE', 1: 'LIMITDIST_OUTSIDE', 2: 'LIMITDIST_ONSURFACE'}), 'LIMITDIST_INSIDE'),
+        ('use_transform_limit', 'data.flag', 'b', (2, False), False),
+    ),
+    'CON/LIMIT_LOCATION': (
+        ('use_min_x', 'data.flag', 'b', (1, False), False),
+        ('use_min_y', 'data.flag', 'b', (4, False), False),
+        ('use_min_z', 'data.flag', 'b', (16, False), False),
+        ('use_max_x', 'data.flag', 'b', (2, False), False),
+        ('use_max_y', 'data.flag', 'b', (8, False), False),
+        ('use_max_z', 'data.flag', 'b', (32, False), False),
+        ('min_x', 'data.xmin', 'v', None, 0.0),
+        ('min_y', 'data.ymin', 'v', None, 0.0),
+        ('min_z', 'data.zmin', 'v', None, 0.0),
+        ('max_x', 'data.xmax', 'v', None, 0.0),
+        ('max_y', 'data.ymax', 'v', None, 0.0),
+        ('max_z', 'data.zmax', 'v', None, 0.0),
+        ('use_transform_limit', 'data.flag2', 'b', (2, False), False),
+    ),
+    'CON/LIMIT_ROTATION': (
+        ('use_limit_x', 'data.flag', 'b', (1, False), False),
+        ('use_limit_y', 'data.flag', 'b', (2, False), False),
+        ('use_limit_z', 'data.flag', 'b', (4, False), False),
+        ('min_x', 'data.xmin', 'v', None, 0.0),
+        ('min_y', 'data.ymin', 'v', None, 0.0),
+        ('min_z', 'data.zmin', 'v', None, 0.0),
+        ('max_x', 'data.xmax', 'v', None, 0.0),
+        ('max_y', 'data.ymax', 'v', None, 0.0),
+        ('max_z', 'data.zmax', 'v', None, 0.0),
+        ('euler_order', 'data.euler_order', 'e', (0, {0: 'AUTO', 1: 'XYZ', 2: 'XZY', 3: 'YXZ', 4: 'YZX', 5: 'ZXY', 6: 'ZYX'}), 'AUTO'),
+        ('use_transform_limit', 'data.flag2', 'b', (2, False), False),
+        ('use_legacy_behavior', 'data.flag', 'b', (8, False), False),
+    ),
+    'CON/LIMIT_SCALE': (
+        ('use_min_x', 'data.flag', 'b', (1, False), False),
+        ('use_min_y', 'data.flag', 'b', (4, False), False),
+        ('use_min_z', 'data.flag', 'b', (16, False), False),
+        ('use_max_x', 'data.flag', 'b', (2, False), False),
+        ('use_max_y', 'data.flag', 'b', (8, False), False),
+        ('use_max_z', 'data.flag', 'b', (32, False), False),
+        ('min_x', 'data.xmin', 'v', None, 0.0),
+        ('min_y', 'data.ymin', 'v', None, 0.0),
+        ('min_z', 'data.zmin', 'v', None, 0.0),
+        ('max_x', 'data.xmax', 'v', None, 0.0),
+        ('max_y', 'data.ymax', 'v', None, 0.0),
+        ('max_z', 'data.zmax', 'v', None, 0.0),
+        ('use_transform_limit', 'data.flag2', 'b', (2, False), False),
+    ),
+    'CON/LOCKED_TRACK': (
+        ('head_tail', 'headtail', 'v', None, 0.0),
+        ('use_bbone_shape', 'flag', 'b', (1024, False), False),
+        ('target', 'data.tar', 'r', None, None),
+        ('subtarget', 'data.subtarget', 's', None, ''),
+        ('track_axis', 'data.trackflag', 'e', (0, {0: 'TRACK_X', 1: 'TRACK_Y', 2: 'TRACK_Z', 3: 'TRACK_NEGATIVE_X', 4: 'TRACK_NEGATIVE_Y', 5: 'TRACK_NEGATIVE_Z'}), 'TRACK_Y'),
+        ('lock_axis', 'data.lockflag', 'e', (0, {0: 'LOCK_X', 1: 'LOCK_Y', 2: 'LOCK_Z'}), 'LOCK_Z'),
+    ),
+    'CON/MAINTAIN_VOLUME': (
+        ('free_axis', 'data.flag', 'e', (0, {0: 'SAMEVOL_X', 1: 'SAMEVOL_Y', 2: 'SAMEVOL_Z'}), 'SAMEVOL_Y'),
+        ('mode', 'data.mode', 'e', (0, {0: 'STRICT', 1: 'UNIFORM', 2: 'SINGLE_AXIS'}), 'STRICT'),
+        ('volume', 'data.volume', 'v', None, 1.0),
+    ),
+    'CON/OBJECT_SOLVER': (
+        ('use_active_clip', 'data.flag', 'b', (1, False), None),
+        ('object', 'data.object', 's', None, ''),
+        ('camera', 'data.camera', 'r', None, None),
+    ),
+    'CON/PIVOT': (
+        ('head_tail', 'headtail', 'v', None, 0.0),
+        ('use_bbone_shape', 'flag', 'b', (1024, False), False),
+        ('target', 'data.tar', 'r', None, None),
+        ('subtarget', 'data.subtarget', 's', None, ''),
+        ('use_relative_location', 'data.flag', 'b', (1, True), True),
+        ('offset', 'data.offset', 'v', None, (0.0, 0.0, 0.0)),
+        ('rotation_range', 'data.rotAxis', 'e', (0, {-1: 'ALWAYS_ACTIVE', 0: 'NX', 1: 'NY', 2: 'NZ', 3: 'X', 4: 'Y', 5: 'Z'}), 'NX'),
+    ),
+    'CON/SHRINKWRAP': (
+        ('target', 'data.target', 'r', None, None),
+        ('shrinkwrap_type', 'data.shrinkType', 'e', (0, {0: 'NEAREST_SURFACE', 1: 'PROJECT', 2: 'NEAREST_VERTEX', 3: 'TARGET_PROJECT'}), 'NEAREST_SURFACE'),
+        ('wrap_mode', 'data.shrinkMode', 'e', (0, {0: 'ON_SURFACE', 1: 'INSIDE', 2: 'OUTSIDE', 3: 'OUTSIDE_SURFACE', 4: 'ABOVE_SURFACE'}), 'ON_SURFACE'),
+        ('distance', 'data.dist', 'v', None, 0.0),
+        ('project_axis', 'data.projAxis', 'e', (0, {0: 'POS_X', 1: 'POS_Y', 2: 'POS_Z', 3: 'NEG_X', 4: 'NEG_Y', 5: 'NEG_Z'}), 'POS_Z'),
+        ('project_axis_space', 'data.projAxisSpace', 'e', (0, {0: 'WORLD', 1: 'LOCAL', 5: 'CUSTOM'}), 'LOCAL'),
+        ('project_limit', 'data.projLimit', 'v', None, 0.0),
+        ('use_project_opposite', 'data.flag', 'b', (1, False), False),
+        ('cull_face', 'data.flag', 'e', (24, {0: 'OFF', 8: 'FRONT', 16: 'BACK'}), 'OFF'),
+        ('use_invert_cull', 'data.flag', 'b', (2, False), False),
+        ('use_track_normal', 'data.flag', 'b', (4, False), False),
+        ('track_axis', 'data.trackAxis', 'e', (0, {0: 'TRACK_X', 1: 'TRACK_Y', 2: 'TRACK_Z', 3: 'TRACK_NEGATIVE_X', 4: 'TRACK_NEGATIVE_Y', 5: 'TRACK_NEGATIVE_Z'}), 'TRACK_X'),
+    ),
+    'CON/SPLINE_IK': (
+        ('target', 'data.tar', 'r', None, None),
+        ('chain_count', 'data.chainlen', 'v', None, 1),
+        ('use_chain_offset', 'data.flag', 'b', (2, False), False),
+        ('use_even_divisions', 'data.flag', 'b', (8, False), False),
+        ('use_curve_radius', 'data.flag', 'b', (16, True), True),
+        ('xz_scale_mode', 'data.xzScaleMode', 'e', (0, {0: 'NONE', 1: 'BONE_ORIGINAL', 2: 'INVERSE_PRESERVE', 3: 'VOLUME_PRESERVE'}), 'NONE'),
+        ('y_scale_mode', 'data.yScaleMode', 'e', (0, {0: 'NONE', 1: 'FIT_CURVE', 2: 'BONE_ORIGINAL'}), 'FIT_CURVE'),
+        ('use_original_scale', 'data.flag', 'b', (128, False), True),
+        ('bulge', 'data.bulge', 'v', None, 1.0),
+        ('use_bulge_min', 'data.flag', 'b', (32, False), False),
+        ('use_bulge_max', 'data.flag', 'b', (64, False), False),
+        ('bulge_min', 'data.bulge_min', 'v', None, 1.0),
+        ('bulge_max', 'data.bulge_max', 'v', None, 1.0),
+        ('bulge_smooth', 'data.bulge_smooth', 'v', None, 0.0),
+    ),
+    'CON/STRETCH_TO': (
+        ('head_tail', 'headtail', 'v', None, 0.0),
+        ('use_bbone_shape', 'flag', 'b', (1024, False), False),
+        ('target', 'data.tar', 'r', None, None),
+        ('subtarget', 'data.subtarget', 's', None, ''),
+        ('volume', 'data.volmode', 'e', (0, {0: 'VOLUME_XZX', 1: 'VOLUME_X', 2: 'VOLUME_Z', 3: 'NO_VOLUME'}), 'VOLUME_XZX'),
+        ('keep_axis', 'data.plane', 'e', (0, {0: 'PLANE_X', 1: 'SWING_Y', 2: 'PLANE_Z'}), 'SWING_Y'),
+        ('rest_length', 'data.orglength', 'v', None, 0.0),
+        ('bulge', 'data.bulge', 'v', None, 1.0),
+        ('use_bulge_min', 'data.flag', 'b', (1, False), False),
+        ('use_bulge_max', 'data.flag', 'b', (2, False), False),
+        ('bulge_min', 'data.bulge_min', 'v', None, 1.0),
+        ('bulge_max', 'data.bulge_max', 'v', None, 1.0),
+        ('bulge_smooth', 'data.bulge_smooth', 'v', None, 0.0),
+    ),
+    'CON/TRACK_TO': (
+        ('head_tail', 'headtail', 'v', None, 0.0),
+        ('use_bbone_shape', 'flag', 'b', (1024, False), False),
+        ('target', 'data.tar', 'r', None, None),
+        ('subtarget', 'data.subtarget', 's', None, ''),
+        ('track_axis', 'data.reserved1', 'e', (0, {0: 'TRACK_X', 1: 'TRACK_Y', 2: 'TRACK_Z', 3: 'TRACK_NEGATIVE_X', 4: 'TRACK_NEGATIVE_Y', 5: 'TRACK_NEGATIVE_Z'}), 'TRACK_NEGATIVE_Z'),
+        ('up_axis', 'data.reserved2', 'e', (0, {0: 'UP_X', 1: 'UP_Y', 2: 'UP_Z'}), 'UP_Y'),
+        ('use_target_z', 'data.flags', 'b', (1, False), False),
+    ),
+    'CON/TRANSFORM': (
+        ('target', 'data.tar', 'r', None, None),
+        ('subtarget', 'data.subtarget', 's', None, ''),
+        ('map_from', 'data.from_', 'e', (0, {0: 'LOCATION', 1: 'ROTATION', 2: 'SCALE'}), 'LOCATION'),
+        ('map_to', 'data.to', 'e', (0, {0: 'LOCATION', 1: 'ROTATION', 2: 'SCALE'}), 'LOCATION'),
+        ('map_to_x_from', 'data.map.0', 'e', (0, {0: 'X', 1: 'Y', 2: 'Z'}), 'X'),
+        ('map_to_y_from', 'data.map.1', 'e', (0, {0: 'X', 1: 'Y', 2: 'Z'}), 'Y'),
+        ('map_to_z_from', 'data.map.2', 'e', (0, {0: 'X', 1: 'Y', 2: 'Z'}), 'Z'),
+        ('use_motion_extrapolate', 'data.expo', 'b', (1, False), False),
+        ('from_rotation_mode', 'data.from_rotation_mode', 'e', (0, {0: 'AUTO', 1: 'XYZ', 2: 'XZY', 3: 'YXZ', 4: 'YZX', 5: 'ZXY', 6: 'ZYX', 7: 'QUATERNION', 8: 'SWING_TWIST_X', 9: 'SWING_TWIST_Y', 10: 'SWING_TWIST_Z'}), 'AUTO'),
+        ('to_euler_order', 'data.to_euler_order', 'e', (0, {0: 'AUTO', 1: 'XYZ', 2: 'XZY', 3: 'YXZ', 4: 'YZX', 5: 'ZXY', 6: 'ZYX'}), 'AUTO'),
+        ('from_min_x', 'data.from_min.0', 'v', None, 0.0),
+        ('from_min_y', 'data.from_min.1', 'v', None, 0.0),
+        ('from_min_z', 'data.from_min.2', 'v', None, 0.0),
+        ('from_max_x', 'data.from_max.0', 'v', None, 0.0),
+        ('from_max_y', 'data.from_max.1', 'v', None, 0.0),
+        ('from_max_z', 'data.from_max.2', 'v', None, 0.0),
+        ('to_min_x', 'data.to_min.0', 'v', None, 0.0),
+        ('to_min_y', 'data.to_min.1', 'v', None, 0.0),
+        ('to_min_z', 'data.to_min.2', 'v', None, 0.0),
+        ('to_max_x', 'data.to_max.0', 'v', None, 0.0),
+        ('to_max_y', 'data.to_max.1', 'v', None, 0.0),
+        ('to_max_z', 'data.to_max.2', 'v', None, 0.0),
+        ('mix_mode', 'data.mix_mode_loc', 'e', (0, {0: 'ADD', 1: 'REPLACE'}), 'ADD'),
+        ('from_min_x_rot', 'data.from_min_rot.0', 'v', None, 0.0),
+        ('from_min_y_rot', 'data.from_min_rot.1', 'v', None, 0.0),
+        ('from_min_z_rot', 'data.from_min_rot.2', 'v', None, 0.0),
+        ('from_max_x_rot', 'data.from_max_rot.0', 'v', None, 0.0),
+        ('from_max_y_rot', 'data.from_max_rot.1', 'v', None, 0.0),
+        ('from_max_z_rot', 'data.from_max_rot.2', 'v', None, 0.0),
+        ('to_min_x_rot', 'data.to_min_rot.0', 'v', None, 0.0),
+        ('to_min_y_rot', 'data.to_min_rot.1', 'v', None, 0.0),
+        ('to_min_z_rot', 'data.to_min_rot.2', 'v', None, 0.0),
+        ('to_max_x_rot', 'data.to_max_rot.0', 'v', None, 0.0),
+        ('to_max_y_rot', 'data.to_max_rot.1', 'v', None, 0.0),
+        ('to_max_z_rot', 'data.to_max_rot.2', 'v', None, 0.0),
+        ('mix_mode_rot', 'data.mix_mode_rot', 'e', (0, {0: 'ADD', 1: 'REPLACE', 2: 'BEFORE', 3: 'AFTER'}), 'ADD'),
+        ('from_min_x_scale', 'data.from_min_scale.0', 'v', None, 1.0),
+        ('from_min_y_scale', 'data.from_min_scale.1', 'v', None, 1.0),
+        ('from_min_z_scale', 'data.from_min_scale.2', 'v', None, 1.0),
+        ('from_max_x_scale', 'data.from_max_scale.0', 'v', None, 1.0),
+        ('from_max_y_scale', 'data.from_max_scale.1', 'v', None, 1.0),
+        ('from_max_z_scale', 'data.from_max_scale.2', 'v', None, 1.0),
+        ('to_min_x_scale', 'data.to_min_scale.0', 'v', None, 1.0),
+        ('to_min_y_scale', 'data.to_min_scale.1', 'v', None, 1.0),
+        ('to_min_z_scale', 'data.to_min_scale.2', 'v', None, 1.0),
+        ('to_max_x_scale', 'data.to_max_scale.0', 'v', None, 1.0),
+        ('to_max_y_scale', 'data.to_max_scale.1', 'v', None, 1.0),
+        ('to_max_z_scale', 'data.to_max_scale.2', 'v', None, 1.0),
+        ('mix_mode_scale', 'data.mix_mode_scale', 'e', (0, {0: 'REPLACE', 1: 'MULTIPLY'}), 'REPLACE'),
+    ),
+    'CON/TRANSFORM_CACHE': (
+        ('object_path', 'data.object_path', 's', None, ''),
+    ),
+    'CURVE/*': (
+        ('path_duration', 'pathlen', 'v', None, 100),
+        ('use_path', 'flag', 'b', (8, False), False),
+        ('use_path_follow', 'flag', 'b', (16, False), False),
+        ('use_path_clamp', 'flag', 'b', (32, False), False),
+        ('use_stretch', 'flag', 'b', (128, False), False),
+        ('use_deform_bounds', 'flag', 'b', (64, True), False),
+        ('use_radius', 'flag', 'b', (4096, False), True),
+        ('bevel_mode', 'bevel_mode', 'e', (0, {0: 'ROUND', 1: 'OBJECT', 2: 'PROFILE'}), 'ROUND'),
+        ('bevel_resolution', 'bevresol', 'v', None, 4),
+        ('offset', 'width', 'O', -1.0, 0.0),
+        ('extrude', 'ext1', 'v', None, 0.0),
+        ('bevel_depth', 'ext2', 'v', None, 0.0),
+        ('render_resolution_u', 'resolu_ren', 'v', None, 0),
+        ('render_resolution_v', 'resolv_ren', 'v', None, 0),
+        ('eval_time', 'ctime', 'v', None, 0.0),
+        ('bevel_object', 'bevobj', 'r', None, None),
+        ('taper_object', 'taperobj', 'r', None, None),
+        ('twist_mode', 'twist_mode', 'e', (0, {0: 'Z_UP', 3: 'MINIMUM', 4: 'TANGENT'}), 'MINIMUM'),
+        ('taper_radius_mode', 'taper_radius_mode', 'e', (0, {0: 'OVERRIDE', 1: 'MULTIPLY', 2: 'ADD'}), 'OVERRIDE'),
+        ('bevel_factor_mapping_start', 'bevfac1_mapping', 'e', (0, {0: 'RESOLUTION', 1: 'SEGMENTS', 2: 'SPLINE'}), 'RESOLUTION'),
+        ('bevel_factor_mapping_end', 'bevfac2_mapping', 'e', (0, {0: 'RESOLUTION', 1: 'SEGMENTS', 2: 'SPLINE'}), 'RESOLUTION'),
+        ('twist_smooth', 'twist_smooth', 'v', None, 0.0),
+        ('use_fill_caps', 'flag', 'b', (16384, False), False),
+        ('use_map_taper', 'flag', 'b', (32768, False), False),
+        ('use_auto_texspace', 'texflag', 'b', (1, False), True),
+        ('bevel_factor_start', 'bevfac1', 'v', None, 0.0),
+        ('bevel_factor_end', 'bevfac2', 'v', None, 1.0),
+    ),
+    'CURVE/CURVE': (
+        ('resolution_u', 'resolu', 'v', None, 12),
+        ('resolution_v', 'resolv', 'v', None, 12),
+        ('dimensions', 'flag', 'e', (1, {0: '2D', 1: '3D'}), '2D'),
+        ('fill_mode', 'flag', 'e', (6, {0: 'NONE', 2: 'FRONT', 4: 'BACK', 6: 'BOTH'}), 'NONE'),
+    ),
+    'CURVE/FONT': (
+        ('resolution_u', 'resolu', 'v', None, 12),
+        ('resolution_v', 'resolv', 'v', None, 12),
+        ('dimensions', 'flag', 'e', (1, {0: '2D', 1: '3D'}), '2D'),
+        ('fill_mode', 'flag', 'e', (6, {0: 'NONE', 2: 'FRONT', 4: 'BACK', 6: 'BOTH'}), 'BOTH'),
+        ('align_x', 'spacemode', 'e', (0, {0: 'LEFT', 1: 'CENTER', 2: 'RIGHT', 3: 'JUSTIFY', 4: 'FLUSH'}), 'LEFT'),
+        ('align_y', 'align_y', 'e', (0, {0: 'TOP_BASELINE', 1: 'TOP', 2: 'CENTER', 3: 'BOTTOM_BASELINE', 4: 'BOTTOM'}), 'TOP_BASELINE'),
+        ('overflow', 'overflow', 'e', (0, {0: 'NONE', 1: 'SCALE', 2: 'TRUNCATE'}), 'NONE'),
+        ('size', 'fsize', 'v', None, 1.0),
+        ('small_caps_scale', 'smallcaps_scale', 'v', None, 0.75),
+        ('space_line', 'linedist', 'v', None, 1.0),
+        ('space_word', 'wordspace', 'v', None, 1.0),
+        ('space_character', 'spacing', 'v', None, 1.0),
+        ('shear', 'shear', 'v', None, 0.0),
+        ('offset_x', 'xof', 'v', None, 0.0),
+        ('offset_y', 'yof', 'v', None, 0.0),
+        ('underline_position', 'ulpos', 'v', None, 0.0),
+        ('underline_height', 'ulheight', 'v', None, 0.05),
+        ('active_textbox', 'actbox', 'v', None, 1),
+        ('family', 'family', 's', None, ''),
+        ('follow_curve', 'textoncurve', 'r', None, None),
+        ('use_fast_edit', 'flag', 'b', (512, False), False),
+    ),
+    'CURVE/SURFACE': (
+        ('resolution_u', 'resolu', 'v', None, 4),
+        ('resolution_v', 'resolv', 'v', None, 4),
+        ('dimensions', 'flag', 'e', (1, {0: '2D', 1: '3D'}), '3D'),
+        ('fill_mode', 'flag', 'e', (6, {0: 'FULL', 2: 'FRONT', 4: 'BACK', 6: 'HALF'}), 'FULL'),
+    ),
+    'LIGHT/*': (
+        ('use_temperature', 'mode', 'b', (16777216, False), False),
+        ('color', 'r+g+b', 'v', None, (1.0, 1.0, 1.0)),
+        ('temperature', 'temperature', 'v', None, 6500.0),
+        ('specular_factor', 'spec_fac', 'v', None, 1.0),
+        ('diffuse_factor', 'diff_fac', 'v', None, 1.0),
+        ('transmission_factor', 'transmission_fac', 'v', None, 1.0),
+        ('volume_factor', 'volume_fac', 'v', None, 1.0),
+        ('use_custom_distance', 'mode', 'b', (1048576, False), False),
+        ('cutoff_distance', 'att_dist', 'v', None, 40.0),
+        ('use_shadow', 'mode', 'b', (1, False), True),
+        ('exposure', 'exposure', 'v', None, 0.0),
+        ('normalize', 'mode', 'b', (33554432, True), True),
+        ('use_nodes', 'use_nodes', 'b', (1, False), False),
+        ('energy', 'energy_new|energy', 'v', None, 10.0),
+        ('shadow_buffer_clip_start', 'clipsta', 'v', None, 0.05),
+        ('shadow_soft_size', 'radius', 'v', None, 0.0),
+        ('shadow_filter_radius', 'shadow_filter_radius', 'v', None, 1.0),
+        ('shadow_maximum_resolution', 'shadow_maximum_resolution', 'v', None, 0.001),
+        ('use_shadow_jitter', 'mode', 'b', (8388608, False), False),
+        ('shadow_jitter_overblur', 'shadow_jitter_overblur', 'v', None, 10.0),
+        ('use_absolute_resolution', 'mode', 'b', (4194304, False), False),
+        ('shadow_buffer_bias', 'bias', 'v', None, 1.0),
+        ('use_contact_shadow', 'mode', 'b', (524288, False), False),
+        ('contact_shadow_distance', 'contact_dist', 'v', None, 0.2),
+        ('contact_shadow_bias', 'contact_bias', 'v', None, 0.03),
+        ('contact_shadow_thickness', 'contact_thickness', 'v', None, 0.2),
+    ),
+    'LIGHT/AREA': (
+        ('shape', 'area_shape', 'e', (0, {0: 'SQUARE', 1: 'RECTANGLE', 4: 'DISK', 5: 'ELLIPSE'}), 'SQUARE'),
+        ('size', 'area_size', 'v', None, 0.25),
+        ('size_y', 'area_sizey', 'v', None, 0.25),
+        ('spread', 'area_spread', 'v', None, 3.141593),
+    ),
+    'LIGHT/POINT': (
+        ('use_soft_falloff', 'mode', 'b', (2097152, False), True),
+    ),
+    'LIGHT/SPOT': (
+        ('use_square', 'mode', 'b', (128, False), False),
+        ('spot_blend', 'spotblend', 'v', None, 0.15),
+        ('spot_size', 'spotsize', 'v', None, 0.7853982),
+        ('show_cone', 'mode', 'b', (131072, False), False),
+        ('use_soft_falloff', 'mode', 'b', (2097152, False), True),
+    ),
+    'LIGHT/SUN': (
+        ('angle', 'sun_angle', 'v', None, 0.009180432),
+        ('shadow_cascade_max_distance', 'cascade_max_dist', 'v', None, 200.0),
+        ('shadow_cascade_count', 'cascade_count', 'v', None, 4),
+        ('shadow_cascade_exponent', 'cascade_exponent', 'v', None, 0.8),
+        ('shadow_cascade_fade', 'cascade_fade', 'v', None, 0.1),
+    ),
+    'MATERIAL': (
+        ('surface_render_method', 'surface_render_method', 'e', (0, {0: 'DITHERED', 1: 'BLENDED'}), 'DITHERED'),
+        ('displacement_method', 'displacement_method', 'e', (0, {0: 'BUMP', 1: 'DISPLACEMENT', 2: 'BOTH'}), 'BUMP'),
+        ('alpha_threshold', 'alpha_threshold', 'v', None, 0.5),
+        ('use_transparency_overlap', 'blend_flag', 'b', (1, True), True),
+        ('show_transparent_back', 'blend_flag', 'b', (1, True), True),
+        ('use_backface_culling', 'blend_flag', 'b', (4, False), False),
+        ('use_backface_culling_shadow', 'blend_flag', 'b', (32, False), False),
+        ('use_backface_culling_lightprobe_volume', 'blend_flag', 'b', (16, True), True),
+        ('use_transparent_shadow', 'blend_flag', 'b', (64, False), True),
+        ('use_raytrace_refraction', 'blend_flag', 'b', (2, False), False),
+        ('use_screen_refraction', 'blend_flag', 'b', (2, False), False),
+        ('use_sss_translucency', 'blend_flag', 'b', (8, False), False),
+        ('refraction_depth', 'refract_depth', 'v', None, 0.0),
+        ('thickness_mode', 'thickness_mode', 'e', (0, {0: 'SPHERE', 1: 'SLAB'}), 'SPHERE'),
+        ('use_thickness_from_shadow', 'blend_flag', 'b', (128, False), False),
+        ('volume_intersection_method', 'volume_intersection_method', 'e', (0, {0: 'FAST', 1: 'ACCURATE'}), 'FAST'),
+        ('max_vertex_displacement', 'inflate_bounds', 'v', None, 0.0),
+        ('pass_index', 'index', 'v', None, 0),
+        ('specular_color', 'specr+specg+specb', 'v', None, (1.0, 1.0, 1.0)),
+        ('roughness', 'roughness', 'v', None, 0.4),
+        ('specular_intensity', 'spec', 'v', None, 0.5),
+        ('metallic', 'metallic', 'v', None, 0.0),
+        ('line_color', 'line_col', 'v', None, (0.0, 0.0, 0.0, 0.0)),
+        ('line_priority', 'line_priority', 'v', None, 0),
+        ('shadow_method', 'blend_shadow', 'e', (0, {0: 'NONE', 1: 'OPAQUE', 2: 'CLIP', 3: 'HASHED'}), 'OPAQUE'),
+        ('surface_render_method', 'blend_method', 'e', (0, {5: 'BLENDED'}), 'DITHERED'),
+    ),
+    'MOD/ARMATURE': (
+        ('object', 'object', 'r', None, None),
+        ('use_bone_envelopes', 'deformflag', 'b', (2, False), False),
+        ('use_vertex_groups', 'deformflag', 'b', (1, False), True),
+        ('use_deform_preserve_volume', 'deformflag', 'b', (4, False), False),
+        ('use_multi_modifier', 'multi', 'b', (1, False), False),
+        ('vertex_group', 'defgrp_name', 's', None, ''),
+        ('invert_vertex_group', 'deformflag', 'b', (16, False), False),
+    ),
+    'MOD/ARRAY': (
+        ('fit_type', 'fit_type', 'e', (0, {0: 'FIXED_COUNT', 1: 'FIT_LENGTH', 2: 'FIT_CURVE'}), 'FIXED_COUNT'),
+        ('count', 'count', 'v', None, 2),
+        ('fit_length', 'length', 'v', None, 0.0),
+        ('curve', 'curve_ob', 'r', None, None),
+        ('use_constant_offset', 'offset_type', 'b', (1, False), False),
+        ('constant_offset_displace', 'offset', 'v', None, (1.0, 0.0, 0.0)),
+        ('use_relative_offset', 'offset_type', 'b', (2, False), True),
+        ('relative_offset_displace', 'scale', 'v', None, (1.0, 0.0, 0.0)),
+        ('use_merge_vertices', 'flags', 'b', (1, False), False),
+        ('use_merge_vertices_cap', 'flags', 'b', (2, False), False),
+        ('merge_threshold', 'merge_dist', 'v', None, 0.01),
+        ('use_object_offset', 'offset_type', 'b', (4, False), False),
+        ('offset_object', 'offset_ob', 'r', None, None),
+        ('start_cap', 'start_cap', 'r', None, None),
+        ('end_cap', 'end_cap', 'r', None, None),
+        ('offset_u', 'uv_offset.0', 'v', None, 0.0),
+        ('offset_v', 'uv_offset.1', 'v', None, 0.0),
+    ),
+    'MOD/BEVEL': (
+        ('width_pct', 'value', 'v', None, 0.1),
+        ('segments', 'res', 'v', None, 1),
+        ('affect', 'affect_type', 'e', (0, {0: 'VERTICES', 1: 'EDGES'}), 'EDGES'),
+        ('limit_method', 'lim_flags', 'e', (0, {0: 'NONE', 8: 'ANGLE', 16: 'WEIGHT', 32: 'VGROUP'}), 'ANGLE'),
+        ('edge_weight', 'edge_weight_name', 's', None, 'bevel_weight_edge'),
+        ('vertex_weight', 'vertex_weight_name', 's', None, 'bevel_weight_vert'),
+        ('angle_limit', 'bevel_angle', 'v', None, 0.5235988),
+        ('vertex_group', 'defgrp_name', 's', None, ''),
+        ('invert_vertex_group', 'flags', 'b', (4, False), False),
+        ('use_clamp_overlap', 'flags', 'b', (8192, True), True),
+        ('offset_type', 'val_flags', 'e', (0, {0: 'OFFSET', 1: 'WIDTH', 2: 'DEPTH', 3: 'PERCENT', 4: 'ABSOLUTE'}), 'OFFSET'),
+        ('profile_type', 'profile_type', 'e', (0, {0: 'SUPERELLIPSE', 1: 'CUSTOM'}), 'SUPERELLIPSE'),
+        ('profile', 'profile', 'v', None, 0.5),
+        ('material', 'mat', 'v', None, -1),
+        ('loop_slide', 'flags', 'b', (16384, True), True),
+        ('mark_seam', 'edge_flags', 'b', (1, False), False),
+        ('mark_sharp', 'edge_flags', 'b', (2, False), False),
+        ('harden_normals', 'flags', 'b', (-32768, False), False),
+        ('face_strength_mode', 'face_str_mode', 'e', (0, {0: 'FSTR_NONE', 1: 'FSTR_NEW', 2: 'FSTR_AFFECTED', 3: 'FSTR_ALL'}), 'FSTR_NONE'),
+        ('miter_outer', 'miter_outer', 'e', (0, {0: 'MITER_SHARP', 1: 'MITER_PATCH', 2: 'MITER_ARC'}), 'MITER_SHARP'),
+        ('miter_inner', 'miter_inner', 'e', (0, {0: 'MITER_SHARP', 2: 'MITER_ARC'}), 'MITER_SHARP'),
+        ('spread', 'spread', 'v', None, 0.1),
+        ('vmesh_method', 'vmesh_method', 'e', (0, {0: 'ADJ', 1: 'CUTOFF'}), 'ADJ'),
+    ),
+    'MOD/BOOLEAN': (
+        ('object', 'object', 'r', None, None),
+        ('collection', 'collection', 'r', None, None),
+        ('operation', 'operation', 'e', (0, {0: 'INTERSECT', 1: 'UNION', 2: 'DIFFERENCE'}), 'DIFFERENCE'),
+        ('operand_type', 'flag', 'e', (6, {2: 'OBJECT', 4: 'COLLECTION'}), 'OBJECT'),
+        ('double_threshold', 'double_threshold', 'v', None, 1e-06),
+        ('solver', 'solver', 'e', (0, {0: ('FLOAT', 'FAST'), 1: 'EXACT', 2: 'MANIFOLD'}), 'EXACT'),
+        ('use_self', 'flag', 'b', (1, False), False),
+        ('use_hole_tolerant', 'flag', 'b', (8, False), False),
+        ('material_mode', 'material_mode', 'e', (0, {0: 'INDEX', 1: 'TRANSFER'}), 'INDEX'),
+        ('debug_options', 'bm_flag', 'E', {1: 'SEPARATE', 2: 'NO_DISSOLVE', 4: 'NO_CONNECT_REGIONS'}, ()),
+    ),
+    'MOD/BUILD': (
+        ('frame_start', 'start', 'v', None, 1.0),
+        ('frame_duration', 'length', 'v', None, 100.0),
+        ('use_reverse', 'flag', 'b', (2, False), False),
+        ('use_random_order', 'flag', 'b', (1, False), False),
+        ('seed', 'seed', 'v', None, 0),
+    ),
+    'MOD/CAST': (
+        ('cast_type', 'type', 'e', (0, {0: 'SPHERE', 1: 'CYLINDER', 2: 'CUBOID'}), 'SPHERE'),
+        ('object', 'object', 'r', None, None),
+        ('invert_vertex_group', 'flag', 'b', (1, False), False),
+        ('use_x', 'flag', 'b', (2, False), True),
+        ('use_y', 'flag', 'b', (4, False), True),
+        ('use_z', 'flag', 'b', (8, False), True),
+        ('use_radius_as_size', 'flag', 'b', (32, False), True),
+        ('use_transform', 'flag', 'b', (16, False), False),
+        ('factor', 'fac', 'v', None, 0.5),
+        ('radius', 'radius', 'v', None, 0.0),
+        ('size', 'size', 'v', None, 0.0),
+        ('vertex_group', 'defgrp_name', 's', None, ''),
+    ),
+    'MOD/CORRECTIVE_SMOOTH': (
+        ('factor', 'lambda_', 'v', None, 0.5),
+        ('iterations', 'repeat', 'v', None, 5),
+        ('scale', 'scale', 'v', None, 1.0),
+        ('rest_source', 'rest_source', 'e', (0, {0: 'ORCO', 1: 'BIND'}), 'ORCO'),
+        ('smooth_type', 'smooth_type', 'e', (0, {0: 'SIMPLE', 1: 'LENGTH_WEIGHTED'}), 'SIMPLE'),
+        ('invert_vertex_group', 'flag', 'b', (1, False), False),
+        ('vertex_group', 'defgrp_name', 's', None, ''),
+        ('use_only_smooth', 'flag', 'b', (2, False), False),
+        ('use_pin_boundary', 'flag', 'b', (4, False), False),
+    ),
+    'MOD/CURVE': (
+        ('object', 'object', 'r', None, None),
+        ('vertex_group', 'name', 's', None, ''),
+        ('invert_vertex_group', 'flag', 'b', (1, False), False),
+        ('deform_axis', 'defaxis', 'e', (0, {1: 'POS_X', 2: 'POS_Y', 3: 'POS_Z', 4: 'NEG_X', 5: 'NEG_Y', 6: 'NEG_Z'}), 'POS_X'),
+    ),
+    'MOD/DATA_TRANSFER': (
+        ('object', 'ob_source', 'r', None, None),
+        ('use_object_transform', 'flags', 'b', (1, False), True),
+        ('use_vert_data', 'flags', 'b', (268435456, False), False),
+        ('use_edge_data', 'flags', 'b', (536870912, False), False),
+        ('use_loop_data', 'flags', 'b', (1073741824, False), False),
+        ('use_poly_data', 'flags', 'b', (-2147483648, False), False),
+        ('data_types_verts', 'data_types', 'E', {1: 'VGROUP_WEIGHTS', 8: 'BEVEL_WEIGHT_VERT', 134283264: 'COLOR_VERTEX'}, ()),
+        ('data_types_edges', 'data_types', 'E', {256: 'SHARP_EDGE', 512: 'SEAM', 1024: 'CREASE', 2048: 'BEVEL_WEIGHT_EDGE', 4096: 'FREESTYLE_EDGE'}, ()),
+        ('data_types_loops', 'data_types', 'E', {131072: 'CUSTOM_NORMAL', 16777216: 'UV', 805306368: 'COLOR_CORNER'}, ()),
+        ('data_types_polys', 'data_types', 'E', {33554432: 'SMOOTH', 67108864: 'FREESTYLE_FACE'}, ()),
+        ('vert_mapping', 'vmap_mode', 'e', (234882992, {272: 'NEAREST', 288: 'EDGE_NEAREST', 384: 'POLY_NEAREST', 1312: 'EDGEINTERP_NEAREST', 1408: 'POLYINTERP_NEAREST', 1664: 'POLYINTERP_VNORPROJ', 234881024: 'TOPOLOGY'}), 'NEAREST'),
+        ('edge_mapping', 'emap_mode', 'e', (218105776, {272: 'VERT_NEAREST', 288: 'NEAREST', 384: 'POLY_NEAREST', 1552: 'EDGEINTERP_VNORPROJ', 218103808: 'TOPOLOGY'}), 'NEAREST'),
+        ('loop_mapping', 'lmap_mode', 'e', (184553424, {384: 'NEAREST_POLY', 1408: 'POLYINTERP_NEAREST', 1664: 'POLYINTERP_LNORPROJ', 2384: 'NEAREST_NORMAL', 2448: 'NEAREST_POLYNOR', 184549376: 'TOPOLOGY'}), 'NEAREST_POLYNOR'),
+        ('poly_mapping', 'pmap_mode', 'e', (117444480, {384: 'NEAREST', 1664: 'POLYINTERP_PNORPROJ', 2176: 'NORMAL', 117440512: 'TOPOLOGY'}), 'NEAREST'),
+        ('use_max_distance', 'flags', 'b', (2, False), False),
+        ('max_distance', 'map_max_distance', 'v', None, 1.0),
+        ('ray_radius', 'map_ray_radius', 'v', None, 0.0),
+        ('islands_precision', 'islands_precision', 'v', None, 0.0),
+        ('layers_vgroup_select_dst', 'layers_select_dst.0', 'e', (3, {1: 'INDEX', 2: 'NAME'}), 'NAME'),
+        ('layers_vcol_vert_select_dst', 'layers_select_dst.4', 'e', (3, {1: 'INDEX', 2: 'NAME'}), 'NAME'),
+        ('layers_vcol_loop_select_dst', 'layers_select_dst.2', 'e', (3, {1: 'INDEX', 2: 'NAME'}), 'NAME'),
+        ('layers_uv_select_dst', 'layers_select_dst.3', 'e', (3, {1: 'INDEX', 2: 'NAME'}), 'NAME'),
+        ('mix_factor', 'mix_factor', 'v', None, 1.0),
+        ('vertex_group', 'defgrp_name', 's', None, ''),
+        ('invert_vertex_group', 'flags', 'b', (4, False), False),
+        ('mix_mode', 'mix_mode', 'e', (0, {0: 'REPLACE', 1: 'ABOVE_THRESHOLD', 2: 'BELOW_THRESHOLD', 16: 'MIX', 17: 'ADD', 18: 'SUB', 19: 'MUL'}), 'REPLACE'),
+    ),
+    'MOD/DECIMATE': (
+        ('decimate_type', 'mode', 'e', (0, {0: 'COLLAPSE', 1: 'UNSUBDIV', 2: 'DISSOLVE'}), 'COLLAPSE'),
+        ('ratio', 'percent', 'v', None, 1.0),
+        ('iterations', 'iter', 'v', None, 0),
+        ('angle_limit', 'angle', 'v', None, 0.08726646),
+        ('vertex_group', 'defgrp_name', 's', None, ''),
+        ('invert_vertex_group', 'flag', 'b', (1, False), False),
+        ('use_collapse_triangulate', 'flag', 'b', (2, False), False),
+        ('use_symmetry', 'flag', 'b', (8, False), False),
+        ('symmetry_axis', 'symmetry_axis', 'e', (0, {0: 'X', 1: 'Y', 2: 'Z'}), 'X'),
+        ('vertex_group_factor', 'defgrp_factor', 'v', None, 1.0),
+        ('use_dissolve_boundaries', 'flag', 'b', (4, False), False),
+        ('delimit', 'delimit', 'E', {1: 'NORMAL', 2: 'MATERIAL', 4: 'SEAM', 8: 'SHARP', 16: 'UV'}, ()),
+    ),
+    'MOD/DISPLACE': (
+        ('vertex_group', 'defgrp_name', 's', None, ''),
+        ('mid_level', 'midlevel', 'v', None, 0.5),
+        ('strength', 'strength', 'v', None, 1.0),
+        ('direction', 'direction', 'e', (0, {0: 'X', 1: 'Y', 2: 'Z', 3: 'NORMAL', 4: 'RGB_TO_XYZ', 5: 'CUSTOM_NORMAL'}), 'NORMAL'),
+        ('space', 'space', 'e', (0, {0: 'LOCAL', 1: 'GLOBAL'}), 'LOCAL'),
+        ('invert_vertex_group', 'flag', 'b', (1, False), False),
+        ('texture', 'texture', 'r', None, None),
+        ('texture_coords', 'texmapping', 'e', (0, {0: 'LOCAL', 1: 'GLOBAL', 2: 'OBJECT', 3: 'UV'}), 'LOCAL'),
+        ('uv_layer', 'uvlayer_name', 's', None, ''),
+        ('texture_coords_object', 'map_object', 'r', None, None),
+        ('texture_coords_bone', 'map_bone', 's', None, ''),
+    ),
+    'MOD/EDGE_SPLIT': (
+        ('split_angle', 'split_angle', 'v', None, 0.5235988),
+        ('use_edge_angle', 'flags', 'b', (2, False), True),
+        ('use_edge_sharp', 'flags', 'b', (4, False), True),
+    ),
+    'MOD/EXPLODE': (
+        ('protect', 'protect', 'v', None, 0.0),
+        ('use_edge_cut', 'flag', 'b', (4, False), False),
+        ('show_unborn', 'flag', 'b', (8, False), True),
+        ('show_alive', 'flag', 'b', (16, False), True),
+        ('show_dead', 'flag', 'b', (32, False), True),
+        ('use_size', 'flag', 'b', (2, False), False),
+        ('particle_uv', 'uvname', 's', None, ''),
+        ('invert_vertex_group', 'flag', 'b', (64, False), False),
+    ),
+    'MOD/HOOK': (
+        ('strength', 'force', 'v', None, 1.0),
+        ('falloff_type', 'falloff_type', 'e', (0, {0: 'NONE', 1: 'CURVE', 2: 'SHARP', 3: 'SMOOTH', 4: 'ROOT', 5: 'LINEAR', 6: 'CONSTANT', 7: 'SPHERE', 8: 'INVERSE_SQUARE'}), 'SMOOTH'),
+        ('falloff_radius', 'falloff', 'v', None, 0.0),
+        ('center', 'cent', 'v', None, (0.0, 0.0, 0.0)),
+        ('object', 'object', 'r', None, None),
+        ('subtarget', 'subtarget', 's', None, ''),
+        ('use_falloff_uniform', 'flag', 'b', (1, False), False),
+        ('vertex_group', 'name', 's', None, ''),
+        ('invert_vertex_group', 'flag', 'b', (2, False), False),
+    ),
+    'MOD/LAPLACIANDEFORM': (
+        ('vertex_group', 'anchor_grp_name', 's', None, ''),
+        ('iterations', 'repeat', 'v', None, 1),
+        ('invert_vertex_group', 'flag', 'b', (2, False), False),
+    ),
+    'MOD/LAPLACIANSMOOTH': (
+        ('use_x', 'flag', 'b', (2, False), True),
+        ('use_y', 'flag', 'b', (4, False), True),
+        ('use_z', 'flag', 'b', (8, False), True),
+        ('use_volume_preserve', 'flag', 'b', (16, False), True),
+        ('use_normalized', 'flag', 'b', (32, False), True),
+        ('lambda_factor', 'lambda_', 'v', None, 0.01),
+        ('lambda_border', 'lambda_border', 'v', None, 0.01),
+        ('iterations', 'repeat', 'v', None, 1),
+        ('vertex_group', 'defgrp_name', 's', None, ''),
+        ('invert_vertex_group', 'flag', 'b', (64, False), False),
+    ),
+    'MOD/LATTICE': (
+        ('object', 'object', 'r', None, None),
+        ('vertex_group', 'name', 's', None, ''),
+        ('invert_vertex_group', 'flag', 'b', (1, False), False),
+        ('strength', 'strength', 'v', None, 1.0),
+    ),
+    'MOD/MASK': (
+        ('mode', 'mode', 'e', (0, {0: 'VERTEX_GROUP', 1: 'ARMATURE'}), 'VERTEX_GROUP'),
+        ('armature', 'ob_arm', 'r', None, None),
+        ('vertex_group', 'vgroup', 's', None, ''),
+        ('invert_vertex_group', 'flag', 'b', (1, False), False),
+        ('use_smooth', 'flag', 'b', (2, False), False),
+        ('threshold', 'threshold', 'v', None, 0.0),
+    ),
+    'MOD/MESH_CACHE': (
+        ('cache_format', 'type', 'e', (0, {1: 'MDD', 2: 'PC2'}), 'MDD'),
+        ('interpolation', 'interp', 'e', (0, {0: 'NONE', 1: 'LINEAR'}), 'LINEAR'),
+        ('time_mode', 'time_mode', 'e', (0, {0: 'FRAME', 1: 'TIME', 2: 'FACTOR'}), 'FRAME'),
+        ('play_mode', 'play_mode', 'e', (0, {0: 'SCENE', 1: 'CUSTOM'}), 'SCENE'),
+        ('deform_mode', 'deform_mode', 'e', (0, {0: 'OVERWRITE', 1: 'INTEGRATE'}), 'OVERWRITE'),
+        ('factor', 'factor', 'v', None, 1.0),
+        ('vertex_group', 'defgrp_name', 's', None, ''),
+        ('invert_vertex_group', 'flag', 'b', (1, False), False),
+        ('forward_axis', 'forward_axis', 'e', (0, {0: 'POS_X', 1: 'POS_Y', 2: 'POS_Z', 3: 'NEG_X', 4: 'NEG_Y', 5: 'NEG_Z'}), 'POS_Y'),
+        ('up_axis', 'up_axis', 'e', (0, {0: 'POS_X', 1: 'POS_Y', 2: 'POS_Z', 3: 'NEG_X', 4: 'NEG_Y', 5: 'NEG_Z'}), 'POS_Z'),
+        ('flip_axis', 'flip_axis', 'B', ((1, 2, 4), False), None),
+        ('frame_start', 'frame_start', 'v', None, 0.0),
+        ('frame_scale', 'frame_scale', 'v', None, 1.0),
+        ('eval_frame', 'eval_frame', 'v', None, 0.0),
+        ('eval_time', 'eval_time', 'v', None, 0.0),
+        ('eval_factor', 'eval_factor', 'v', None, 0.0),
+        ('filepath', 'filepath', 's', None, ''),
+    ),
+    'MOD/MESH_DEFORM': (
+        ('object', 'object', 'r', None, None),
+        ('invert_vertex_group', 'flag', 'b', (1, False), False),
+        ('vertex_group', 'defgrp_name', 's', None, ''),
+        ('precision', 'gridsize', 'v', None, 5),
+        ('use_dynamic_bind', 'flag', 'b', (2, False), False),
+    ),
+    'MOD/MESH_SEQUENCE_CACHE': (
+        ('object_path', 'object_path', 's', None, ''),
+        ('read_data', 'read_flag', 'E', {1: 'VERT', 2: 'POLY', 4: 'UV', 8: 'COLOR', 32: 'ATTRIBUTES'}, None),
+        ('use_vertex_interpolation', 'read_flag', 'b', (16, False), None),
+        ('velocity_scale', 'velocity_scale', 'v', None, 1.0),
+    ),
+    'MOD/MIRROR': (
+        ('use_axis', 'flag', 'B', ((8, 16, 32), False), (True, False, False)),
+        ('use_bisect_axis', 'flag', 'B', ((256, 512, 1024), False), (False, False, False)),
+        ('use_bisect_flip_axis', 'flag', 'B', ((2048, 4096, 8192), False), (False, False, False)),
+        ('use_clip', 'flag', 'b', (1, False), False),
+        ('use_mirror_vertex_groups', 'flag', 'b', (64, False), True),
+        ('use_mirror_merge', 'flag', 'b', (128, True), True),
+        ('use_mirror_u', 'flag', 'b', (2, False), False),
+        ('use_mirror_v', 'flag', 'b', (4, False), False),
+        ('use_mirror_udim', 'flag', 'b', (16384, False), False),
+        ('mirror_offset_u', 'uv_offset.0', 'v', None, 0.0),
+        ('mirror_offset_v', 'uv_offset.1', 'v', None, 0.0),
+        ('offset_u', 'uv_offset_copy.0', 'v', None, 0.0),
+        ('offset_v', 'uv_offset_copy.1', 'v', None, 0.0),
+        ('merge_threshold', 'tolerance', 'v', None, 0.001),
+        ('bisect_threshold', 'bisect_threshold', 'v', None, 0.001),
+        ('mirror_object', 'mirror_ob', 'r', None, None),
+    ),
+    'MOD/MULTIRES': (
+        ('uv_smooth', 'uv_smooth', 'e', (0, {0: 'NONE', 1: 'PRESERVE_CORNERS', 2: 'PRESERVE_CORNERS_AND_JUNCTIONS', 3: 'PRESERVE_CORNERS_JUNCTIONS_AND_CONCAVE', 4: 'PRESERVE_BOUNDARIES', 5: 'SMOOTH_ALL'}), 'PRESERVE_BOUNDARIES'),
+        ('quality', 'quality', 'v', None, 4),
+        ('boundary_smooth', 'boundary_smooth', 'e', (0, {0: 'ALL', 1: 'PRESERVE_CORNERS'}), 'ALL'),
+        ('show_only_control_edges', 'flags', 'b', (1, False), True),
+        ('use_creases', 'flags', 'b', (4, False), True),
+        ('use_custom_normals', 'flags', 'b', (8, False), False),
+        ('use_sculpt_base_mesh', 'flags', 'b', (16, False), False),
+    ),
+    'MOD/NORMAL_EDIT': (
+        ('mode', 'mode', 'e', (0, {0: 'RADIAL', 1: 'DIRECTIONAL'}), 'RADIAL'),
+        ('offset', 'offset', 'v', None, (0.0, 0.0, 0.0)),
+        ('mix_mode', 'mix_mode', 'e', (0, {0: 'COPY', 1: 'ADD', 2: 'SUB', 3: 'MUL'}), 'COPY'),
+        ('mix_factor', 'mix_factor', 'v', None, 1.0),
+        ('mix_limit', 'mix_limit', 'v', None, 3.141593),
+        ('no_polynors_fix', 'flag', 'b', (4, False), False),
+        ('vertex_group', 'defgrp_name', 's', None, ''),
+        ('invert_vertex_group', 'flag', 'b', (1, False), False),
+        ('target', 'target', 'r', None, None),
+        ('use_direction_parallel', 'flag', 'b', (2, False), False),
+    ),
+    'MOD/OCEAN': (
+        ('geometry_mode', 'geometry_mode', 'e', (0, {0: 'GENERATE', 1: 'DISPLACE'}), 'GENERATE'),
+        ('size', 'size', 'v', None, 1.0),
+        ('repeat_x', 'repeat_x', 'v', None, 1),
+        ('repeat_y', 'repeat_y', 'v', None, 1),
+        ('use_normals', 'flag', 'b', (2, False), False),
+        ('use_foam', 'flag', 'b', (1, False), False),
+        ('use_spray', 'flag', 'b', (4, False), False),
+        ('invert_spray', 'flag', 'b', (8, False), False),
+        ('spray_layer_name', 'spraylayername', 's', None, ''),
+        ('resolution', 'resolution', 'v', None, 7),
+        ('viewport_resolution', 'viewport_resolution', 'v', None, 7),
+        ('spatial_size', 'spatial_size', 'v', None, 50),
+        ('wind_velocity', 'wind_velocity', 'v', None, 30.0),
+        ('damping', 'damp', 'v', None, 0.5),
+        ('wave_scale_min', 'smallest_wave', 'v', None, 0.01),
+        ('wave_alignment', 'wave_alignment', 'v', None, 0.0),
+        ('wave_direction', 'wave_direction', 'v', None, 0.0),
+        ('wave_scale', 'wave_scale', 'v', None, 1.0),
+        ('depth', 'depth', 'v', None, 200.0),
+        ('foam_coverage', 'foam_coverage', 'v', None, 0.0),
+        ('bake_foam_fade', 'foam_fade', 'v', None, 0.98),
+        ('foam_layer_name', 'foamlayername', 's', None, ''),
+        ('choppiness', 'chop_amount', 'v', None, 1.0),
+        ('time', 'time', 'v', None, 1.0),
+        ('spectrum', 'spectrum', 'e', (0, {0: 'PHILLIPS', 1: 'PIERSON_MOSKOWITZ', 2: 'JONSWAP', 3: 'TEXEL_MARSEN_ARSLOE'}), 'PHILLIPS'),
+        ('fetch_jonswap', 'fetch_jonswap', 'v', None, 120.0),
+        ('sharpen_peak_jonswap', 'sharpen_peak_jonswap', 'v', None, 0.0),
+        ('random_seed', 'seed', 'v', None, 0),
+        ('frame_start', 'bakestart', 'v', None, 1),
+        ('frame_end', 'bakeend', 'v', None, 250),
+    ),
+    'MOD/PARTICLE_INSTANCE': (
+        ('object', 'ob', 'r', None, None),
+        ('particle_system_index', 'psys', 'v', None, 1),
+        ('axis', 'axis', 'e', (0, {0: 'X', 1: 'Y', 2: 'Z'}), 'Z'),
+        ('space', 'space', 'e', (0, {0: 'WORLD', 1: 'LOCAL'}), 'WORLD'),
+        ('use_normal', 'flag', 'b', (1, False), True),
+        ('use_children', 'flag', 'b', (2, False), False),
+        ('use_path', 'flag', 'b', (4, False), False),
+        ('show_unborn', 'flag', 'b', (8, False), True),
+        ('show_alive', 'flag', 'b', (16, False), True),
+        ('show_dead', 'flag', 'b', (32, False), True),
+        ('use_preserve_shape', 'flag', 'b', (64, False), False),
+        ('use_size', 'flag', 'b', (128, False), False),
+        ('position', 'position', 'v', None, 1.0),
+        ('random_position', 'random_position', 'v', None, 0.0),
+        ('rotation', 'rotation', 'v', None, 0.0),
+        ('random_rotation', 'random_rotation', 'v', None, 0.0),
+        ('particle_amount', 'particle_amount', 'v', None, 1.0),
+        ('particle_offset', 'particle_offset', 'v', None, 0.0),
+        ('index_layer_name', 'index_layer_name', 's', None, ''),
+        ('value_layer_name', 'value_layer_name', 's', None, ''),
+    ),
+    'MOD/REMESH': (
+        ('mode', 'mode', 'e', (0, {0: 'BLOCKS', 1: 'SMOOTH', 2: 'SHARP', 3: 'VOXEL'}), 'VOXEL'),
+        ('scale', 'scale', 'v', None, 0.9),
+        ('threshold', 'threshold', 'v', None, 1.0),
+        ('octree_depth', 'depth', 'v', None, 4),
+        ('sharpness', 'hermite_num', 'v', None, 1.0),
+        ('voxel_size', 'voxel_size', 'v', None, 0.1),
+        ('adaptivity', 'adaptivity', 'v', None, 0.0),
+        ('use_remove_disconnected', 'flag', 'b', (1, False), True),
+        ('use_smooth_shade', 'flag', 'b', (2, False), False),
+    ),
+    'MOD/SCREW': (
+        ('object', 'ob_axis', 'r', None, None),
+        ('steps', 'steps', 'v', None, 16),
+        ('render_steps', 'render_steps', 'v', None, 16),
+        ('iterations', 'iter', 'v', None, 1),
+        ('axis', 'axis', 'e', (0, {0: 'X', 1: 'Y', 2: 'Z'}), 'Z'),
+        ('angle', 'angle', 'v', None, 6.283185),
+        ('screw_offset', 'screw_ofs', 'v', None, 0.0),
+        ('merge_threshold', 'merge_dist', 'v', None, 0.01),
+        ('use_normal_flip', 'flag', 'b', (1, False), False),
+        ('use_normal_calculate', 'flag', 'b', (2, False), False),
+        ('use_object_screw_offset', 'flag', 'b', (4, False), False),
+        ('use_merge_vertices', 'flag', 'b', (256, False), False),
+        ('use_smooth_shade', 'flag', 'b', (32, False), True),
+        ('use_stretch_u', 'flag', 'b', (64, False), False),
+        ('use_stretch_v', 'flag', 'b', (128, False), False),
+    ),
+    'MOD/SHRINKWRAP': (
+        ('wrap_method', 'shrinkType', 'e', (0, {0: 'NEAREST_SURFACEPOINT', 1: 'PROJECT', 2: 'NEAREST_VERTEX', 3: 'TARGET_PROJECT'}), 'NEAREST_SURFACEPOINT'),
+        ('wrap_mode', 'shrinkMode', 'e', (0, {0: 'ON_SURFACE', 1: 'INSIDE', 2: 'OUTSIDE', 3: 'OUTSIDE_SURFACE', 4: 'ABOVE_SURFACE'}), 'ON_SURFACE'),
+        ('cull_face', 'shrinkOpts', 'e', (24, {0: 'OFF', 8: 'FRONT', 16: 'BACK'}), 'OFF'),
+        ('target', 'target', 'r', None, None),
+        ('auxiliary_target', 'auxTarget', 'r', None, None),
+        ('vertex_group', 'vgroup_name', 's', None, ''),
+        ('offset', 'keepDist', 'v', None, 0.0),
+        ('project_limit', 'projLimit', 'v', None, 0.0),
+        ('use_project_x', 'projAxis', 'b', (1, False), False),
+        ('use_project_y', 'projAxis', 'b', (2, False), False),
+        ('use_project_z', 'projAxis', 'b', (4, False), False),
+        ('subsurf_levels', 'subsurfLevels', 'v', None, 0),
+        ('use_negative_direction', 'shrinkOpts', 'b', (2, False), False),
+        ('use_positive_direction', 'shrinkOpts', 'b', (1, False), True),
+        ('use_invert_cull', 'shrinkOpts', 'b', (128, False), False),
+        ('invert_vertex_group', 'shrinkOpts', 'b', (64, False), False),
+    ),
+    'MOD/SIMPLE_DEFORM': (
+        ('deform_method', 'mode', 'e', (0, {1: 'TWIST', 2: 'BEND', 3: 'TAPER', 4: 'STRETCH'}), 'TWIST'),
+        ('vertex_group', 'vgroup_name', 's', None, ''),
+        ('deform_axis', 'deform_axis', 'e', (0, {0: 'X', 1: 'Y', 2: 'Z'}), 'X'),
+        ('origin', 'origin', 'r', None, None),
+        ('factor', 'factor', 'v', None, 0.7853982),
+        ('angle', 'factor', 'v', None, 0.7853982),
+        ('limits', 'limit', 'v', None, (0.0, 1.0)),
+        ('lock_x', 'axis', 'b', (1, False), False),
+        ('lock_y', 'axis', 'b', (2, False), False),
+        ('lock_z', 'axis', 'b', (4, False), False),
+        ('invert_vertex_group', 'flag', 'b', (1, False), False),
+    ),
+    'MOD/SKIN': (
+        ('branch_smoothing', 'branch_smoothing', 'v', None, 0.0),
+        ('use_smooth_shade', 'flag', 'b', (1, False), False),
+        ('use_x_symmetry', 'symmetry_axes', 'b', (1, False), True),
+        ('use_y_symmetry', 'symmetry_axes', 'b', (2, False), False),
+        ('use_z_symmetry', 'symmetry_axes', 'b', (4, False), False),
+    ),
+    'MOD/SMOOTH': (
+        ('use_x', 'flag', 'b', (2, False), True),
+        ('use_y', 'flag', 'b', (4, False), True),
+        ('use_z', 'flag', 'b', (8, False), True),
+        ('factor', 'fac', 'v', None, 0.5),
+        ('iterations', 'repeat', 'v', None, 1),
+        ('vertex_group', 'defgrp_name', 's', None, ''),
+        ('invert_vertex_group', 'flag', 'b', (1, False), False),
+    ),
+    'MOD/SOLIDIFY': (
+        ('solidify_mode', 'mode', 'e', (0, {0: 'EXTRUDE', 1: 'NON_MANIFOLD'}), 'EXTRUDE'),
+        ('thickness', 'offset', 'v', None, 0.01),
+        ('thickness_clamp', 'offset_clamp', 'v', None, 0.0),
+        ('use_thickness_angle_clamp', 'flag', 'b', (128, False), False),
+        ('thickness_vertex_group', 'offset_fac_vg', 'v', None, 0.0),
+        ('offset', 'offset_fac', 'v', None, -1.0),
+        ('edge_crease_inner', 'crease_inner', 'v', None, 0.0),
+        ('edge_crease_outer', 'crease_outer', 'v', None, 0.0),
+        ('edge_crease_rim', 'crease_rim', 'v', None, 0.0),
+        ('material_offset', 'mat_ofs', 'v', None, 0),
+        ('material_offset_rim', 'mat_ofs_rim', 'v', None, 0),
+        ('vertex_group', 'defgrp_name', 's', None, ''),
+        ('shell_vertex_group', 'shell_defgrp_name', 's', None, ''),
+        ('rim_vertex_group', 'rim_defgrp_name', 's', None, ''),
+        ('use_rim', 'flag', 'b', (1, False), True),
+        ('use_even_offset', 'flag', 'b', (2, False), False),
+        ('use_quality_normals', 'flag', 'b', (4, False), False),
+        ('invert_vertex_group', 'flag', 'b', (8, False), False),
+        ('use_flat_faces', 'flag', 'b', (256, False), False),
+        ('use_flip_normals', 'flag', 'b', (32, False), False),
+        ('use_rim_only', 'flag', 'b', (64, False), False),
+        ('nonmanifold_thickness_mode', 'nonmanifold_offset_mode', 'e', (0, {0: 'FIXED', 1: 'EVEN', 2: 'CONSTRAINTS'}), 'CONSTRAINTS'),
+        ('nonmanifold_boundary_mode', 'nonmanifold_boundary_mode', 'e', (0, {0: 'NONE', 1: 'ROUND', 2: 'FLAT'}), 'NONE'),
+        ('nonmanifold_merge_threshold', 'merge_tolerance', 'v', None, 0.0001),
+        ('bevel_convex', 'bevel_convex', 'v', None, 0.0),
+    ),
+    'MOD/SUBSURF': (
+        ('uv_smooth', 'uv_smooth', 'e', (0, {0: 'NONE', 1: 'PRESERVE_CORNERS', 2: 'PRESERVE_CORNERS_AND_JUNCTIONS', 3: 'PRESERVE_CORNERS_JUNCTIONS_AND_CONCAVE', 4: 'PRESERVE_BOUNDARIES', 5: 'SMOOTH_ALL'}), 'PRESERVE_BOUNDARIES'),
+        ('quality', 'quality', 'v', None, 3),
+        ('boundary_smooth', 'boundary_smooth', 'e', (0, {0: 'ALL', 1: 'PRESERVE_CORNERS'}), 'ALL'),
+        ('subdivision_type', 'subdivType', 'e', (0, {0: 'CATMULL_CLARK', 1: 'SIMPLE'}), 'CATMULL_CLARK'),
+        ('levels', 'levels', 'v', None, 1),
+        ('render_levels', 'renderLevels', 'v', None, 2),
+        ('show_only_control_edges', 'flags', 'b', (4, False), True),
+        ('use_creases', 'flags', 'b', (16, False), True),
+        ('use_custom_normals', 'flags', 'b', (32, False), False),
+        ('use_limit_surface', 'flags', 'b', (64, True), True),
+        ('use_adaptive_subdivision', 'flags', 'b', (128, False), False),
+        ('adaptive_space', 'adaptive_space', 'e', (0, {0: 'PIXEL', 1: 'OBJECT'}), 'PIXEL'),
+        ('adaptive_pixel_size', 'adaptive_pixel_size', 'v', None, 1.0),
+        ('adaptive_object_edge_length', 'adaptive_object_edge_length', 'v', None, 0.01),
+        ('open_adaptive_subdivision_panel', 'modifier.layout_panel_open_flag', 'b', (1, False), False),
+        ('open_advanced_panel', 'modifier.layout_panel_open_flag', 'b', (2, False), False),
+    ),
+    'MOD/SURFACE_DEFORM': (
+        ('target', 'target', 'r', None, None),
+        ('falloff', 'falloff', 'v', None, 4.0),
+        ('vertex_group', 'defgrp_name', 's', None, ''),
+        ('invert_vertex_group', 'flags', 'b', (2, False), False),
+        ('use_sparse_bind', 'flags', 'b', (4, False), False),
+        ('strength', 'strength', 'v', None, 1.0),
+    ),
+    'MOD/TRIANGULATE': (
+        ('quad_method', 'quad_method', 'e', (0, {0: 'BEAUTY', 1: 'FIXED', 2: 'FIXED_ALTERNATE', 3: 'SHORTEST_DIAGONAL', 4: 'LONGEST_DIAGONAL'}), 'SHORTEST_DIAGONAL'),
+        ('ngon_method', 'ngon_method', 'e', (0, {0: 'BEAUTY', 1: 'CLIP'}), 'BEAUTY'),
+        ('min_vertices', 'min_vertices', 'v', None, 4),
+        ('keep_custom_normals', 'flag', 'b', (2, False), False),
+    ),
+    'MOD/UV_PROJECT': (
+        ('uv_layer', 'uvlayer_name', 's', None, ''),
+        ('projector_count', 'num_projectors', 'v', None, 1),
+        ('aspect_x', 'aspectx', 'v', None, 1.0),
+        ('aspect_y', 'aspecty', 'v', None, 1.0),
+        ('scale_x', 'scalex', 'v', None, 1.0),
+        ('scale_y', 'scaley', 'v', None, 1.0),
+    ),
+    'MOD/UV_WARP': (
+        ('axis_u', 'axis_u', 'e', (0, {0: 'X', 1: 'Y', 2: 'Z'}), 'X'),
+        ('axis_v', 'axis_v', 'e', (0, {0: 'X', 1: 'Y', 2: 'Z'}), 'Y'),
+        ('center', 'center', 'v', None, (0.5, 0.5)),
+        ('offset', 'offset', 'v', None, (0.0, 0.0)),
+        ('scale', 'scale', 'v', None, (1.0, 1.0)),
+        ('rotation', 'rotation', 'v', None, 0.0),
+        ('object_from', 'object_src', 'r', None, None),
+        ('bone_from', 'bone_src', 's', None, ''),
+        ('object_to', 'object_dst', 'r', None, None),
+        ('bone_to', 'bone_dst', 's', None, ''),
+        ('vertex_group', 'vgroup_name', 's', None, ''),
+        ('invert_vertex_group', 'flag', 'b', (1, False), False),
+        ('uv_layer', 'uvlayer_name', 's', None, ''),
+    ),
+    'MOD/VERTEX_WEIGHT_EDIT': (
+        ('vertex_group', 'defgrp_name', 's', None, ''),
+        ('falloff_type', 'falloff_type', 'e', (0, {0: 'LINEAR', 1: 'CURVE', 2: 'SHARP', 3: 'SMOOTH', 4: 'ROOT', 7: 'ICON_SPHERECURVE', 8: 'RANDOM', 9: 'STEP'}), 'LINEAR'),
+        ('invert_falloff', 'edit_flags', 'b', (2, False), False),
+        ('normalize', 'edit_flags', 'b', (1, False), False),
+        ('use_add', 'edit_flags', 'b', (8, False), False),
+        ('use_remove', 'edit_flags', 'b', (16, False), False),
+        ('default_weight', 'default_weight', 'v', None, 0.0),
+        ('add_threshold', 'add_threshold', 'v', None, 0.01),
+        ('remove_threshold', 'rem_threshold', 'v', None, 0.01),
+        ('mask_constant', 'mask_constant', 'v', None, 1.0),
+        ('mask_vertex_group', 'mask_defgrp_name', 's', None, ''),
+        ('invert_mask_vertex_group', 'edit_flags', 'b', (4, False), False),
+        ('mask_texture', 'mask_texture', 'r', None, None),
+        ('mask_tex_use_channel', 'mask_tex_use_channel', 'e', (0, {1: 'INT', 2: 'RED', 3: 'GREEN', 4: 'BLUE', 5: 'HUE', 6: 'SAT', 7: 'VAL', 8: 'ALPHA'}), 'INT'),
+        ('mask_tex_mapping', 'mask_tex_mapping', 'e', (0, {0: 'LOCAL', 1: 'GLOBAL', 2: 'OBJECT', 3: 'UV'}), 'LOCAL'),
+        ('mask_tex_uv_layer', 'mask_tex_uvlayer_name', 's', None, ''),
+        ('mask_tex_map_object', 'mask_tex_map_obj', 'r', None, None),
+        ('mask_tex_map_bone', 'mask_tex_map_bone', 's', None, ''),
+    ),
+    'MOD/VERTEX_WEIGHT_MIX': (
+        ('vertex_group_a', 'defgrp_name_a', 's', None, ''),
+        ('vertex_group_b', 'defgrp_name_b', 's', None, ''),
+        ('invert_vertex_group_a', 'flag', 'b', (4, False), False),
+        ('invert_vertex_group_b', 'flag', 'b', (8, False), False),
+        ('default_weight_a', 'default_weight_a', 'v', None, 0.0),
+        ('default_weight_b', 'default_weight_b', 'v', None, 0.0),
+        ('mix_mode', 'mix_mode', 'e', (0, {1: 'SET', 2: 'ADD', 3: 'SUB', 4: 'MUL', 5: 'DIV', 6: 'DIF', 7: 'AVG', 8: 'MIN', 9: 'MAX'}), 'SET'),
+        ('mix_set', 'mix_set', 'e', (0, {1: 'ALL', 2: 'A', 3: 'B', 4: 'OR', 5: 'AND'}), 'AND'),
+        ('normalize', 'flag', 'b', (2, False), False),
+        ('mask_constant', 'mask_constant', 'v', None, 1.0),
+        ('mask_vertex_group', 'mask_defgrp_name', 's', None, ''),
+        ('invert_mask_vertex_group', 'flag', 'b', (1, False), False),
+        ('mask_texture', 'mask_texture', 'r', None, None),
+        ('mask_tex_use_channel', 'mask_tex_use_channel', 'e', (0, {1: 'INT', 2: 'RED', 3: 'GREEN', 4: 'BLUE', 5: 'HUE', 6: 'SAT', 7: 'VAL', 8: 'ALPHA'}), 'INT'),
+        ('mask_tex_mapping', 'mask_tex_mapping', 'e', (0, {0: 'LOCAL', 1: 'GLOBAL', 2: 'OBJECT', 3: 'UV'}), 'LOCAL'),
+        ('mask_tex_uv_layer', 'mask_tex_uvlayer_name', 's', None, ''),
+        ('mask_tex_map_object', 'mask_tex_map_obj', 'r', None, None),
+        ('mask_tex_map_bone', 'mask_tex_map_bone', 's', None, ''),
+    ),
+    'MOD/VERTEX_WEIGHT_PROXIMITY': (
+        ('vertex_group', 'defgrp_name', 's', None, ''),
+        ('proximity_mode', 'proximity_mode', 'e', (0, {1: 'OBJECT', 2: 'GEOMETRY'}), 'OBJECT'),
+        ('proximity_geometry', 'proximity_flags', 'E', {1: 'VERTEX', 2: 'EDGE', 4: 'FACE'}, ('VERTEX',)),
+        ('target', 'proximity_ob_target', 'r', None, None),
+        ('min_dist', 'min_dist', 'v', None, 0.0),
+        ('max_dist', 'max_dist', 'v', None, 1.0),
+        ('falloff_type', 'falloff_type', 'e', (0, {0: 'LINEAR', 1: 'CURVE', 2: 'SHARP', 3: 'SMOOTH', 4: 'ROOT', 7: 'ICON_SPHERECURVE', 8: 'RANDOM', 9: 'STEP'}), 'LINEAR'),
+        ('invert_falloff', 'proximity_flags', 'b', (16, False), False),
+        ('normalize', 'proximity_flags', 'b', (32, False), False),
+        ('mask_constant', 'mask_constant', 'v', None, 1.0),
+        ('mask_vertex_group', 'mask_defgrp_name', 's', None, ''),
+        ('invert_mask_vertex_group', 'proximity_flags', 'b', (8, False), False),
+        ('mask_texture', 'mask_texture', 'r', None, None),
+        ('mask_tex_use_channel', 'mask_tex_use_channel', 'e', (0, {1: 'INT', 2: 'RED', 3: 'GREEN', 4: 'BLUE', 5: 'HUE', 6: 'SAT', 7: 'VAL', 8: 'ALPHA'}), 'INT'),
+        ('mask_tex_mapping', 'mask_tex_mapping', 'e', (0, {0: 'LOCAL', 1: 'GLOBAL', 2: 'OBJECT', 3: 'UV'}), 'LOCAL'),
+        ('mask_tex_uv_layer', 'mask_tex_uvlayer_name', 's', None, ''),
+        ('mask_tex_map_object', 'mask_tex_map_obj', 'r', None, None),
+        ('mask_tex_map_bone', 'mask_tex_map_bone', 's', None, ''),
+    ),
+    'MOD/VOLUME_TO_MESH': (
+        ('object', 'object', 'r', None, None),
+        ('threshold', 'threshold', 'v', None, 0.1),
+        ('adaptivity', 'adaptivity', 'v', None, 0.0),
+        ('use_smooth_shade', 'flag', 'b', (1, False), False),
+        ('grid_name', 'grid_name', 's', None, 'density'),
+        ('resolution_mode', 'resolution_mode', 'e', (0, {0: 'GRID', 1: 'VOXEL_AMOUNT', 2: 'VOXEL_SIZE'}), 'GRID'),
+        ('voxel_size', 'voxel_size', 'v', None, 0.1),
+        ('voxel_amount', 'voxel_amount', 'v', None, 32),
+    ),
+    'MOD/WARP': (
+        ('object_from', 'object_from', 'r', None, None),
+        ('bone_from', 'bone_from', 's', None, ''),
+        ('object_to', 'object_to', 'r', None, None),
+        ('bone_to', 'bone_to', 's', None, ''),
+        ('strength', 'strength', 'v', None, 1.0),
+        ('falloff_type', 'falloff_type', 'e', (0, {0: 'NONE', 1: 'CURVE', 2: 'SHARP', 3: 'SMOOTH', 4: 'ROOT', 5: 'LINEAR', 6: 'CONSTANT', 7: 'SPHERE', 8: 'INVERSE_SQUARE'}), 'SMOOTH'),
+        ('falloff_radius', 'falloff_radius', 'v', None, 1.0),
+        ('use_volume_preserve', 'flag', 'b', (1, False), False),
+        ('vertex_group', 'defgrp_name', 's', None, ''),
+        ('invert_vertex_group', 'flag', 'b', (2, False), False),
+        ('texture', 'texture', 'r', None, None),
+        ('texture_coords', 'texmapping', 'e', (0, {0: 'LOCAL', 1: 'GLOBAL', 2: 'OBJECT', 3: 'UV'}), 'LOCAL'),
+        ('uv_layer', 'uvlayer_name', 's', None, ''),
+        ('texture_coords_object', 'map_object', 'r', None, None),
+        ('texture_coords_bone', 'map_bone', 's', None, ''),
+    ),
+    'MOD/WAVE': (
+        ('use_x', 'flag', 'b', (2, False), True),
+        ('use_y', 'flag', 'b', (4, False), True),
+        ('use_cyclic', 'flag', 'b', (8, False), True),
+        ('use_normal', 'flag', 'b', (16, False), False),
+        ('use_normal_x', 'flag', 'b', (32, False), True),
+        ('use_normal_y', 'flag', 'b', (64, False), True),
+        ('use_normal_z', 'flag', 'b', (128, False), True),
+        ('time_offset', 'timeoffs', 'v', None, 0.0),
+        ('lifetime', 'lifetime', 'v', None, 0.0),
+        ('damping_time', 'damp', 'v', None, 10.0),
+        ('falloff_radius', 'falloff', 'v', None, 0.0),
+        ('start_position_x', 'startx', 'v', None, 0.0),
+        ('start_position_y', 'starty', 'v', None, 0.0),
+        ('start_position_object', 'objectcenter', 'r', None, None),
+        ('vertex_group', 'defgrp_name', 's', None, ''),
+        ('invert_vertex_group', 'flag', 'b', (1, False), False),
+        ('speed', 'speed', 'v', None, 0.25),
+        ('narrowness', 'narrow', 'v', None, 1.5),
+        ('texture', 'texture', 'r', None, None),
+        ('texture_coords', 'texmapping', 'e', (0, {0: 'LOCAL', 1: 'GLOBAL', 2: 'OBJECT', 3: 'UV'}), 'LOCAL'),
+        ('uv_layer', 'uvlayer_name', 's', None, ''),
+        ('texture_coords_object', 'map_object', 'r', None, None),
+        ('texture_coords_bone', 'map_bone', 's', None, ''),
+    ),
+    'MOD/WEIGHTED_NORMAL': (
+        ('weight', 'weight', 'v', None, 50),
+        ('mode', 'mode', 'e', (0, {0: 'FACE_AREA', 1: 'CORNER_ANGLE', 2: 'FACE_AREA_WITH_ANGLE'}), 'FACE_AREA'),
+        ('thresh', 'thresh', 'v', None, 0.01),
+        ('keep_sharp', 'flag', 'b', (1, False), False),
+        ('vertex_group', 'defgrp_name', 's', None, ''),
+        ('invert_vertex_group', 'flag', 'b', (2, False), False),
+        ('use_face_influence', 'flag', 'b', (4, False), False),
+    ),
+    'MOD/WELD': (
+        ('mode', 'mode', 'e', (0, {0: 'ALL', 1: 'CONNECTED'}), 'ALL'),
+        ('merge_threshold', 'merge_dist', 'v', None, 0.001),
+        ('vertex_group', 'defgrp_name', 's', None, ''),
+        ('invert_vertex_group', 'flag', 'b', (1, False), False),
+        ('loose_edges', 'flag', 'b', (2, False), False),
+    ),
+    'MOD/WIREFRAME': (
+        ('thickness', 'offset', 'v', None, 0.02),
+        ('thickness_vertex_group', 'offset_fac_vg', 'v', None, 0.0),
+        ('offset', 'offset_fac', 'v', None, 0.0),
+        ('use_replace', 'flag', 'b', (2, False), True),
+        ('use_boundary', 'flag', 'b', (4, False), False),
+        ('use_even_offset', 'flag', 'b', (8, False), True),
+        ('use_relative_offset', 'flag', 'b', (16, False), False),
+        ('use_crease', 'flag', 'b', (32, False), False),
+        ('crease_weight', 'crease_weight', 'v', None, 1.0),
+        ('material_offset', 'mat_ofs', 'v', None, 0),
+        ('vertex_group', 'defgrp_name', 's', None, ''),
+        ('invert_vertex_group', 'flag', 'b', (1, False), False),
+    ),
+    'MODBASE': (
+        ('show_viewport', 'modifier.mode', 'b', (1, False), True),
+        ('show_render', 'modifier.mode', 'b', (2, False), True),
+        ('show_in_editmode', 'modifier.mode', 'b', (4, False), None),
+        ('show_on_cage', 'modifier.mode', 'b', (8, False), False),
+        ('use_apply_on_spline', 'modifier.mode', 'b', (64, False), False),
+        ('use_pin_to_last', 'modifier.flag', 'b', (16, False), False),
+    ),
+    'NODE/*': (
+        ('label', 'label', 's', None, ''),
+        ('color', 'color', 'v', None, (0.608, 0.608, 0.608)),
+        ('mute', 'flag', 'b', (512, False), False),
+    ),
+    'NODE/FunctionNodeAlignEulerToVector': (
+        ('axis', 'custom1', 'e', (0, {0: 'X', 1: 'Y', 2: 'Z'}), 'X'),
+        ('pivot_axis', 'custom2', 'e', (0, {0: 'AUTO', 1: 'X', 2: 'Y', 3: 'Z'}), 'AUTO'),
+    ),
+    'NODE/FunctionNodeAlignRotationToVector': (
+        ('axis', 'custom1', 'e', (0, {0: 'X', 1: 'Y', 2: 'Z'}), 'Z'),
+        ('pivot_axis', 'custom2', 'e', (0, {0: 'AUTO', 1: 'X', 2: 'Y', 3: 'Z'}), 'AUTO'),
+    ),
+    'NODE/FunctionNodeAxesToRotation': (
+        ('primary_axis', 'custom1', 'e', (0, {0: 'X', 1: 'Y', 2: 'Z'}), 'Z'),
+        ('secondary_axis', 'custom2', 'e', (0, {0: 'X', 1: 'Y', 2: 'Z'}), 'X'),
+    ),
+    'NODE/FunctionNodeBitMath': (
+        ('operation', 'custom1', 'e', (0, {0: 'AND', 1: 'OR', 2: 'XOR', 3: 'NOT', 4: 'SHIFT', 5: 'ROTATE'}), 'AND'),
+    ),
+    'NODE/FunctionNodeBooleanMath': (
+        ('operation', 'custom1', 'e', (0, {0: 'AND', 1: 'OR', 2: 'NOT', 3: 'NAND', 4: 'NOR', 5: 'XNOR', 6: 'XOR', 7: 'IMPLY', 8: 'NIMPLY'}), 'AND'),
+    ),
+    'NODE/FunctionNodeCombineColor': (
+        ('mode', 'storage.mode', 'e', (0, {0: 'RGB', 1: 'HSV', 2: 'HSL'}), 'RGB'),
+    ),
+    'NODE/FunctionNodeCompare': (
+        ('operation', 'storage.operation', 'e', (0, {0: 'LESS_THAN', 1: 'LESS_EQUAL', 2: 'GREATER_THAN', 3: 'GREATER_EQUAL', 4: 'EQUAL', 5: 'NOT_EQUAL'}), 'GREATER_THAN'),
+        ('data_type', 'storage.data_type', 'e', (0, {0: 'FLOAT', 1: 'VECTOR', 2: 'RGBA', 6: 'INT', 7: 'STRING'}), 'FLOAT'),
+        ('mode', 'storage.mode', 'e', (0, {0: 'ELEMENT', 1: 'LENGTH', 2: 'AVERAGE', 3: 'DOT_PRODUCT', 4: 'DIRECTION'}), 'ELEMENT'),
+    ),
+    'NODE/FunctionNodeFloatToInt': (
+        ('rounding_mode', 'custom1', 'e', (0, {0: 'ROUND', 1: 'FLOOR', 2: 'CEILING', 3: 'TRUNCATE'}), 'ROUND'),
+    ),
+    'NODE/FunctionNodeFormatString': (
+        ('active_index', 'storage.active_index', 'v', None, 0),
+    ),
+    'NODE/FunctionNodeHashValue': (
+        ('data_type', 'custom1', 'e', (0, {0: 'FLOAT', 1: 'VECTOR', 2: 'RGBA', 6: 'INT', 7: 'STRING', 14: 'ROTATION', 16: 'MATRIX'}), 'INT'),
+    ),
+    'NODE/FunctionNodeInputBool': (
+        ('boolean', 'storage.boolean', 'b', (1, False), False),
+    ),
+    'NODE/FunctionNodeInputColor': (
+        ('value', 'storage.color', 'v', None, (0.5, 0.5, 0.5, 1.0)),
+    ),
+    'NODE/FunctionNodeInputInt': (
+        ('integer', 'storage.integer', 'v', None, 0),
+    ),
+    'NODE/FunctionNodeInputRotation': (
+        ('rotation_euler', 'storage.rotation_euler', 'v', None, (0.0, 0.0, 0.0)),
+    ),
+    'NODE/FunctionNodeInputString': (
+        ('string', 'storage.string', 's', None, ''),
+    ),
+    'NODE/FunctionNodeInputVector': (
+        ('vector', 'storage.vector', 'v', None, (0.0, 0.0, 0.0)),
+    ),
+    'NODE/FunctionNodeIntegerMath': (
+        ('operation', 'custom1', 'e', (0, {0: 'ADD', 1: 'SUBTRACT', 2: 'MULTIPLY', 3: 'DIVIDE', 4: 'MULTIPLY_ADD', 5: 'POWER', 6: 'FLOORED_MODULO', 7: 'ABSOLUTE', 8: 'MINIMUM', 9: 'MAXIMUM', 10: 'GCD', 11: 'LCM', 12: 'NEGATE', 13: 'SIGN', 14: 'DIVIDE_FLOOR', 15: 'DIVIDE_CEIL', 16: 'DIVIDE_ROUND', 17: 'MODULO'}), 'ADD'),
+    ),
+    'NODE/FunctionNodeMatchString': (
+        ('operation', 'custom1', 'e', (0, {0: 'STARTS_WITH', 1: 'ENDS_WITH', 2: 'CONTAINS'}), 'STARTS_WITH'),
+    ),
+    'NODE/FunctionNodeRandomValue': (
+        ('data_type', 'storage.data_type', 'e', (0, {10: 'FLOAT', 11: 'INT', 48: 'FLOAT_VECTOR', 50: 'BOOLEAN'}), 'FLOAT'),
+    ),
+    'NODE/FunctionNodeRotateEuler': (
+        ('rotation_type', 'custom1', 'e', (0, {0: 'EULER', 1: 'AXIS_ANGLE'}), 'EULER'),
+        ('space', 'custom2', 'e', (0, {0: 'OBJECT', 1: 'LOCAL'}), 'OBJECT'),
+    ),
+    'NODE/FunctionNodeRotateRotation': (
+        ('rotation_space', 'custom1', 'e', (0, {0: 'GLOBAL', 1: 'LOCAL'}), 'GLOBAL'),
+    ),
+    'NODE/FunctionNodeSeparateColor': (
+        ('mode', 'storage.mode', 'e', (0, {0: 'RGB', 1: 'HSV', 2: 'HSL'}), 'RGB'),
+    ),
+    'NODE/FunctionNodeStringToValue': (
+        ('data_type', 'custom1', 'e', (0, {0: 'FLOAT', 6: 'INT'}), 'FLOAT'),
+    ),
+    'NODE/FunctionNodeValueToString': (
+        ('data_type', 'custom1', 'e', (0, {0: 'FLOAT', 6: 'INT'}), 'FLOAT'),
+    ),
+    'NODE/GeometryNodeAccumulateField': (
+        ('data_type', 'storage.data_type', 'e', (0, {10: 'FLOAT', 11: 'INT', 20: 'TRANSFORM', 48: 'FLOAT_VECTOR'}), 'FLOAT'),
+        ('domain', 'storage.domain', 'e', (0, {0: 'POINT', 1: 'EDGE', 2: 'FACE', 3: 'CORNER', 4: 'CURVE', 5: 'INSTANCE', 6: 'LAYER'}), 'POINT'),
+    ),
+    'NODE/GeometryNodeAttributeDomainSize': (
+        ('component', 'custom1', 'e', (0, {0: 'MESH', 1: 'POINTCLOUD', 2: 'INSTANCES', 4: 'CURVE', 6: 'GREASEPENCIL'}), 'MESH'),
+    ),
+    'NODE/GeometryNodeAttributeStatistic': (
+        ('data_type', 'custom1', 'e', (0, {10: 'FLOAT', 48: 'FLOAT_VECTOR'}), 'FLOAT'),
+        ('domain', 'custom2', 'e', (0, {0: 'POINT', 1: 'EDGE', 2: 'FACE', 3: 'CORNER', 4: 'CURVE', 5: 'INSTANCE', 6: 'LAYER'}), 'POINT'),
+    ),
+    'NODE/GeometryNodeBake': (
+        ('active_index', 'storage.active_index', 'v', None, 0),
+    ),
+    'NODE/GeometryNodeBlurAttribute': (
+        ('data_type', 'custom1', 'e', (0, {10: 'FLOAT', 11: 'INT', 47: 'FLOAT_COLOR', 48: 'FLOAT_VECTOR'}), 'FLOAT'),
+    ),
+    'NODE/GeometryNodeCaptureAttribute': (
+        ('active_index', 'storage.active_index', 'v', None, 0),
+        ('domain', 'storage.domain', 'e', (0, {0: 'POINT', 1: 'EDGE', 2: 'FACE', 3: 'CORNER', 4: 'CURVE', 5: 'INSTANCE', 6: 'LAYER'}), 'POINT'),
+    ),
+    'NODE/GeometryNodeClosureOutput': (
+        ('active_input_index', 'storage.input_items.active_index', 'v', None, 0),
+        ('active_output_index', 'storage.output_items.active_index', 'v', None, 0),
+    ),
+    'NODE/GeometryNodeCollectionInfo': (
+        ('transform_space', 'storage.transform_space', 'e', (0, {0: 'ORIGINAL', 1: 'RELATIVE'}), 'ORIGINAL'),
+    ),
+    'NODE/GeometryNodeCombineBundle': (
+        ('active_index', 'storage.active_index', 'v', None, 0),
+    ),
+    'NODE/GeometryNodeCurveArc': (
+        ('mode', 'storage.mode', 'e', (0, {0: 'POINTS', 1: 'RADIUS'}), 'RADIUS'),
+    ),
+    'NODE/GeometryNodeCurveHandleTypeSelection': (
+        ('handle_type', 'storage.handle_type', 'e', (0, {0: 'FREE', 1: 'AUTO', 2: 'VECTOR', 3: 'ALIGN'}), 'AUTO'),
+        ('mode', 'storage.mode', 'E', {1: 'LEFT', 2: 'RIGHT'}, ('LEFT', 'RIGHT')),
+    ),
+    'NODE/GeometryNodeCurvePrimitiveBezierSegment': (
+        ('mode', 'storage.mode', 'e', (0, {0: 'POSITION', 1: 'OFFSET'}), 'POSITION'),
+    ),
+    'NODE/GeometryNodeCurvePrimitiveCircle': (
+        ('mode', 'storage.mode', 'e', (0, {0: 'POINTS', 1: 'RADIUS'}), 'RADIUS'),
+    ),
+    'NODE/GeometryNodeCurvePrimitiveLine': (
+        ('mode', 'storage.mode', 'e', (0, {0: 'POINTS', 1: 'DIRECTION'}), 'POINTS'),
+    ),
+    'NODE/GeometryNodeCurvePrimitiveQuadrilateral': (
+        ('mode', 'storage.mode', 'e', (0, {0: 'RECTANGLE', 1: 'PARALLELOGRAM', 2: 'TRAPEZOID', 3: 'KITE', 4: 'POINTS'}), 'RECTANGLE'),
+    ),
+    'NODE/GeometryNodeCurveSetHandles': (
+        ('handle_type', 'storage.handle_type', 'e', (0, {0: 'FREE', 1: 'AUTO', 2: 'VECTOR', 3: 'ALIGN'}), 'AUTO'),
+        ('mode', 'storage.mode', 'E', {1: 'LEFT', 2: 'RIGHT'}, ('LEFT', 'RIGHT')),
+    ),
+    'NODE/GeometryNodeCurveSplineType': (
+        ('spline_type', 'storage.spline_type', 'e', (0, {0: 'CATMULL_ROM', 1: 'POLY', 2: 'BEZIER', 3: 'NURBS'}), 'POLY'),
+    ),
+    'NODE/GeometryNodeCurveToPoints': (
+        ('mode', 'storage.mode', 'e', (0, {0: 'COUNT', 1: 'LENGTH', 2: 'EVALUATED'}), 'COUNT'),
+    ),
+    'NODE/GeometryNodeDeleteGeometry': (
+        ('mode', 'storage.mode', 'e', (0, {0: 'ALL', 1: 'EDGE_FACE', 2: 'ONLY_FACE'}), 'ALL'),
+        ('domain', 'storage.domain', 'e', (0, {0: 'POINT', 1: 'EDGE', 2: 'FACE', 4: 'CURVE', 5: 'INSTANCE', 6: 'LAYER'}), 'POINT'),
+    ),
+    'NODE/GeometryNodeDistributePointsInGrid': (
+        ('mode', 'custom1', 'e', (0, {0: 'DENSITY_RANDOM', 1: 'DENSITY_GRID'}), 'DENSITY_RANDOM'),
+    ),
+    'NODE/GeometryNodeDistributePointsInVolume': (
+        ('mode', 'storage.mode', 'e', (0, {0: 'DENSITY_RANDOM', 1: 'DENSITY_GRID'}), 'DENSITY_RANDOM'),
+    ),
+    'NODE/GeometryNodeDistributePointsOnFaces': (
+        ('distribute_method', 'custom1', 'e', (0, {0: 'RANDOM', 1: 'POISSON'}), 'RANDOM'),
+        ('use_legacy_normal', 'custom2', 'b', (1, False), False),
+    ),
+    'NODE/GeometryNodeDuplicateElements': (
+        ('domain', 'storage.domain', 'e', (0, {0: 'POINT', 1: 'EDGE', 2: 'FACE', 4: 'SPLINE', 5: 'INSTANCE', 6: 'LAYER'}), 'POINT'),
+    ),
+    'NODE/GeometryNodeEvaluateClosure': (
+        ('active_input_index', 'storage.input_items.active_index', 'v', None, 0),
+        ('active_output_index', 'storage.output_items.active_index', 'v', None, 0),
+    ),
+    'NODE/GeometryNodeExtrudeMesh': (
+        ('mode', 'storage.mode', 'e', (0, {0: 'VERTICES', 1: 'EDGES', 2: 'FACES'}), 'FACES'),
+    ),
+    'NODE/GeometryNodeFieldAtIndex': (
+        ('domain', 'custom1', 'e', (0, {0: 'POINT', 1: 'EDGE', 2: 'FACE', 3: 'CORNER', 4: 'CURVE', 5: 'INSTANCE', 6: 'LAYER'}), 'POINT'),
+        ('data_type', 'custom2', 'e', (0, {10: 'FLOAT', 11: 'INT', 20: 'FLOAT4X4', 47: 'FLOAT_COLOR', 48: 'FLOAT_VECTOR', 50: 'BOOLEAN', 52: 'QUATERNION'}), 'FLOAT'),
+    ),
+    'NODE/GeometryNodeFieldAverage': (
+        ('data_type', 'custom1', 'e', (0, {10: 'FLOAT', 48: 'FLOAT_VECTOR'}), 'FLOAT'),
+        ('domain', 'custom2', 'e', (0, {0: 'POINT', 1: 'EDGE', 2: 'FACE', 3: 'CORNER', 4: 'CURVE', 5: 'INSTANCE', 6: 'LAYER'}), 'POINT'),
+    ),
+    'NODE/GeometryNodeFieldMinAndMax': (
+        ('data_type', 'custom1', 'e', (0, {10: 'FLOAT', 11: 'INT', 48: 'FLOAT_VECTOR'}), 'FLOAT'),
+        ('domain', 'custom2', 'e', (0, {0: 'POINT', 1: 'EDGE', 2: 'FACE', 3: 'CORNER', 4: 'CURVE', 5: 'INSTANCE', 6: 'LAYER'}), 'POINT'),
+    ),
+    'NODE/GeometryNodeFieldOnDomain': (
+        ('domain', 'custom1', 'e', (0, {0: 'POINT', 1: 'EDGE', 2: 'FACE', 3: 'CORNER', 4: 'CURVE', 5: 'INSTANCE', 6: 'LAYER'}), 'POINT'),
+        ('data_type', 'custom2', 'e', (0, {10: 'FLOAT', 11: 'INT', 20: 'FLOAT4X4', 47: 'FLOAT_COLOR', 48: 'FLOAT_VECTOR', 50: 'BOOLEAN', 52: 'QUATERNION'}), 'FLOAT'),
+    ),
+    'NODE/GeometryNodeFieldToGrid': (
+        ('active_index', 'storage.active_index', 'v', None, 0),
+        ('data_type', 'storage.data_type', 'e', (0, {0: 'FLOAT', 1: 'VECTOR', 4: 'BOOLEAN', 6: 'INT'}), 'FLOAT'),
+    ),
+    'NODE/GeometryNodeFieldVariance': (
+        ('data_type', 'custom1', 'e', (0, {10: 'FLOAT', 48: 'FLOAT_VECTOR'}), 'FLOAT'),
+        ('domain', 'custom2', 'e', (0, {0: 'POINT', 1: 'EDGE', 2: 'FACE', 3: 'CORNER', 4: 'CURVE', 5: 'INSTANCE', 6: 'LAYER'}), 'POINT'),
+    ),
+    'NODE/GeometryNodeFillCurve': (
+        ('mode', 'storage.mode', 'e', (0, {0: 'TRIANGLES', 1: 'NGONS'}), 'TRIANGLES'),
+    ),
+    'NODE/GeometryNodeFilletCurve': (
+        ('mode', 'storage.mode', 'e', (0, {0: 'BEZIER', 1: 'POLY'}), 'BEZIER'),
+    ),
+    'NODE/GeometryNodeForeachGeometryElementOutput': (
+        ('active_input_index', 'storage.input_items.active_index', 'v', None, 0),
+        ('active_generation_index', 'storage.generation_items.active_index', 'v', None, 0),
+        ('active_main_index', 'storage.main_items.active_index', 'v', None, 0),
+        ('domain', 'storage.domain', 'e', (0, {0: 'POINT', 1: 'EDGE', 2: 'FACE', 3: 'CORNER', 4: 'CURVE', 5: 'INSTANCE', 6: 'LAYER'}), 'POINT'),
+        ('inspection_index', 'storage.inspection_index', 'v', None, 0),
+    ),
+    'NODE/GeometryNodeGetNamedGrid': (
+        ('data_type', 'custom1', 'e', (0, {0: 'FLOAT', 1: 'VECTOR', 4: 'BOOLEAN', 6: 'INT'}), 'FLOAT'),
+    ),
+    'NODE/GeometryNodeGizmoDial': (
+        ('color_id', 'storage.color_id', 'e', (0, {0: 'PRIMARY', 1: 'SECONDARY', 2: 'X', 3: 'Y', 4: 'Z'}), 'PRIMARY'),
+    ),
+    'NODE/GeometryNodeGizmoLinear': (
+        ('color_id', 'storage.color_id', 'e', (0, {0: 'PRIMARY', 1: 'SECONDARY', 2: 'X', 3: 'Y', 4: 'Z'}), 'PRIMARY'),
+        ('draw_style', 'storage.draw_style', 'e', (0, {0: 'ARROW', 1: 'CROSS', 2: 'BOX'}), 'ARROW'),
+    ),
+    'NODE/GeometryNodeGizmoTransform': (
+        ('use_translation_x', 'storage.flag', 'b', (1, False), True),
+        ('use_translation_y', 'storage.flag', 'b', (2, False), True),
+        ('use_translation_z', 'storage.flag', 'b', (4, False), True),
+        ('use_rotation_x', 'storage.flag', 'b', (8, False), True),
+        ('use_rotation_y', 'storage.flag', 'b', (16, False), True),
+        ('use_rotation_z', 'storage.flag', 'b', (32, False), True),
+        ('use_scale_x', 'storage.flag', 'b', (64, False), True),
+        ('use_scale_y', 'storage.flag', 'b', (128, False), True),
+        ('use_scale_z', 'storage.flag', 'b', (256, False), True),
+    ),
+    'NODE/GeometryNodeGridAdvect': (
+        ('data_type', 'custom1', 'e', (0, {0: 'FLOAT', 1: 'VECTOR', 6: 'INT'}), 'FLOAT'),
+    ),
+    'NODE/GeometryNodeGridInfo': (
+        ('data_type', 'custom1', 'e', (0, {0: 'FLOAT', 1: 'VECTOR', 4: 'BOOLEAN', 6: 'INT'}), 'FLOAT'),
+    ),
+    'NODE/GeometryNodeGridPrune': (
+        ('data_type', 'custom1', 'e', (0, {0: 'FLOAT', 1: 'VECTOR', 4: 'BOOLEAN', 6: 'INT'}), 'FLOAT'),
+    ),
+    'NODE/GeometryNodeGridVoxelize': (
+        ('data_type', 'custom1', 'e', (0, {0: 'FLOAT', 1: 'VECTOR', 4: 'BOOLEAN', 6: 'INT'}), 'FLOAT'),
+    ),
+    'NODE/GeometryNodeGroup': (
+        ('node_tree', 'id', 'r', None, None),
+    ),
+    'NODE/GeometryNodeImageTexture': (
+        ('interpolation', 'storage.interpolation', 'e', (0, {0: 'Linear', 1: 'Closest', 2: 'Cubic'}), 'Linear'),
+        ('extension', 'storage.extension', 'e', (0, {0: 'REPEAT', 1: 'EXTEND', 2: 'CLIP', 3: 'MIRROR'}), 'REPEAT'),
+    ),
+    'NODE/GeometryNodeIndexSwitch': (
+        ('data_type', 'storage.data_type', 'e', (0, {0: 'FLOAT', 1: 'VECTOR', 2: 'RGBA', 4: 'BOOLEAN', 6: 'INT', 7: 'STRING', 8: 'OBJECT', 9: 'IMAGE', 10: 'GEOMETRY', 11: 'COLLECTION', 13: 'MATERIAL', 14: 'ROTATION', 15: 'MENU', 16: 'MATRIX', 17: 'BUNDLE', 18: 'CLOSURE'}), 'GEOMETRY'),
+    ),
+    'NODE/GeometryNodeInputImage': (
+        ('image', 'id', 'r', None, None),
+    ),
+    'NODE/GeometryNodeInputMaterial': (
+        ('material', 'id', 'r', None, None),
+    ),
+    'NODE/GeometryNodeInputNamedAttribute': (
+        ('data_type', 'storage.data_type', 'e', (0, {10: 'FLOAT', 11: 'INT', 20: 'FLOAT4X4', 47: 'FLOAT_COLOR', 48: 'FLOAT_VECTOR', 50: 'BOOLEAN', 52: 'QUATERNION'}), 'FLOAT'),
+    ),
+    'NODE/GeometryNodeInputNormal': (
+        ('legacy_corner_normals', 'custom1', 'b', (1, False), False),
+    ),
+    'NODE/GeometryNodeInputObject': (
+        ('object', 'id', 'r', None, None),
+    ),
+    'NODE/GeometryNodeList': (
+        ('data_type', 'custom1', 'e', (0, {0: 'FLOAT', 1: 'VECTOR', 2: 'RGBA', 4: 'BOOLEAN', 6: 'INT', 14: 'ROTATION', 15: 'MENU', 16: 'MATRIX'}), 'FLOAT'),
+    ),
+    'NODE/GeometryNodeListGetItem': (
+        ('data_type', 'custom1', 'e', (0, {0: 'FLOAT', 1: 'VECTOR', 2: 'RGBA', 4: 'BOOLEAN', 6: 'INT', 14: 'ROTATION', 15: 'MENU', 16: 'MATRIX'}), 'FLOAT'),
+    ),
+    'NODE/GeometryNodeListLength': (
+        ('data_type', 'custom1', 'e', (0, {0: 'FLOAT', 1: 'VECTOR', 2: 'RGBA', 4: 'BOOLEAN', 6: 'INT', 14: 'ROTATION', 15: 'MENU', 16: 'MATRIX'}), 'FLOAT'),
+    ),
+    'NODE/GeometryNodeMenuSwitch': (
+        ('active_index', 'storage.enum_definition.active_index', 'v', None, 1),
+        ('data_type', 'storage.data_type', 'e', (0, {0: 'FLOAT', 1: 'VECTOR', 2: 'RGBA', 4: 'BOOLEAN', 6: 'INT', 7: 'STRING', 8: 'OBJECT', 9: 'IMAGE', 10: 'GEOMETRY', 11: 'COLLECTION', 13: 'MATERIAL', 14: 'ROTATION', 15: 'MENU', 16: 'MATRIX', 17: 'BUNDLE', 18: 'CLOSURE'}), 'GEOMETRY'),
+    ),
+    'NODE/GeometryNodeMergeByDistance': (
+        ('mode', 'storage.mode', 'e', (0, {0: 'ALL', 1: 'CONNECTED'}), 'ALL'),
+    ),
+    'NODE/GeometryNodeMergeLayers': (
+        ('mode', 'storage.mode', 'e', (0, {0: 'MERGE_BY_NAME', 1: 'MERGE_BY_ID'}), 'MERGE_BY_NAME'),
+    ),
+    'NODE/GeometryNodeMeshBoolean': (
+        ('operation', 'custom1', 'e', (0, {0: 'INTERSECT', 1: 'UNION', 2: 'DIFFERENCE'}), 'DIFFERENCE'),
+        ('solver', 'custom2', 'e', (0, {0: 'EXACT', 1: 'FLOAT', 2: 'MANIFOLD'}), 'FLOAT'),
+    ),
+    'NODE/GeometryNodeMeshCircle': (
+        ('fill_type', 'storage.fill_type', 'e', (0, {0: 'NONE', 1: 'NGON', 2: 'TRIANGLE_FAN'}), 'NONE'),
+    ),
+    'NODE/GeometryNodeMeshCone': (
+        ('fill_type', 'storage.fill_type', 'e', (0, {0: 'NONE', 1: 'NGON', 2: 'TRIANGLE_FAN'}), 'NGON'),
+    ),
+    'NODE/GeometryNodeMeshCylinder': (
+        ('fill_type', 'storage.fill_type', 'e', (0, {0: 'NONE', 1: 'NGON', 2: 'TRIANGLE_FAN'}), 'NGON'),
+    ),
+    'NODE/GeometryNodeMeshLine': (
+        ('mode', 'storage.mode', 'e', (0, {0: 'END_POINTS', 1: 'OFFSET'}), 'OFFSET'),
+        ('count_mode', 'storage.count_mode', 'e', (0, {0: 'TOTAL', 1: 'RESOLUTION'}), 'TOTAL'),
+    ),
+    'NODE/GeometryNodeMeshToCurve': (
+        ('mode', 'custom1', 'e', (0, {0: 'EDGES', 1: 'FACES'}), 'EDGES'),
+    ),
+    'NODE/GeometryNodeMeshToPoints': (
+        ('mode', 'storage.mode', 'e', (0, {0: 'VERTICES', 1: 'EDGES', 2: 'FACES', 3: 'CORNERS'}), 'VERTICES'),
+    ),
+    'NODE/GeometryNodeMeshToVolume': (
+        ('resolution_mode', 'storage.resolution_mode', 'e', (0, {0: 'VOXEL_AMOUNT', 1: 'VOXEL_SIZE'}), 'VOXEL_AMOUNT'),
+    ),
+    'NODE/GeometryNodeObjectInfo': (
+        ('transform_space', 'storage.transform_space', 'e', (0, {0: 'ORIGINAL', 1: 'RELATIVE'}), 'ORIGINAL'),
+    ),
+    'NODE/GeometryNodePointsToVolume': (
+        ('resolution_mode', 'storage.resolution_mode', 'e', (0, {0: 'VOXEL_AMOUNT', 1: 'VOXEL_SIZE'}), 'VOXEL_AMOUNT'),
+    ),
+    'NODE/GeometryNodeProximity': (
+        ('target_element', 'storage.target_element', 'e', (0, {0: 'POINTS', 1: 'EDGES', 2: 'FACES'}), 'FACES'),
+    ),
+    'NODE/GeometryNodeRaycast': (
+        ('data_type', 'storage.data_type', 'e', (0, {10: 'FLOAT', 11: 'INT', 20: 'FLOAT4X4', 47: 'FLOAT_COLOR', 48: 'FLOAT_VECTOR', 50: 'BOOLEAN', 52: 'QUATERNION'}), 'FLOAT'),
+        ('mapping', 'storage.mapping', 'e', (0, {0: 'INTERPOLATED', 1: 'NEAREST'}), 'INTERPOLATED'),
+    ),
+    'NODE/GeometryNodeRemoveAttribute': (
+        ('pattern_mode', 'custom1', 'e', (0, {0: 'EXACT', 1: 'WILDCARD'}), 'EXACT'),
+    ),
+    'NODE/GeometryNodeRepeatOutput': (
+        ('active_index', 'storage.active_index', 'v', None, 0),
+        ('inspection_index', 'storage.inspection_index', 'v', None, 0),
+    ),
+    'NODE/GeometryNodeResampleCurve': (
+        ('keep_last_segment', 'storage.keep_last_segment', 'b', (1, False), True),
+        ('mode', 'storage.mode', 'e', (0, {0: 'COUNT', 1: 'LENGTH', 2: 'EVALUATED'}), 'COUNT'),
+    ),
+    'NODE/GeometryNodeSDFGridBoolean': (
+        ('operation', 'custom1', 'e', (0, {0: 'INTERSECT', 1: 'UNION', 2: 'DIFFERENCE'}), 'DIFFERENCE'),
+    ),
+    'NODE/GeometryNodeSampleCurve': (
+        ('mode', 'storage.mode', 'e', (0, {0: 'FACTOR', 1: 'LENGTH'}), 'FACTOR'),
+        ('use_all_curves', 'storage.use_all_curves', 'b', (1, False), False),
+        ('data_type', 'storage.data_type', 'e', (0, {10: 'FLOAT', 11: 'INT', 20: 'FLOAT4X4', 47: 'FLOAT_COLOR', 48: 'FLOAT_VECTOR', 50: 'BOOLEAN', 52: 'QUATERNION'}), 'FLOAT'),
+    ),
+    'NODE/GeometryNodeSampleGrid': (
+        ('data_type', 'custom1', 'e', (0, {0: 'FLOAT', 1: 'VECTOR', 4: 'BOOLEAN', 6: 'INT'}), 'FLOAT'),
+        ('interpolation_mode', 'custom2', 'e', (0, {0: 'NEAREST', 1: 'TRILINEAR', 2: 'TRIQUADRATIC'}), 'TRILINEAR'),
+    ),
+    'NODE/GeometryNodeSampleGridIndex': (
+        ('data_type', 'custom1', 'e', (0, {0: 'FLOAT', 1: 'VECTOR', 4: 'BOOLEAN', 6: 'INT'}), 'FLOAT'),
+    ),
+    'NODE/GeometryNodeSampleIndex': (
+        ('data_type', 'storage.data_type', 'e', (0, {10: 'FLOAT', 11: 'INT', 20: 'FLOAT4X4', 47: 'FLOAT_COLOR', 48: 'FLOAT_VECTOR', 50: 'BOOLEAN', 52: 'QUATERNION'}), 'FLOAT'),
+        ('domain', 'storage.domain', 'e', (0, {0: 'POINT', 1: 'EDGE', 2: 'FACE', 3: 'CORNER', 4: 'CURVE', 5: 'INSTANCE', 6: 'LAYER'}), 'POINT'),
+        ('clamp', 'storage.clamp', 'b', (1, False), False),
+    ),
+    'NODE/GeometryNodeSampleNearest': (
+        ('domain', 'custom2', 'e', (0, {0: 'POINT', 1: 'EDGE', 2: 'FACE', 3: 'CORNER'}), 'POINT'),
+    ),
+    'NODE/GeometryNodeSampleNearestSurface': (
+        ('data_type', 'custom1', 'e', (0, {10: 'FLOAT', 11: 'INT', 20: 'FLOAT4X4', 47: 'FLOAT_COLOR', 48: 'FLOAT_VECTOR', 50: 'BOOLEAN', 52: 'QUATERNION'}), 'FLOAT'),
+    ),
+    'NODE/GeometryNodeSampleUVSurface': (
+        ('data_type', 'custom1', 'e', (0, {10: 'FLOAT', 11: 'INT', 20: 'FLOAT4X4', 47: 'FLOAT_COLOR', 48: 'FLOAT_VECTOR', 50: 'BOOLEAN', 52: 'QUATERNION'}), 'FLOAT'),
+    ),
+    'NODE/GeometryNodeScaleElements': (
+        ('domain', 'custom1', 'e', (0, {1: 'EDGE', 2: 'FACE'}), 'FACE'),
+        ('scale_mode', 'custom2', 'e', (0, {0: 'UNIFORM', 1: 'SINGLE_AXIS'}), 'UNIFORM'),
+    ),
+    'NODE/GeometryNodeSeparateBundle': (
+        ('active_index', 'storage.active_index', 'v', None, 0),
+    ),
+    'NODE/GeometryNodeSeparateGeometry': (
+        ('domain', 'storage.domain', 'e', (0, {0: 'POINT', 1: 'EDGE', 2: 'FACE', 4: 'CURVE', 5: 'INSTANCE', 6: 'LAYER'}), 'POINT'),
+    ),
+    'NODE/GeometryNodeSetCurveHandlePositions': (
+        ('mode', 'storage.mode', 'e', (0, {1: 'LEFT', 2: 'RIGHT'}), 'LEFT'),
+    ),
+    'NODE/GeometryNodeSetCurveNormal': (
+        ('mode', 'custom1', 'e', (0, {0: 'MINIMUM_TWIST', 1: 'Z_UP', 2: 'FREE'}), 'MINIMUM_TWIST'),
+    ),
+    'NODE/GeometryNodeSetGreasePencilColor': (
+        ('mode', 'custom1', 'e', (0, {0: 'STROKE', 1: 'FILL'}), 'STROKE'),
+    ),
+    'NODE/GeometryNodeSetGreasePencilDepth': (
+        ('depth_order', 'custom1', 'e', (0, {0: '2D', 4: '3D'}), '2D'),
+    ),
+    'NODE/GeometryNodeSetGridBackground': (
+        ('data_type', 'custom1', 'e', (0, {0: 'FLOAT', 1: 'VECTOR', 4: 'BOOLEAN', 6: 'INT'}), 'FLOAT'),
+    ),
+    'NODE/GeometryNodeSetGridTransform': (
+        ('data_type', 'custom1', 'e', (0, {0: 'FLOAT', 1: 'VECTOR', 4: 'BOOLEAN', 6: 'INT'}), 'FLOAT'),
+    ),
+    'NODE/GeometryNodeSetMeshNormal': (
+        ('mode', 'custom1', 'e', (0, {0: 'SHARPNESS', 1: 'FREE', 2: 'TANGENT_SPACE'}), 'SHARPNESS'),
+        ('domain', 'custom2', 'e', (0, {0: 'POINT', 2: 'FACE', 3: 'CORNER'}), 'POINT'),
+    ),
+    'NODE/GeometryNodeSetShadeSmooth': (
+        ('domain', 'custom1', 'e', (0, {1: 'EDGE', 2: 'FACE'}), 'FACE'),
+    ),
+    'NODE/GeometryNodeSimulationOutput': (
+        ('active_index', 'storage.active_index', 'v', None, 0),
+    ),
+    'NODE/GeometryNodeSortElements': (
+        ('domain', 'custom1', 'e', (0, {0: 'POINT', 1: 'EDGE', 2: 'FACE', 4: 'CURVE', 5: 'INSTANCE'}), 'POINT'),
+    ),
+    'NODE/GeometryNodeSplitToInstances': (
+        ('domain', 'custom1', 'e', (0, {0: 'POINT', 1: 'EDGE', 2: 'FACE', 4: 'CURVE', 5: 'INSTANCE', 6: 'LAYER'}), 'POINT'),
+    ),
+    'NODE/GeometryNodeStoreNamedAttribute': (
+        ('data_type', 'storage.data_type', 'e', (0, {10: 'FLOAT', 11: 'INT', 17: 'BYTE_COLOR', 20: 'FLOAT4X4', 45: 'INT8', 47: 'FLOAT_COLOR', 48: 'FLOAT_VECTOR', 49: 'FLOAT2', 50: 'BOOLEAN', 52: 'QUATERNION'}), 'FLOAT'),
+        ('domain', 'storage.domain', 'e', (0, {0: 'POINT', 1: 'EDGE', 2: 'FACE', 3: 'CORNER', 4: 'CURVE', 5: 'INSTANCE', 6: 'LAYER'}), 'POINT'),
+    ),
+    'NODE/GeometryNodeStoreNamedGrid': (
+        ('data_type', 'custom1', 'e', (0, {1: 'BOOLEAN', 2: 'FLOAT', 4: 'INT', 7: 'VECTOR_FLOAT', 10: 'FLOAT', 48: 'FLOAT_VECTOR', 49: 'FLOAT2'}), 'FLOAT'),
+    ),
+    'NODE/GeometryNodeStringToCurves': (
+        ('overflow', 'storage.overflow', 'e', (0, {0: 'OVERFLOW', 1: 'SCALE_TO_FIT', 2: 'TRUNCATE'}), 'OVERFLOW'),
+        ('align_x', 'storage.align_x', 'e', (0, {0: 'LEFT', 1: 'CENTER', 2: 'RIGHT', 3: 'JUSTIFY', 4: 'FLUSH'}), 'LEFT'),
+        ('align_y', 'storage.align_y', 'e', (0, {0: 'TOP_BASELINE', 1: 'TOP', 2: 'MIDDLE', 3: 'BOTTOM_BASELINE', 4: 'BOTTOM'}), 'TOP_BASELINE'),
+        ('pivot_mode', 'storage.pivot_mode', 'e', (0, {0: 'MIDPOINT', 1: 'TOP_LEFT', 2: 'TOP_CENTER', 3: 'TOP_RIGHT', 4: 'BOTTOM_LEFT', 5: 'BOTTOM_CENTER', 6: 'BOTTOM_RIGHT'}), 'BOTTOM_LEFT'),
+    ),
+    'NODE/GeometryNodeSubdivisionSurface': (
+        ('uv_smooth', 'storage.uv_smooth', 'e', (0, {0: 'NONE', 1: 'PRESERVE_CORNERS', 2: 'PRESERVE_CORNERS_AND_JUNCTIONS', 3: 'PRESERVE_CORNERS_JUNCTIONS_AND_CONCAVE', 4: 'PRESERVE_BOUNDARIES', 5: 'SMOOTH_ALL'}), 'PRESERVE_BOUNDARIES'),
+        ('boundary_smooth', 'storage.boundary_smooth', 'e', (0, {0: 'ALL', 1: 'PRESERVE_CORNERS'}), 'ALL'),
+    ),
+    'NODE/GeometryNodeSwitch': (
+        ('input_type', 'storage.input_type', 'e', (0, {0: 'FLOAT', 1: 'VECTOR', 2: 'RGBA', 4: 'BOOLEAN', 6: 'INT', 7: 'STRING', 8: 'OBJECT', 9: 'IMAGE', 10: 'GEOMETRY', 11: 'COLLECTION', 13: 'MATERIAL', 14: 'ROTATION', 15: 'MENU', 16: 'MATRIX', 17: 'BUNDLE', 18: 'CLOSURE'}), 'GEOMETRY'),
+    ),
+    'NODE/GeometryNodeToolActiveElement': (
+        ('domain', 'custom1', 'e', (0, {0: 'POINT', 1: 'EDGE', 2: 'FACE', 6: 'LAYER'}), 'POINT'),
+    ),
+    'NODE/GeometryNodeToolSetSelection': (
+        ('domain', 'custom1', 'e', (0, {0: 'POINT', 1: 'EDGE', 2: 'FACE', 4: 'CURVE'}), 'POINT'),
+        ('selection_type', 'custom2', 'e', (0, {0: 'BOOLEAN', 1: 'FLOAT'}), 'BOOLEAN'),
+    ),
+    'NODE/GeometryNodeTransform': (
+        ('mode', 'custom1', 'e', (0, {0: 'COMPONENTS', 1: 'MATRIX'}), 'COMPONENTS'),
+    ),
+    'NODE/GeometryNodeTriangulate': (
+        ('quad_method', 'custom1', 'e', (0, {0: 'BEAUTY', 1: 'FIXED', 2: 'FIXED_ALTERNATE', 3: 'SHORTEST_DIAGONAL', 4: 'LONGEST_DIAGONAL'}), 'SHORTEST_DIAGONAL'),
+        ('ngon_method', 'custom2', 'e', (0, {0: 'BEAUTY', 1: 'CLIP'}), 'BEAUTY'),
+    ),
+    'NODE/GeometryNodeTrimCurve': (
+        ('mode', 'storage.mode', 'e', (0, {0: 'FACTOR', 1: 'LENGTH'}), 'FACTOR'),
+    ),
+    'NODE/GeometryNodeUVUnwrap': (
+        ('method', 'storage.method', 'e', (0, {0: 'ANGLE_BASED', 1: 'CONFORMAL'}), 'ANGLE_BASED'),
+    ),
+    'NODE/GeometryNodeViewer': (
+        ('ui_shortcut', 'custom1', 'v', None, 0),
+        ('active_index', 'storage.active_index', 'v', None, 0),
+        ('domain', 'storage.domain', 'e', (0, {-1: 'AUTO', 0: 'POINT', 1: 'EDGE', 2: 'FACE', 3: 'CORNER', 4: 'CURVE', 5: 'INSTANCE', 6: 'LAYER'}), 'AUTO'),
+        ('data_type', 'storage.data_type', 'e', (0, {10: 'FLOAT', 11: 'INT', 20: 'FLOAT4X4', 47: 'FLOAT_COLOR', 48: 'FLOAT_VECTOR', 50: 'BOOLEAN', 52: 'QUATERNION'}), 'FLOAT'),
+    ),
+    'NODE/GeometryNodeVolumeToMesh': (
+        ('resolution_mode', 'storage.resolution_mode', 'e', (0, {0: 'GRID', 1: 'VOXEL_AMOUNT', 2: 'VOXEL_SIZE'}), 'GRID'),
+    ),
+    'NODE/GeometryNodeWarning': (
+        ('warning_type', 'custom1', 'e', (0, {0: 'ERROR', 1: 'WARNING', 2: 'INFO'}), 'ERROR'),
+    ),
+    'NODE/ShaderNodeAmbientOcclusion': (
+        ('samples', 'custom1', 'v', None, 16),
+        ('inside', 'custom2', 'b', (1, False), False),
+        ('only_local', 'custom2', 'b', (2, False), False),
+    ),
+    'NODE/ShaderNodeAttribute': (
+        ('attribute_type', 'storage.type', 'e', (0, {0: 'GEOMETRY', 1: 'OBJECT', 2: 'INSTANCER', 3: 'VIEW_LAYER'}), 'GEOMETRY'),
+        ('attribute_name', 'storage.name', 's', None, ''),
+    ),
+    'NODE/ShaderNodeBevel': (
+        ('samples', 'custom1', 'v', None, 4),
+    ),
+    'NODE/ShaderNodeBsdfAnisotropic': (
+        ('distribution', 'custom1', 'e', (0, {0: 'BECKMANN', 2: 'GGX', 3: 'ASHIKHMIN_SHIRLEY', 4: 'MULTI_GGX'}), 'MULTI_GGX'),
+    ),
+    'NODE/ShaderNodeBsdfGlass': (
+        ('distribution', 'custom1', 'e', (0, {0: 'BECKMANN', 2: 'GGX', 4: 'MULTI_GGX'}), 'MULTI_GGX'),
+    ),
+    'NODE/ShaderNodeBsdfHair': (
+        ('component', 'custom1', 'e', (0, {0: 'Reflection', 1: 'Transmission'}), 'Reflection'),
+    ),
+    'NODE/ShaderNodeBsdfHairPrincipled': (
+        ('model', 'storage.model', 'e', (0, {0: 'CHIANG', 1: 'HUANG'}), 'CHIANG'),
+        ('parametrization', 'custom1', 'e', (0, {0: 'COLOR', 1: 'MELANIN', 2: 'ABSORPTION'}), 'COLOR'),
+    ),
+    'NODE/ShaderNodeBsdfMetallic': (
+        ('distribution', 'custom1', 'e', (0, {0: 'BECKMANN', 2: 'GGX', 4: 'MULTI_GGX'}), 'MULTI_GGX'),
+        ('fresnel_type', 'custom2', 'e', (0, {0: 'PHYSICAL_CONDUCTOR', 1: 'F82'}), 'F82'),
+    ),
+    'NODE/ShaderNodeBsdfPrincipled': (
+        ('distribution', 'custom1', 'e', (0, {2: 'GGX', 4: 'MULTI_GGX'}), 'MULTI_GGX'),
+        ('subsurface_method', 'custom2', 'e', (0, {3: 'BURLEY', 4: 'RANDOM_WALK', 5: 'RANDOM_WALK_SKIN'}), 'RANDOM_WALK'),
+    ),
+    'NODE/ShaderNodeBsdfRefraction': (
+        ('distribution', 'custom1', 'e', (0, {0: 'BECKMANN', 2: 'GGX'}), 'BECKMANN'),
+    ),
+    'NODE/ShaderNodeBsdfSheen': (
+        ('distribution', 'custom1', 'e', (0, {0: 'ASHIKHMIN', 1: 'MICROFIBER'}), 'MICROFIBER'),
+    ),
+    'NODE/ShaderNodeBsdfToon': (
+        ('component', 'custom1', 'e', (0, {0: 'DIFFUSE', 1: 'GLOSSY'}), 'DIFFUSE'),
+    ),
+    'NODE/ShaderNodeBump': (
+        ('invert', 'custom1', 'b', (1, False), False),
+    ),
+    'NODE/ShaderNodeClamp': (
+        ('clamp_type', 'custom1', 'e', (0, {0: 'MINMAX', 1: 'RANGE'}), 'MINMAX'),
+    ),
+    'NODE/ShaderNodeCombineColor': (
+        ('mode', 'storage.mode', 'e', (0, {0: 'RGB', 1: 'HSV', 2: 'HSL'}), 'RGB'),
+    ),
+    'NODE/ShaderNodeDisplacement': (
+        ('space', 'custom1', 'e', (0, {1: 'OBJECT', 2: 'WORLD'}), 'OBJECT'),
+    ),
+    'NODE/ShaderNodeGroup': (
+        ('node_tree', 'id', 'r', None, None),
+    ),
+    'NODE/ShaderNodeMapRange': (
+        ('clamp', 'storage.clamp', 'b', (1, False), True),
+        ('interpolation_type', 'storage.interpolation_type', 'e', (0, {0: 'LINEAR', 1: 'STEPPED', 2: 'SMOOTHSTEP', 3: 'SMOOTHERSTEP'}), 'LINEAR'),
+        ('data_type', 'storage.data_type', 'e', (0, {10: 'FLOAT', 48: 'FLOAT_VECTOR'}), 'FLOAT'),
+    ),
+    'NODE/ShaderNodeMapping': (
+        ('vector_type', 'custom1', 'e', (0, {0: 'POINT', 1: 'TEXTURE', 2: 'VECTOR', 3: 'NORMAL'}), 'POINT'),
+    ),
+    'NODE/ShaderNodeMath': (
+        ('operation', 'custom1', 'e', (0, {0: 'ADD', 1: 'SUBTRACT', 2: 'MULTIPLY', 3: 'DIVIDE', 4: 'SINE', 5: 'COSINE', 6: 'TANGENT', 7: 'ARCSINE', 8: 'ARCCOSINE', 9: 'ARCTANGENT', 10: 'POWER', 11: 'LOGARITHM', 12: 'MINIMUM', 13: 'MAXIMUM', 14: 'ROUND', 15: 'LESS_THAN', 16: 'GREATER_THAN', 17: 'MODULO', 18: 'ABSOLUTE', 19: 'ARCTAN2', 20: 'FLOOR', 21: 'CEIL', 22: 'FRACT', 23: 'SQRT', 24: 'INVERSE_SQRT', 25: 'SIGN', 26: 'EXPONENT', 27: 'RADIANS', 28: 'DEGREES', 29: 'SINH', 30: 'COSH', 31: 'TANH', 32: 'TRUNC', 33: 'SNAP', 34: 'WRAP', 35: 'COMPARE', 36: 'MULTIPLY_ADD', 37: 'PINGPONG', 38: 'SMOOTH_MIN', 39: 'SMOOTH_MAX', 40: 'FLOORED_MODULO'}), 'ADD'),
+        ('use_clamp', 'custom2', 'b', (1, False), False),
+    ),
+    'NODE/ShaderNodeMix': (
+        ('data_type', 'storage.data_type', 'e', (0, {0: 'FLOAT', 1: 'VECTOR', 2: 'RGBA', 14: 'ROTATION'}), 'FLOAT'),
+        ('factor_mode', 'storage.factor_mode', 'e', (0, {0: 'UNIFORM', 1: 'NON_UNIFORM'}), 'UNIFORM'),
+        ('blend_type', 'storage.blend_type', 'e', (0, {0: 'MIX', 1: 'ADD', 2: 'MULTIPLY', 3: 'SUBTRACT', 4: 'SCREEN', 5: 'DIVIDE', 6: 'DIFFERENCE', 7: 'DARKEN', 8: 'LIGHTEN', 9: 'OVERLAY', 10: 'DODGE', 11: 'BURN', 12: 'HUE', 13: 'SATURATION', 14: 'VALUE', 15: 'COLOR', 16: 'SOFT_LIGHT', 17: 'LINEAR_LIGHT', 18: 'EXCLUSION'}), 'MIX'),
+        ('clamp_factor', 'storage.clamp_factor', 'b', (1, False), True),
+        ('clamp_result', 'storage.clamp_result', 'b', (1, False), False),
+    ),
+    'NODE/ShaderNodeMixRGB': (
+        ('blend_type', 'custom1', 'e', (0, {0: 'MIX', 1: 'ADD', 2: 'MULTIPLY', 3: 'SUBTRACT', 4: 'SCREEN', 5: 'DIVIDE', 6: 'DIFFERENCE', 7: 'DARKEN', 8: 'LIGHTEN', 9: 'OVERLAY', 10: 'DODGE', 11: 'BURN', 12: 'HUE', 13: 'SATURATION', 14: 'VALUE', 15: 'COLOR', 16: 'SOFT_LIGHT', 17: 'LINEAR_LIGHT', 18: 'EXCLUSION'}), 'MIX'),
+        ('use_alpha', 'custom2', 'b', (1, False), False),
+        ('use_clamp', 'custom2', 'b', (2, False), False),
+    ),
+    'NODE/ShaderNodeNormalMap': (
+        ('space', 'storage.space', 'e', (0, {0: 'TANGENT', 1: 'OBJECT', 2: 'WORLD', 3: 'BLENDER_OBJECT', 4: 'BLENDER_WORLD'}), 'TANGENT'),
+        ('uv_map', 'storage.uv_map', 's', None, ''),
+    ),
+    'NODE/ShaderNodeOutputAOV': (
+        ('aov_name', 'storage.name', 's', None, ''),
+    ),
+    'NODE/ShaderNodeOutputLight': (
+        ('is_active_output', 'flag', 'b', (64, False), None),
+        ('target', 'custom1', 'e', (0, {0: 'ALL', 1: 'EEVEE', 2: 'CYCLES'}), 'ALL'),
+    ),
+    'NODE/ShaderNodeOutputLineStyle': (
+        ('is_active_output', 'flag', 'b', (64, False), None),
+        ('blend_type', 'custom1', 'e', (31, {0: 'MIX', 1: 'ADD', 2: 'MULTIPLY', 3: 'SUBTRACT', 4: 'SCREEN', 5: 'DIVIDE', 6: 'DIFFERENCE', 7: 'DARKEN', 8: 'LIGHTEN', 9: 'OVERLAY', 10: 'DODGE', 11: 'BURN', 12: 'HUE', 13: 'SATURATION', 14: 'VALUE', 15: 'COLOR', 16: 'SOFT_LIGHT', 17: 'LINEAR_LIGHT', 18: 'EXCLUSION'}), 'MIX'),
+        ('use_alpha', 'custom2', 'b', (1, False), False),
+        ('use_clamp', 'custom2', 'b', (2, False), False),
+    ),
+    'NODE/ShaderNodeOutputMaterial': (
+        ('is_active_output', 'flag', 'b', (64, False), None),
+        ('target', 'custom1', 'e', (0, {0: 'ALL', 1: 'EEVEE', 2: 'CYCLES'}), 'ALL'),
+    ),
+    'NODE/ShaderNodeOutputWorld': (
+        ('is_active_output', 'flag', 'b', (64, False), None),
+        ('target', 'custom1', 'e', (0, {0: 'ALL', 1: 'EEVEE', 2: 'CYCLES'}), 'ALL'),
+    ),
+    'NODE/ShaderNodeRadialTiling': (
+        ('normalize', 'storage.normalize', 'b', (1, False), False),
+    ),
+    'NODE/ShaderNodeScript': (
+        ('script', 'id', 'r', None, None),
+        ('mode', 'storage.mode', 'e', (0, {0: 'INTERNAL', 1: 'EXTERNAL'}), 'INTERNAL'),
+        ('use_auto_update', 'storage.flag', 'b', (1, False), False),
+        ('bytecode', 'storage.bytecode', 's', None, ''),
+        ('bytecode_hash', 'storage.bytecode_hash', 's', None, ''),
+    ),
+    'NODE/ShaderNodeSeparateColor': (
+        ('mode', 'storage.mode', 'e', (0, {0: 'RGB', 1: 'HSV', 2: 'HSL'}), 'RGB'),
+    ),
+    'NODE/ShaderNodeSubsurfaceScattering': (
+        ('falloff', 'custom1', 'e', (0, {3: 'BURLEY', 4: 'RANDOM_WALK', 5: 'RANDOM_WALK_SKIN'}), 'RANDOM_WALK'),
+    ),
+    'NODE/ShaderNodeTangent': (
+        ('direction_type', 'storage.direction_type', 'e', (0, {0: 'RADIAL', 1: 'UV_MAP'}), 'RADIAL'),
+        ('axis', 'storage.axis', 'e', (0, {0: 'X', 1: 'Y', 2: 'Z'}), 'Z'),
+        ('uv_map', 'storage.uv_map', 's', None, ''),
+    ),
+    'NODE/ShaderNodeTexBrick': (
+        ('offset_frequency', 'storage.offset_freq', 'v', None, 2),
+        ('squash_frequency', 'storage.squash_freq', 'v', None, 2),
+        ('offset', 'storage.offset', 'v', None, 0.5),
+        ('squash', 'storage.squash', 'v', None, 1.0),
+    ),
+    'NODE/ShaderNodeTexCoord': (
+        ('object', 'id', 'r', None, None),
+        ('from_instancer', 'custom1', 'b', (1, False), False),
+    ),
+    'NODE/ShaderNodeTexEnvironment': (
+        ('image', 'id', 'r', None, None),
+        ('projection', 'storage.projection', 'e', (0, {0: 'EQUIRECTANGULAR', 1: 'MIRROR_BALL'}), 'EQUIRECTANGULAR'),
+        ('interpolation', 'storage.interpolation', 'e', (0, {0: 'Linear', 1: 'Closest', 2: 'Cubic', 3: 'Smart'}), 'Linear'),
+    ),
+    'NODE/ShaderNodeTexGabor': (
+        ('gabor_type', 'storage.type', 'e', (0, {0: '2D', 1: '3D'}), '2D'),
+    ),
+    'NODE/ShaderNodeTexGradient': (
+        ('gradient_type', 'storage.gradient_type', 'e', (0, {0: 'LINEAR', 1: 'QUADRATIC', 2: 'EASING', 3: 'DIAGONAL', 4: 'RADIAL', 5: 'QUADRATIC_SPHERE', 6: 'SPHERICAL'}), 'LINEAR'),
+    ),
+    'NODE/ShaderNodeTexIES': (
+        ('ies', 'id', 'r', None, None),
+        ('mode', 'storage.mode', 'e', (0, {0: 'INTERNAL', 1: 'EXTERNAL'}), 'INTERNAL'),
+    ),
+    'NODE/ShaderNodeTexImage': (
+        ('image', 'id', 'r', None, None),
+        ('projection', 'storage.projection', 'e', (0, {0: 'FLAT', 1: 'BOX', 2: 'SPHERE', 3: 'TUBE'}), 'FLAT'),
+        ('interpolation', 'storage.interpolation', 'e', (0, {0: 'Linear', 1: 'Closest', 2: 'Cubic', 3: 'Smart'}), 'Linear'),
+        ('projection_blend', 'storage.projection_blend', 'v', None, 0.0),
+        ('extension', 'storage.extension', 'e', (0, {0: 'REPEAT', 1: 'EXTEND', 2: 'CLIP', 3: 'MIRROR'}), 'REPEAT'),
+    ),
+    'NODE/ShaderNodeTexMagic': (
+        ('turbulence_depth', 'storage.depth', 'v', None, 2),
+    ),
+    'NODE/ShaderNodeTexNoise': (
+        ('noise_dimensions', 'storage.dimensions', 'e', (0, {1: '1D', 2: '2D', 3: '3D', 4: '4D'}), '3D'),
+        ('noise_type', 'storage.type', 'e', (0, {0: 'MULTIFRACTAL', 1: 'FBM', 2: 'HYBRID_MULTIFRACTAL', 3: 'RIDGED_MULTIFRACTAL', 4: 'HETERO_TERRAIN'}), 'FBM'),
+        ('normalize', 'storage.normalize', 'b', (1, False), True),
+    ),
+    'NODE/ShaderNodeTexPointDensity': (
+        ('object', 'id', 'r', None, None),
+        ('point_source', 'storage.point_source', 'e', (0, {0: 'PARTICLE_SYSTEM', 1: 'OBJECT'}), 'PARTICLE_SYSTEM'),
+        ('resolution', 'storage.resolution', 'v', None, 100),
+        ('radius', 'storage.radius', 'v', None, 0.3),
+        ('space', 'storage.space', 'e', (0, {0: 'OBJECT', 1: 'WORLD'}), 'OBJECT'),
+        ('interpolation', 'storage.interpolation', 'e', (0, {0: 'Linear', 1: 'Closest', 2: 'Cubic'}), 'Linear'),
+        ('particle_color_source', 'storage.color_source', 'e', (0, {1: 'PARTICLE_AGE', 2: 'PARTICLE_SPEED', 3: 'PARTICLE_VELOCITY'}), 'PARTICLE_AGE'),
+        ('vertex_color_source', 'storage.ob_color_source', 'e', (0, {0: 'VERTEX_COLOR', 1: 'VERTEX_WEIGHT', 2: 'VERTEX_NORMAL'}), 'VERTEX_COLOR'),
+        ('vertex_attribute_name', 'storage.vertex_attribute_name', 's', None, ''),
+    ),
+    'NODE/ShaderNodeTexSky': (
+        ('sky_type', 'storage.sky_model', 'e', (0, {0: 'PREETHAM', 1: 'HOSEK_WILKIE', 2: ('SINGLE_SCATTERING', 'NISHITA'), 3: 'MULTIPLE_SCATTERING'}), None),
+        ('sun_disc', 'storage.sun_disc', 'b', (1, False), True),
+        ('sun_size', 'storage.sun_size', 'v', None, 0.009512044),
+        ('sun_intensity', 'storage.sun_intensity', 'v', None, 1.0),
+        ('sun_elevation', 'storage.sun_elevation', 'v', None, 0.2617994),
+        ('sun_rotation', 'storage.sun_rotation', 'v', None, 0.0),
+        ('altitude', 'storage.altitude', 'v', None, None),
+        ('air_density', 'storage.air_density', 'v', None, 1.0),
+        ('aerosol_density|dust_density', 'storage.dust_density', 'v', None, 1.0),
+        ('ozone_density', 'storage.ozone_density', 'v', None, 1.0),
+        ('sun_direction', 'storage.sun_direction', 'v', None, (0.0, 0.0, 1.0)),
+        ('turbidity', 'storage.turbidity', 'v', None, 2.2),
+        ('ground_albedo', 'storage.ground_albedo', 'v', None, 0.3),
+    ),
+    'NODE/ShaderNodeTexVoronoi': (
+        ('voronoi_dimensions', 'storage.dimensions', 'e', (0, {1: '1D', 2: '2D', 3: '3D', 4: '4D'}), '3D'),
+        ('distance', 'storage.distance', 'e', (0, {0: 'EUCLIDEAN', 1: 'MANHATTAN', 2: 'CHEBYCHEV', 3: 'MINKOWSKI'}), 'EUCLIDEAN'),
+        ('feature', 'storage.feature', 'e', (0, {0: 'F1', 1: 'F2', 2: 'SMOOTH_F1', 3: 'DISTANCE_TO_EDGE', 4: 'N_SPHERE_RADIUS'}), 'F1'),
+        ('normalize', 'storage.normalize', 'b', (1, False), False),
+    ),
+    'NODE/ShaderNodeTexWave': (
+        ('wave_type', 'storage.wave_type', 'e', (0, {0: 'BANDS', 1: 'RINGS'}), 'BANDS'),
+        ('bands_direction', 'storage.bands_direction', 'e', (0, {0: 'X', 1: 'Y', 2: 'Z', 3: 'DIAGONAL'}), 'X'),
+        ('rings_direction', 'storage.rings_direction', 'e', (0, {0: 'X', 1: 'Y', 2: 'Z', 3: 'SPHERICAL'}), 'X'),
+        ('wave_profile', 'storage.wave_profile', 'e', (0, {0: 'SIN', 1: 'SAW', 2: 'TRI'}), 'SIN'),
+    ),
+    'NODE/ShaderNodeTexWhiteNoise': (
+        ('noise_dimensions', 'custom1', 'e', (0, {1: '1D', 2: '2D', 3: '3D', 4: '4D'}), '3D'),
+    ),
+    'NODE/ShaderNodeUVAlongStroke': (
+        ('use_tips', 'custom1', 'b', (1, False), False),
+    ),
+    'NODE/ShaderNodeUVMap': (
+        ('from_instancer', 'custom1', 'b', (1, False), False),
+        ('uv_map', 'storage.uv_map', 's', None, ''),
+    ),
+    'NODE/ShaderNodeVectorDisplacement': (
+        ('space', 'custom1', 'e', (0, {0: 'TANGENT', 1: 'OBJECT', 2: 'WORLD'}), 'TANGENT'),
+    ),
+    'NODE/ShaderNodeVectorMath': (
+        ('operation', 'custom1', 'e', (0, {0: 'ADD', 1: 'SUBTRACT', 2: 'MULTIPLY', 3: 'DIVIDE', 4: 'CROSS_PRODUCT', 5: 'PROJECT', 6: 'REFLECT', 7: 'DOT_PRODUCT', 8: 'DISTANCE', 9: 'LENGTH', 10: 'SCALE', 11: 'NORMALIZE', 12: 'SNAP', 13: 'FLOOR', 14: 'CEIL', 15: 'MODULO', 16: 'FRACTION', 17: 'ABSOLUTE', 18: 'MINIMUM', 19: 'MAXIMUM', 20: 'WRAP', 21: 'SINE', 22: 'COSINE', 23: 'TANGENT', 24: 'REFRACT', 25: 'FACEFORWARD', 26: 'MULTIPLY_ADD', 27: 'POWER', 28: 'SIGN'}), 'ADD'),
+    ),
+    'NODE/ShaderNodeVectorRotate': (
+        ('rotation_type', 'custom1', 'e', (0, {0: 'AXIS_ANGLE', 1: 'X_AXIS', 2: 'Y_AXIS', 3: 'Z_AXIS', 4: 'EULER_XYZ'}), 'AXIS_ANGLE'),
+        ('invert', 'custom2', 'b', (1, False), False),
+    ),
+    'NODE/ShaderNodeVectorTransform': (
+        ('vector_type', 'storage.type', 'e', (0, {0: 'VECTOR', 1: 'POINT', 2: 'NORMAL'}), 'VECTOR'),
+        ('convert_from', 'storage.convert_from', 'e', (0, {0: 'WORLD', 1: 'OBJECT', 2: 'CAMERA'}), 'WORLD'),
+        ('convert_to', 'storage.convert_to', 'e', (0, {0: 'WORLD', 1: 'OBJECT', 2: 'CAMERA'}), 'OBJECT'),
+    ),
+    'NODE/ShaderNodeVertexColor': (
+        ('layer_name', 'storage.layer_name', 's', None, ''),
+    ),
+    'NODE/ShaderNodeVolumeCoefficients': (
+        ('phase', 'custom1', 'e', (0, {0: 'HENYEY_GREENSTEIN', 1: 'FOURNIER_FORAND', 2: 'DRAINE', 3: 'RAYLEIGH', 4: 'MIE'}), 'HENYEY_GREENSTEIN'),
+    ),
+    'NODE/ShaderNodeVolumeScatter': (
+        ('phase', 'custom1', 'e', (0, {0: 'HENYEY_GREENSTEIN', 1: 'FOURNIER_FORAND', 2: 'DRAINE', 3: 'RAYLEIGH', 4: 'MIE'}), 'HENYEY_GREENSTEIN'),
+    ),
+    'NODE/ShaderNodeWireframe': (
+        ('use_pixel_size', 'custom1', 'b', (1, False), False),
+    ),
+    'OBJECT': (
+        ('track_axis', 'trackflag', 'e', (0, {0: 'POS_X', 1: 'POS_Y', 2: 'POS_Z', 3: 'NEG_X', 4: 'NEG_Y', 5: 'NEG_Z'}), 'POS_Y'),
+        ('up_axis', 'upflag', 'e', (0, {0: 'X', 1: 'Y', 2: 'Z'}), 'Z'),
+        ('delta_rotation_quaternion', 'dquat', 'v', None, (1.0, 0.0, 0.0, 0.0)),
+        ('lock_location', 'protectflag', 'B', ((1, 2, 4), False), (False, False, False)),
+        ('lock_rotation', 'protectflag', 'B', ((8, 16, 32), False), (False, False, False)),
+        ('lock_scale', 'protectflag', 'B', ((64, 128, 256), False), (False, False, False)),
+        ('empty_display_type', 'empty_drawtype', 'e', (0, {1: 'ARROWS', 2: 'PLAIN_AXES', 3: 'CIRCLE', 4: 'SINGLE_ARROW', 5: 'CUBE', 6: 'SPHERE', 7: 'CONE', 8: 'IMAGE'}), 'PLAIN_AXES'),
+        ('empty_display_size', 'empty_drawsize', 'v', None, 1.0),
+        ('empty_image_offset', 'ima_ofs', 'v', None, (-0.5, -0.5)),
+        ('empty_image_depth', 'empty_image_depth', 'e', (0, {0: 'DEFAULT', 1: 'FRONT', 2: 'BACK'}), 'DEFAULT'),
+        ('show_empty_image_perspective', 'empty_image_visibility_flag', 'b', (1, True), True),
+        ('show_empty_image_orthographic', 'empty_image_visibility_flag', 'b', (2, True), True),
+        ('use_empty_image_alpha', 'empty_image_flag', 'b', (1, False), False),
+        ('empty_image_side', 'empty_image_visibility_flag', 'e', (12, {0: 'DOUBLE_SIDED', 4: 'FRONT', 8: 'BACK'}), 'DOUBLE_SIDED'),
+        ('pass_index', 'index', 'v', None, 0),
+        ('color', 'col', 'v', None, (1.0, 1.0, 1.0, 1.0)),
+        ('hide_select', 'restrictflag', 'b', (2, False), False),
+        ('show_instancer_for_render', 'duplicator_visibility_flag', 'b', (2, False), True),
+        ('show_instancer_for_viewport', 'duplicator_visibility_flag', 'b', (1, False), True),
+        ('visible_camera', 'restrictflag', 'b', (8, True), True),
+        ('visible_diffuse', 'restrictflag', 'b', (16, True), True),
+        ('visible_glossy', 'restrictflag', 'b', (32, True), True),
+        ('visible_transmission', 'restrictflag', 'b', (64, True), True),
+        ('visible_volume_scatter', 'restrictflag', 'b', (128, True), True),
+        ('visible_shadow', 'restrictflag', 'b', (256, True), True),
+        ('is_holdout', 'restrictflag', 'b', (512, False), False),
+        ('is_shadow_catcher', 'restrictflag', 'b', (1024, False), False),
+        ('instance_type', 'transflag', 'e', (784, {0: 'NONE', 16: 'VERTS', 256: 'COLLECTION', 512: 'FACES'}), 'NONE'),
+        ('use_instance_vertices_rotation', 'transflag', 'b', (32, False), False),
+        ('use_instance_faces_scale', 'transflag', 'b', (1024, False), False),
+        ('instance_faces_scale', 'dupfacesca', 'v', None, 1.0),
+        ('instance_collection', 'dup_group', 'r', None, None),
+        ('display_type', 'dt', 'e', (0, {1: 'BOUNDS', 2: 'WIRE', 3: 'SOLID', 5: 'TEXTURED'}), 'TEXTURED'),
+        ('show_bounds', 'dtx', 'b', (1, False), False),
+        ('display_bounds_type', 'boundtype', 'e', (0, {0: 'BOX', 1: 'SPHERE', 2: 'CYLINDER', 3: 'CONE', 7: 'CAPSULE'}), 'BOX'),
+        ('show_name', 'dtx', 'b', (8, False), False),
+        ('show_axis', 'dtx', 'b', (2, False), False),
+        ('show_texture_space', 'dtx', 'b', (4, False), False),
+        ('show_wire', 'dtx', 'b', (32, False), False),
+        ('show_all_edges', 'dtx', 'b', (256, False), False),
+        ('show_transparent', 'dtx', 'b', (128, False), False),
+        ('show_in_front', 'dtx', 'b', (64, False), False),
+    ),
+    'SCENE': (
+        ('frame_step', 'r.frame_step', 'v', None, 1),
+        ('gravity', 'physics_settings.gravity', 'v', None, (0.0, 0.0, -9.81)),
+        ('use_gravity', 'physics_settings.flag', 'b', (1, False), True),
+        ('render.resolution_percentage', 'r.size', 'v', None, 100),
+        ('render.preview_pixel_size', 'r.preview_pixel_size', 'e', (0, {0: 'AUTO', 1: '1', 2: '2', 4: '4', 8: '8'}), 'AUTO'),
+        ('render.pixel_aspect_x', 'r.xasp', 'v', None, 1.0),
+        ('render.pixel_aspect_y', 'r.yasp', 'v', None, 1.0),
+        ('render.ppm_factor', 'r.ppm_factor', 'v', None, 72.0),
+        ('render.ppm_base', 'r.ppm_base', 'v', None, 0.0254),
+        ('render.frame_map_old', 'r.framapto', 'v', None, 100),
+        ('render.frame_map_new', 'r.images', 'v', None, 100),
+        ('render.dither_intensity', 'r.dither_intensity', 'v', None, 1.0),
+        ('render.filter_size', 'r.gauss', 'v', None, 1.5),
+        ('render.film_transparent', 'r.alphamode', 'b', (1, False), False),
+        ('render.use_freestyle', 'r.mode', 'b', (33554432, False), False),
+        ('render.threads_mode', 'r.mode', 'e', (524288, {0: 'AUTO', 524288: 'FIXED'}), 'AUTO'),
+        ('render.use_motion_blur', 'r.mode', 'b', (16384, False), False),
+        ('render.motion_blur_shutter', 'r.blurfac', 'v', None, 0.5),
+        ('render.motion_blur_position', 'r.motion_blur_position', 'e', (0, {0: 'CENTER', 1: 'START', 2: 'END'}), 'CENTER'),
+        ('render.hair_type', 'r.hair_type', 'e', (0, {0: 'STRAND', 1: 'STRIP', 2: 'CYLINDER'}), 'STRAND'),
+        ('render.hair_subdiv', 'r.hair_subdiv', 'v', None, 0),
+        ('render.use_high_quality_normals', 'r.perf_flag', 'b', (1, False), False),
+        ('render.use_border', 'r.mode', 'b', (512, False), False),
+        ('render.border_min_y', 'r.border.ymin', 'v', None, 0.0),
+        ('render.border_max_x', 'r.border.xmax', 'v', None, 1.0),
+        ('render.border_max_y', 'r.border.ymax', 'v', None, 1.0),
+        ('render.use_crop_to_border', 'r.mode', 'b', (2048, False), False),
+        ('render.use_placeholder', 'r.mode', 'b', (8388608, False), False),
+        ('render.use_overwrite', 'r.mode', 'b', (4194304, True), True),
+        ('render.use_compositing', 'r.scemode', 'b', (64, False), True),
+        ('render.use_sequencer', 'r.scemode', 'b', (1, False), True),
+        ('render.use_file_extension', 'r.scemode', 'b', (16, False), True),
+        ('render.use_lock_interface', 'r.use_lock_interface', 'b', (1, False), False),
+        ('render.use_render_cache', 'r.scemode', 'b', (1048576, False), False),
+        ('render.use_stamp_time', 'r.stamp', 'b', (1, False), True),
+        ('render.use_stamp_date', 'r.stamp', 'b', (4, False), True),
+        ('render.use_stamp_frame', 'r.stamp', 'b', (2, False), True),
+        ('render.use_stamp_frame_range', 'r.stamp', 'b', (32768, False), False),
+        ('render.use_stamp_camera', 'r.stamp', 'b', (8, False), True),
+        ('render.use_stamp_lens', 'r.stamp', 'b', (2048, False), False),
+        ('render.use_stamp_scene', 'r.stamp', 'b', (16, False), True),
+        ('render.use_stamp_note', 'r.stamp', 'b', (32, False), False),
+        ('render.use_stamp_marker', 'r.stamp', 'b', (128, False), False),
+        ('render.use_stamp_filename', 'r.stamp', 'b', (256, False), True),
+        ('render.use_stamp_sequencer_strip', 'r.stamp', 'b', (512, False), False),
+        ('render.use_stamp_render_time', 'r.stamp', 'b', (1024, False), True),
+        ('render.stamp_note_text', 'r.stamp_udata', 's', None, ''),
+        ('render.use_stamp', 'r.stamp', 'b', (64, False), False),
+        ('render.use_stamp_labels', 'r.stamp', 'b', (16384, True), True),
+        ('render.metadata_input', 'r.stamp', 'e', (4096, {0: 'SCENE', 4096: 'STRIPS'}), 'SCENE'),
+        ('render.use_stamp_memory', 'r.stamp', 'b', (8192, False), None),
+        ('render.use_stamp_hostname', 'r.stamp', 'b', (65536, False), False),
+        ('render.stamp_font_size', 'r.stamp_font_id', 'v', None, 12),
+        ('render.stamp_foreground', 'r.fg_stamp', 'v', None, (0.8, 0.8, 0.8, 1.0)),
+        ('render.stamp_background', 'r.bg_stamp', 'v', None, (0.0, 0.0, 0.0, 0.25)),
+        ('render.sequencer_gl_preview', 'r.seq_prev_type', 'e', (0, {2: 'WIREFRAME', 3: 'SOLID', 4: 'MATERIAL', 6: 'RENDERED'}), 'SOLID'),
+        ('render.use_sequencer_override_scene_strip', 'r.seq_flag', 'b', (32, False), False),
+        ('render.use_single_layer', 'r.scemode', 'b', (512, False), False),
+        ('render.use_multiview', 'r.scemode', 'b', (2097152, False), False),
+        ('render.views_format', 'r.views_format', 'e', (0, {0: 'STEREO_3D', 1: 'MULTIVIEW'}), 'STEREO_3D'),
+        ('render.use_simplify', 'r.mode', 'b', (16777216, False), False),
+        ('render.simplify_subdivision', 'r.simplify_subsurf', 'v', None, 6),
+        ('render.simplify_child_particles', 'r.simplify_particles', 'v', None, 1.0),
+        ('render.simplify_subdivision_render', 'r.simplify_subsurf_render', 'v', None, None),
+        ('render.simplify_child_particles_render', 'r.simplify_particles_render', 'v', None, None),
+        ('render.simplify_volumes', 'r.simplify_volumes', 'v', None, 1.0),
+        ('render.use_simplify_normals', 'r.mode', 'b', (2, False), False),
+        ('render.simplify_gpencil', 'r.simplify_gpencil', 'b', (1, False), False),
+        ('render.simplify_gpencil_onplay', 'r.simplify_gpencil', 'b', (2, False), False),
+        ('render.simplify_gpencil_antialiasing', 'r.simplify_gpencil', 'b', (256, True), True),
+        ('render.simplify_gpencil_view_fill', 'r.simplify_gpencil', 'b', (4, True), True),
+        ('render.simplify_gpencil_modifier', 'r.simplify_gpencil', 'b', (8, True), True),
+        ('render.simplify_gpencil_shader_fx', 'r.simplify_gpencil', 'b', (32, True), True),
+        ('render.simplify_gpencil_tint', 'r.simplify_gpencil', 'b', (128, True), True),
+        ('render.use_persistent_data', 'r.mode', 'b', (67108864, False), False),
+        ('render.line_thickness_mode', 'r.line_thickness_mode', 'e', (0, {1: 'ABSOLUTE', 2: 'RELATIVE'}), 'ABSOLUTE'),
+        ('render.line_thickness', 'r.unit_line_thickness', 'v', None, 1.0),
+        ('render.compositor_device', 'r.compositor_device', 'e', (0, {0: 'CPU', 1: 'GPU'}), 'CPU'),
+        ('render.compositor_precision', 'r.compositor_precision', 'e', (0, {0: 'AUTO', 1: 'FULL'}), 'AUTO'),
+        ('render.compositor_denoise_device', 'r.compositor_denoise_device', 'e', (0, {0: 'AUTO', 1: 'CPU', 2: 'GPU'}), 'AUTO'),
+        ('render.compositor_denoise_preview_quality', 'r.compositor_denoise_preview_quality', 'e', (0, {0: 'HIGH', 1: 'BALANCED', 2: 'FAST'}), 'BALANCED'),
+        ('render.compositor_denoise_final_quality', 'r.compositor_denoise_final_quality', 'e', (0, {0: 'HIGH', 1: 'BALANCED', 2: 'FAST'}), 'HIGH'),
+        ('render.image_settings.media_type', 'r.im_format.imtype', 'e', (13, {1: 'IMAGE', 8: 'VIDEO', 12: 'MULTI_LAYER_IMAGE'}), 'IMAGE'),
+        ('render.image_settings.file_format', 'r.im_format.imtype', 'e', (63, {0: 'TARGA', 1: 'IRIS', 4: 'JPEG', 14: 'TARGA_RAW', 17: 'PNG', 20: 'BMP', 21: 'HDR', 22: 'TIFF', 23: 'OPEN_EXR', 24: 'FFMPEG', 26: 'CINEON', 27: 'DPX', 28: 'OPEN_EXR_MULTILAYER', 30: 'JPEG2000', 35: 'WEBP'}), 'PNG'),
+        ('render.image_settings.color_mode', 'r.im_format.planes', 'e', (0, {8: 'BW', 24: 'RGB', 32: 'RGBA'}), 'RGBA'),
+        ('render.image_settings.color_depth', 'r.im_format.depth', 'e', (0, {2: '8', 16: '16'}), '8'),
+        ('render.image_settings.quality', 'r.im_format.quality', 'v', None, 90),
+        ('render.image_settings.compression', 'r.im_format.compress', 'v', None, 15),
+        ('render.image_settings.use_preview', 'r.im_format.flag', 'b', (2, False), False),
+        ('render.image_settings.exr_codec', 'r.im_format.exr_codec', 'e', (0, {0: 'NONE', 1: 'PXR24', 2: 'ZIP', 3: 'PIZ', 4: 'RLE', 5: 'ZIPS', 8: 'DWAA', 9: 'DWAB'}), None),
+        ('render.image_settings.use_jpeg2k_ycc', 'r.im_format.jp2_flag', 'b', (1, False), False),
+        ('render.image_settings.use_jpeg2k_cinema_preset', 'r.im_format.jp2_flag', 'b', (2, False), False),
+        ('render.image_settings.use_jpeg2k_cinema_48', 'r.im_format.jp2_flag', 'b', (4, False), False),
+        ('render.image_settings.jpeg2k_codec', 'r.im_format.jp2_codec', 'e', (0, {0: 'JP2', 1: 'J2K'}), 'JP2'),
+        ('render.image_settings.tiff_codec', 'r.im_format.tiff_codec', 'e', (0, {0: 'DEFLATE', 1: 'LZW', 2: 'PACKBITS', 3: 'NONE'}), 'DEFLATE'),
+        ('render.image_settings.use_cineon_log', 'r.im_format.cineon_flag', 'b', (1, False), False),
+        ('render.image_settings.cineon_black', 'r.im_format.cineon_black', 'v', None, 0),
+        ('render.image_settings.cineon_white', 'r.im_format.cineon_white', 'v', None, 0),
+        ('render.image_settings.cineon_gamma', 'r.im_format.cineon_gamma', 'v', None, 0.0),
+        ('render.image_settings.views_format', 'r.im_format.views_format', 'e', (0, {0: 'INDIVIDUAL', 1: 'STEREO_3D'}), 'INDIVIDUAL'),
+        ('render.image_settings.color_management', 'r.im_format.color_management', 'e', (0, {0: 'FOLLOW_SCENE', 1: 'OVERRIDE'}), 'FOLLOW_SCENE'),
+        ('view_settings.look', 'view_settings.look', 's', None, 'None'),
+        ('view_settings.view_transform', 'view_settings.view_transform', 's', None, None),
+        ('view_settings.exposure', 'view_settings.exposure', 'v', None, 0.0),
+        ('view_settings.gamma', 'view_settings.gamma', 'v', None, 1.0),
+        ('view_settings.use_curve_mapping', 'view_settings.flag', 'b', (1, False), False),
+        ('view_settings.white_balance_temperature', 'view_settings.temperature', 'v', None, None),
+        ('view_settings.white_balance_tint', 'view_settings.tint', 'v', None, None),
+        ('display_settings.display_device', 'display_settings.display_device', 's', None, 'sRGB'),
+        ('display_settings.emulation', 'display_settings.emulation', 'e', (0, {0: 'AUTO', 1: 'OFF'}), 'AUTO'),
+        ('unit_settings.system', 'unit.system', 'e', (0, {0: 'NONE', 1: 'METRIC', 2: 'IMPERIAL'}), 'METRIC'),
+        ('unit_settings.system_rotation', 'unit.system_rotation', 'e', (0, {0: 'DEGREES', 2: 'RADIANS'}), 'DEGREES'),
+        ('unit_settings.scale_length', 'unit.scale_length', 'v', None, 1.0),
+        ('unit_settings.use_separate', 'unit.flag', 'b', (1, False), False),
+        ('unit_settings.length_unit', 'unit.length_unit', 'e', (0, {0: 'KILOMETERS', 3: 'METERS', 5: 'CENTIMETERS', 6: 'MILLIMETERS', 7: 'MICROMETERS', 255: 'ADAPTIVE'}), 'METERS'),
+        ('unit_settings.mass_unit', 'unit.mass_unit', 'e', (0, {0: 'TONNES', 2: 'KILOGRAMS', 5: 'GRAMS', 6: 'MILLIGRAMS', 255: 'ADAPTIVE'}), 'KILOGRAMS'),
+        ('unit_settings.time_unit', 'unit.time_unit', 'e', (0, {0: 'DAYS', 1: 'HOURS', 2: 'MINUTES', 3: 'SECONDS', 4: 'MILLISECONDS', 5: 'MICROSECONDS', 255: 'ADAPTIVE'}), 'SECONDS'),
+        ('unit_settings.temperature_unit', 'unit.temperature_unit', 'e', (0, {0: 'KELVIN', 1: 'CELSIUS', 255: 'ADAPTIVE'}), 'KELVIN'),
+        ('eevee.gi_diffuse_bounces', 'eevee.gi_diffuse_bounces', 'v', None, 3),
+        ('eevee.gi_cubemap_resolution', 'eevee.gi_cubemap_resolution', 'e', (0, {128: '128', 256: '256', 512: '512', 1024: '1024', 2048: '2048', 4096: '4096'}), '512'),
+        ('eevee.gi_visibility_resolution', 'eevee.gi_visibility_resolution', 'e', (0, {8: '8', 16: '16', 32: '32', 64: '64'}), '32'),
+        ('eevee.gi_glossy_clamp', 'eevee.gi_glossy_clamp', 'v', None, 0.0),
+        ('eevee.gi_irradiance_pool_size', 'eevee.gi_irradiance_pool_size', 'e', (0, {16: '16', 32: '32', 64: '64', 128: '128', 256: '256', 512: '512', 1024: '1024'}), '16'),
+        ('eevee.taa_samples', 'eevee.taa_samples', 'v', None, 16),
+        ('eevee.taa_render_samples', 'eevee.taa_render_samples', 'v', None, 64),
+        ('eevee.use_taa_reprojection', 'eevee.flag', 'b', (2048, False), True),
+        ('eevee.ray_tracing_method', 'eevee.ray_tracing_method', 'e', (0, {0: 'PROBE', 1: 'SCREEN'}), 'SCREEN'),
+        ('eevee.use_shadow_jitter_viewport', 'eevee.flag', 'b', (67108864, False), False),
+        ('eevee.clamp_surface_direct', 'eevee.clamp_surface_direct', 'v', None, 0.0),
+        ('eevee.clamp_surface_indirect', 'eevee.clamp_surface_indirect', 'v', None, 10.0),
+        ('eevee.clamp_volume_direct', 'eevee.clamp_volume_direct', 'v', None, 0.0),
+        ('eevee.clamp_volume_indirect', 'eevee.clamp_volume_indirect', 'v', None, 0.0),
+        ('eevee.volumetric_start', 'eevee.volumetric_start', 'v', None, 0.1),
+        ('eevee.volumetric_end', 'eevee.volumetric_end', 'v', None, 100.0),
+        ('eevee.volumetric_tile_size', 'eevee.volumetric_tile_size', 'e', (0, {1: '1', 2: '2', 4: '4', 8: '8', 16: '16'}), '8'),
+        ('eevee.volumetric_samples', 'eevee.volumetric_samples', 'v', None, 64),
+        ('eevee.volumetric_sample_distribution', 'eevee.volumetric_sample_distribution', 'v', None, 0.8),
+        ('eevee.volumetric_ray_depth', 'eevee.volumetric_ray_depth', 'v', None, 16),
+        ('eevee.volumetric_light_clamp', 'eevee.volumetric_light_clamp', 'v', None, 0.0),
+        ('eevee.use_volumetric_shadows', 'eevee.flag', 'b', (4, False), False),
+        ('eevee.volumetric_shadow_samples', 'eevee.volumetric_shadow_samples', 'v', None, 16),
+        ('eevee.use_volume_custom_range', 'eevee.flag', 'b', (134217728, False), None),
+        ('eevee.fast_gi_thickness_near', 'eevee.fast_gi_thickness_near', 'v', None, 0.25),
+        ('eevee.fast_gi_thickness_far', 'eevee.fast_gi_thickness_far', 'v', None, 0.7853982),
+        ('eevee.fast_gi_quality', 'eevee.gtao_quality', 'v', None, 0.25),
+        ('eevee.fast_gi_step_count', 'eevee.fast_gi_step_count', 'v', None, 8),
+        ('eevee.fast_gi_ray_count', 'eevee.fast_gi_ray_count', 'v', None, 2),
+        ('eevee.fast_gi_method', 'eevee.fast_gi_method', 'e', (0, {0: 'GLOBAL_ILLUMINATION', 1: 'AMBIENT_OCCLUSION_ONLY'}), 'GLOBAL_ILLUMINATION'),
+        ('eevee.fast_gi_distance', 'eevee.fast_gi_distance', 'v', None, 0.0),
+        ('eevee.fast_gi_bias', 'eevee.gtao_focus', 'v', None, 0.05),
+        ('eevee.fast_gi_resolution', 'eevee.gtao_resolution', 'e', (0, {1: '1', 2: '2', 4: '4', 8: '8', 16: '16'}), '2'),
+        ('eevee.bokeh_max_size', 'eevee.bokeh_max_size', 'v', None, 100.0),
+        ('eevee.bokeh_threshold', 'eevee.bokeh_threshold', 'v', None, 1.0),
+        ('eevee.bokeh_neighbor_max', 'eevee.bokeh_neighbor_max', 'v', None, 10.0),
+        ('eevee.use_bokeh_jittered', 'eevee.flag', 'b', (8388608, False), False),
+        ('eevee.bokeh_overblur', 'eevee.bokeh_overblur', 'v', None, 5.0),
+        ('eevee.motion_blur_depth_scale', 'eevee.motion_blur_depth_scale', 'v', None, 100.0),
+        ('eevee.motion_blur_max', 'eevee.motion_blur_max', 'v', None, 32),
+        ('eevee.motion_blur_steps', 'eevee.motion_blur_steps', 'v', None, 1),
+        ('eevee.use_shadows', 'eevee.flag', 'b', (16777216, False), None),
+        ('eevee.shadow_pool_size', 'eevee.shadow_pool_size', 'e', (0, {16: '16', 32: '32', 64: '64', 128: '128', 256: '256', 512: '512', 1024: '1024'}), '512'),
+        ('eevee.shadow_ray_count', 'eevee.shadow_ray_count', 'v', None, 1),
+        ('eevee.shadow_step_count', 'eevee.shadow_step_count', 'v', None, 6),
+        ('eevee.light_threshold', 'eevee.light_threshold', 'v', None, 0.01),
+        ('eevee.use_overscan', 'eevee.flag', 'b', (2097152, False), False),
+        ('eevee.overscan_size', 'eevee.overscan', 'v', None, 3.0),
+        ('eevee.use_raytracing', 'eevee.flag', 'b', (16384, False), False),
+        ('eevee.shadow_resolution_scale', 'eevee.shadow_resolution_scale', 'v', None, 1.0),
+    ),
+    'SPEAKER': (
+        ('muted', 'flag', 'b', (2, False), False),
+        ('volume_max', 'volume_max', 'v', None, 1.0),
+        ('volume_min', 'volume_min', 'v', None, 0.0),
+        ('distance_reference', 'distance_reference', 'v', None, 1.0),
+        ('attenuation', 'attenuation', 'v', None, 1.0),
+        ('cone_angle_outer', 'cone_angle_outer', 'v', None, 360.0),
+        ('cone_angle_inner', 'cone_angle_inner', 'v', None, 360.0),
+        ('cone_volume_outer', 'cone_volume_outer', 'v', None, 1.0),
+        ('volume', 'volume', 'v', None, 1.0),
+        ('pitch', 'pitch', 'v', None, 1.0),
+    ),
+    'SPLINE': (
+        ('tilt_interpolation', 'tilt_interp', 'e', (0, {0: 'LINEAR', 1: 'CARDINAL', 2: 'BSPLINE', 3: 'EASE'}), 'LINEAR'),
+        ('radius_interpolation', 'radius_interp', 'e', (0, {0: 'LINEAR', 1: 'CARDINAL', 2: 'BSPLINE', 3: 'EASE'}), 'LINEAR'),
+        ('order_u', 'orderu', 'v', None, 4),
+        ('order_v', 'orderv', 'v', None, 4),
+        ('resolution_u', 'resolu', 'v', None, 12),
+        ('resolution_v', 'resolv', 'v', None, 12),
+        ('use_cyclic_u', 'flagu', 'b', (1, False), False),
+        ('use_cyclic_v', 'flagv', 'b', (1, False), False),
+        ('use_endpoint_u', 'flagu', 'b', (2, False), False),
+        ('use_endpoint_v', 'flagv', 'b', (2, False), False),
+        ('use_bezier_u', 'flagu', 'b', (4, False), False),
+        ('use_bezier_v', 'flagv', 'b', (4, False), False),
+        ('use_smooth', 'flag', 'b', (1, False), True),
+    ),
+    'WORLD': (
+        ('use_eevee_finite_volume', 'flag', 'b', (8, False), False),
+        ('color', 'horr+horg+horb', 'v', None, (0.05, 0.05, 0.05)),
+        ('probe_resolution', 'probe_resolution', 'e', (0, {7: '128', 8: '256', 9: '512', 10: '1024', 11: '2048', 12: '4096'}), '1024'),
+        ('sun_threshold', 'sun_threshold', 'v', None, 10.0),
+        ('sun_angle', 'sun_angle', 'v', None, 0.009180432),
+        ('use_sun_shadow', 'flag', 'b', (16, False), True),
+        ('sun_shadow_maximum_resolution', 'sun_shadow_maximum_resolution', 'v', None, 0.001),
+        ('sun_shadow_filter_radius', 'sun_shadow_filter_radius', 'v', None, 1.0),
+        ('use_sun_shadow_jitter', 'flag', 'b', (32, False), False),
+        ('sun_shadow_jitter_overblur', 'sun_shadow_jitter_overblur', 'v', None, 10.0),
+    ),
+}
+# END GENERATED FIELD MAPS
+
+_FIELD_MAP_CACHE = {}
+
+
+class DataRef:
+    """Reference to another data-block: DNA struct name and block name."""
+    __slots__ = ("cls", "name")
+
+    def __init__(self, cls, name):
+        self.cls = cls
+        self.name = name
+
+    def __repr__(self):
+        return f"<{self.cls} {self.name!r}>"
+
+    def __eq__(self, other):
+        return isinstance(other, DataRef) and (
+            self.cls, self.name) == (other.cls, other.name)
+
+
+def data_ref(obj):
+    """DataRef for a parsed data-block, or None if it is not one."""
+    if obj is None or isinstance(obj, (int, float, bytes, tuple, str)):
+        return None
+    if safe_get(safe_get(obj, "id"), "name") is None:
+        return None
+    return DataRef(type(obj).__name__, obj_name(obj))
+
+
+def _stored_value(struct_obj, path):
+    """Raw value of a stored path (see FIELD_MAPS), None if missing."""
+    if "|" in path:
+        for alt in path.split("|"):
+            v = _stored_value(struct_obj, alt)
+            if v is not None:
+                return v
+        return None
+    if "+" in path:
+        vals = tuple(_stored_value(struct_obj, p) for p in path.split("+"))
+        return None if None in vals else vals
+    cur = struct_obj
+    for part in path.split("."):
+        if part.isdigit():
+            i = int(part)
+            if not isinstance(cur, (tuple, bytes)) or i >= len(cur):
+                return None
+            cur = cur[i]
+        else:
+            cur = safe_get(cur, part)
+        if cur is None:
+            return None
+    return cur
+
+
+def _same_value(a, b):
+    if isinstance(a, (tuple, list)) and isinstance(b, (tuple, list)):
+        return len(a) == len(b) and all(map(_same_value, a, b))
+    if isinstance(a, bool) or isinstance(b, bool):
+        return a is b
+    if isinstance(a, (int, float)) and isinstance(b, (int, float)):
+        return math.isclose(a, b, rel_tol=1e-6, abs_tol=1e-7)
+    return a == b
+
+
+def _mapped_value(raw, kind, arg):
+    if kind == "r":
+        return data_ref(raw)
+    if kind == "s":
+        return cstr(raw) if isinstance(raw, (bytes, bytearray)) else None
+    raw = byte_val(raw)
+    if kind == "v":
+        if isinstance(raw, tuple):
+            ok = all(isinstance(x, (int, float)) for x in raw)
+        else:
+            ok = isinstance(raw, (int, float))
+        return raw if ok else None
+    if isinstance(raw, float) and kind in "SO":
+        return raw * arg if kind == "S" else raw + arg
+    if not isinstance(raw, int):
+        return None
+    if kind == "S":
+        return raw * arg
+    if kind == "O":
+        return raw + arg
+    if kind == "b":
+        mask, inverted = arg
+        return bool(raw & mask) != inverted
+    if kind == "B":
+        masks, inverted = arg
+        return tuple(bool(raw & m) != inverted for m in masks)
+    if kind == "e":
+        mask, table = arg
+        return table.get(raw & mask if mask else raw)
+    if kind == "E":
+        return tuple(name for bit, name in sorted(arg.items()) if raw & bit)
+    return None
+
+
+def read_mapped(key, struct_obj):
+    """[(python_attribute, value)] of all settings that differ from
+    Blender's defaults, for one parsed struct. A tuple of strings for an
+    enum means: try these identifiers in order (renamed between versions).
+    Set-type enums come back as frozenset."""
+    entries = _FIELD_MAP_CACHE.get(key)
+    if entries is None:
+        own = FIELD_MAPS.get(key, ())
+        shared = FIELD_MAPS.get(key.split("/")[0] + "/*", ()) if "/" in key else ()
+        names = {e[0] for e in own}
+        entries = [e for e in shared if e[0] not in names] + list(own)
+        _FIELD_MAP_CACHE[key] = entries
+    out = []
+    done = set()
+    for attr, path, kind, arg, default in entries:
+        if attr in done:
+            continue
+        raw = _stored_value(struct_obj, path)
+        if raw is None:
+            continue
+        val = _mapped_value(raw, kind, arg)
+        if val is None:
+            continue
+        done.add(attr)
+        if default is not None and _same_value(val, default):
+            continue
+        out.append((attr, frozenset(val) if kind == "E" else val))
+    return out
+
+
+# Inputs of the Principled BSDF before and since Blender 4.0
+PRINCIPLED_RENAMED = {
+    "Subsurface": "Subsurface Weight", "Specular": "Specular IOR Level",
+    "Transmission": "Transmission Weight", "Clearcoat": "Coat Weight",
+    "Clearcoat Roughness": "Coat Roughness", "Clearcoat Normal": "Coat Normal",
+    "Sheen": "Sheen Weight", "Emission": "Emission Color"}
+
+# Helper functions for the generated script; only those in use are written.
+SCRIPT_HELPERS = {
+    "Matrix": "from mathutils import Matrix",
+    "_set": '''
+def _set(owner, props):
+    """Set properties; report those this Blender version does not accept.
+    A list holds alternatives (names changed between versions), and so does
+    'new_name|old_name'."""
+    for path, value in props.items() if owner is not None else ():
+        target, error = owner, None
+        *parents, attr = path.split('.')
+        for name in parents:
+            target = getattr(target, name, None)
+        attr = next((a for a in attr.split('|') if hasattr(target, a)), attr)
+        for v in value if isinstance(value, list) else [value]:
+            try:
+                setattr(target, attr, v)
+                break
+            except Exception as e:
+                error = e
+        else:
+            print(f'Not set: {owner!r}.{path} = {value!r} ({error})')
+''',
+    "_new": '''
+def _new(collection, *args, **kwargs):
+    try:
+        return collection.new(*args, **kwargs)
+    except Exception as e:
+        print(f'Not created: {args} {kwargs} ({e})')
+''',
+    "_image": '''
+def _image(name, size, path='', colorspace='', alpha='', generated=None,
+           suffix='.png', data=None):
+    """Image from embedded base64 data or from its file; an empty one if
+    neither works."""
+    import base64, os, tempfile
+    image = None
+    try:
+        if data:
+            handle, temp = tempfile.mkstemp(suffix=suffix)
+            with os.fdopen(handle, 'wb') as fh:
+                fh.write(base64.b64decode(data))
+            try:
+                image = bpy.data.images.load(temp)
+                image.pack()
+            finally:
+                os.unlink(temp)
+            image.filepath_raw = path
+        elif path and not generated:
+            image = bpy.data.images.load(path)
+    except Exception as e:
+        print(f'Not loaded: image {name} ({e})')
+    if image is None:
+        image = bpy.data.images.new(name, *size)
+        if generated:
+            image.generated_type, image.generated_color = generated
+        elif path:
+            image.source = 'FILE'
+            image.filepath = path
+    image.name = name
+    _set(image, {k: v for k, v in (('colorspace_settings.name', colorspace),
+                                   ('alpha_mode', alpha)) if v})
+''',
+    "_node": '''
+def _node(tree, idname, name, location, props):
+    node = _new(tree.nodes, idname)
+    _set(node, {'name': name, 'location': location, **props})
+    return node
+''',
+    "_sock": '''
+def _sock(sockets, key):
+    """Find a node socket by position, identifier or name;
+    'old_name|new_name' if the name depends on the Blender version."""
+    if isinstance(key, int):
+        return sockets[key] if key < len(sockets) else None
+    for name in key.split('|'):
+        for s in sockets:
+            if s.identifier == name:
+                return s
+        if name in sockets:
+            return sockets[name]
+''',
+    "_inputs": '''
+def _inputs(node, values, sockets='inputs'):
+    for key, value in values.items() if node else ():
+        s = _sock(getattr(node, sockets), key)
+        try:
+            s.default_value = value
+        except Exception as e:
+            print(f'Not set: {node.name}.{sockets}[{key!r}] = {value!r} ({e})')
+''',
+    "_link": '''
+def _link(tree, node_a, output, node_b, input):
+    if node_a and node_b:
+        a, b = _sock(node_a.outputs, output), _sock(node_b.inputs, input)
+        if a and b:
+            tree.links.new(a, b)
+        else:
+            print(f'Not linked: {node_a.name}[{output!r}] -> {node_b.name}[{input!r}]')
+''',
+    "_interface": '''
+def _interface(tree, name, in_out, socket_type, default=None):
+    """Add an input or output to a node group."""
+    try:
+        if hasattr(tree, 'interface'):
+            s = tree.interface.new_socket(name=name, in_out=in_out, socket_type=socket_type)
+        else:  # before Blender 4.0
+            s = (tree.inputs if in_out == 'INPUT' else tree.outputs).new(socket_type, name)
+        if default is not None:
+            s.default_value = default
+    except Exception as e:
+        print(f'Not created: {tree.name} {in_out} {name!r} {socket_type} ({e})')
+''',
+    "_ramp": '''
+def _ramp(node, stops, color_mode, interpolation, hue_interpolation):
+    ramp = getattr(node, 'color_ramp', None)
+    if ramp is None:
+        return
+    while len(ramp.elements) > 1:
+        ramp.elements.remove(ramp.elements[-1])
+    for i, (position, color) in enumerate(stops):
+        stop = ramp.elements.new(position) if i else ramp.elements[0]
+        stop.position, stop.color = position, color
+    ramp.color_mode = color_mode
+    ramp.interpolation = interpolation
+    ramp.hue_interpolation = hue_interpolation
+''',
+    "_curves": '''
+def _curves(node, curves):
+    mapping = getattr(node, 'mapping', None)
+    if mapping is None:
+        return
+    for curve, points in zip(mapping.curves, curves):
+        while len(curve.points) > 2:
+            curve.points.remove(curve.points[1])
+        curve.points[0].location = points[0][:2]
+        curve.points[1].location = points[-1][:2]
+        for x, y, _handle in points[1:-1]:
+            curve.points.new(x, y)
+        for p, (x, y, handle) in zip(curve.points, points):
+            p.location, p.handle_type = (x, y), handle
+    mapping.update()
+''',
+    "_gn_inputs": '''
+def _gn_inputs(modifier, values):
+    """Geometry Nodes modifier inputs by position in the group interface."""
+    ids = [i.identifier for i in modifier.node_group.interface.items_tree
+           if i.item_type == 'SOCKET' and i.in_out == 'INPUT']
+    for (index, suffix), value in values.items():
+        try:
+            modifier[ids[index] + suffix] = value
+        except Exception as e:
+            print(f'Not set: {modifier.name} input {index} = {value!r} ({e})')
+''',
+    "_edge_data": '''
+def _edge_data(mesh, name, values):
+    """Set data of single edges, given as {(vertex, vertex): value}."""
+    edges = {tuple(sorted(e.vertices)): e for e in mesh.edges}
+    layer = None
+    if name not in ('use_edge_sharp', 'use_seam'):
+        first = next(iter(values.values()))
+        kind = {bool: 'BOOLEAN', int: 'INT', float: 'FLOAT'}.get(type(first), 'FLOAT_VECTOR')
+        layer = mesh.attributes.new(name, kind, 'EDGE')
+    for pair, value in values.items():
+        edge = edges.get(pair)
+        if edge and layer:
+            setattr(layer.data[edge.index], 'vector' if layer.data_type == 'FLOAT_VECTOR' else 'value', value)
+        elif edge:
+            setattr(edge, name, value)
+''',
+    "_attribute": '''
+def _attribute(mesh, name, kind, domain, values):
+    try:
+        layer = mesh.attributes.get(name) or mesh.attributes.new(name, kind, domain)
+        if values:
+            layer.data.foreach_set('vector' if kind in ('FLOAT2', 'FLOAT_VECTOR') else 'value', values)
+    except Exception as e:
+        print(f'Not created: attribute {mesh.name}.{name} ({e})')
+''',
+    "_begin": '''
+def _begin(obj):
+    """Make an object usable for operators, even if hidden or not in the scene."""
+    hidden, obj.hide_viewport = obj.hide_viewport, False
+    bpy.context.view_layer.update()
+    added = obj.name not in bpy.context.view_layer.objects
+    if added:
+        bpy.context.scene.collection.objects.link(obj)
+    bpy.context.view_layer.objects.active = obj
+    obj.select_set(True)
+    return hidden, added
+''',
+    "_end": '''
+def _end(obj, state):
+    obj.select_set(False)
+    obj.hide_viewport = state[0]
+    if state[1]:
+        bpy.context.scene.collection.objects.unlink(obj)
+''',
+    "_use_action": '''
+def _use_action(owner, action, like=None):
+    """Assign an action; `like` is an owner that uses the same slot."""
+    data = owner.animation_data or owner.animation_data_create()
+    data.action = action
+    if like and hasattr(data, 'action_slot'):
+        try:
+            data.action_slot = like.animation_data.action_slot
+        except Exception as e:
+            print(f'Not set: action slot of {owner.name} ({e})')
+''',
+    "_keys": '''
+def _keys(owner, action, path, index, keys, linear_extend=False, cycles=None):
+    """Create one F-Curve. keys: (frame, value, interpolation, easing,
+    left handle, right handle, left type, right type)"""
+    if hasattr(action, 'fcurve_ensure_for_datablock'):  # Blender 4.4+
+        curve = action.fcurve_ensure_for_datablock(owner, path, index=index)
+    else:
+        curve = action.fcurves.find(path, index=index) or action.fcurves.new(path, index=index)
+    curve.keyframe_points.add(len(keys))
+    for p, (frame, value, interpolation, easing, left, right, lt, rt) in zip(
+            curve.keyframe_points, keys):
+        p.co = frame, value
+        p.interpolation, p.easing = interpolation, easing
+        p.handle_left_type, p.handle_right_type = lt, rt
+        if left:
+            p.handle_left, p.handle_right = left, right
+    if linear_extend:
+        curve.extrapolation = 'LINEAR'
+    if cycles:
+        m = curve.modifiers.new('CYCLES')
+        m.mode_before, m.mode_after, m.cycles_before, m.cycles_after = cycles
+    curve.update()
+''',
+    "_driver": '''
+def _driver(owner, path, index, kind, expression, use_self, variables):
+    """variables: (name, type, [target properties])"""
+    try:
+        try:
+            curve = owner.driver_add(path, index)
+        except TypeError:  # not an array property
+            curve = owner.driver_add(path)
+    except Exception as e:
+        print(f'Not created: driver {owner.name}.{path} ({e})')
+        return
+    driver = curve.driver
+    driver.type, driver.use_self = kind, use_self
+    for name, var_type, targets in variables:
+        var = driver.variables.new()
+        var.name, var.type = name, var_type
+        for target, props in zip(var.targets, targets):
+            _set(target, props)
+    driver.expression = expression
+''',
+}
+# What each helper needs besides itself
+SCRIPT_HELPER_NEEDS = {
+    "_node": ("_new", "_set"), "_image": ("_set",), "_inputs": ("_sock",), "_link": ("_sock",),
+    "_driver": ("_set",),
+}
+
+# Node groups get new socket identifiers, so their sockets go by position.
+SOCKETS_BY_POSITION = {"ShaderNodeGroup", "GeometryNodeGroup",
+                       "NodeGroupInput", "NodeGroupOutput"}
+# Nodes whose sockets are defined by an item list that is not exported.
+DYNAMIC_NODES = {
+    "GeometryNodeSimulationInput", "GeometryNodeSimulationOutput",
+    "GeometryNodeRepeatInput", "GeometryNodeRepeatOutput",
+    "GeometryNodeForeachGeometryElementInput",
+    "GeometryNodeForeachGeometryElementOutput", "GeometryNodeBake",
+    "GeometryNodeCaptureAttribute", "GeometryNodeMenuSwitch",
+    "GeometryNodeIndexSwitch", "GeometryNodeViewer",
+}
+# DNA struct -> bpy.data collection, for references between data-blocks
+DATA_COLLECTIONS = {
+    "Object": "objects", "Collection": "collections", "Image": "images",
+    "Material": "materials", "NodeTree": "node_groups",
+    "bNodeTree": "node_groups", "Text": "texts", "bAction": "actions",
+    "Mesh": "meshes", "Curve": "curves", "Lamp": "lights",
+    "Camera": "cameras", "bArmature": "armatures", "World": "worlds",
+    "Scene": "scenes", "Lattice": "lattices", "Speaker": "speakers",
+    "MetaBall": "metaballs",
+}
+# Properties that decide which values others accept are set first.
+SET_FIRST = {k: i for i, k in enumerate((
+    "dimensions", "data_type", "display_settings.display_device",
+    "view_settings.view_transform", "render.image_settings.media_type",
+    "render.image_settings.file_format"))}
+
+# Value and RGB nodes keep their setting in the output socket.
+VALUE_IN_OUTPUT_NODES = {"ShaderNodeValue", "ShaderNodeRGB", "ShaderNodeNormal"}
+KNOWN_NODE_TYPES |= {"NodeFrame", "NodeReroute", "NodeGroupInput",
+                     "NodeGroupOutput", "ShaderNodeGroup", "GeometryNodeGroup"}
+
 
 def modifier_bpy_type(class_name):
+    known = DNA_CLASS_TYPES.get(class_name, "")
+    if known.startswith("MOD/"):
+        return known[4:]
     if class_name in MODIFIER_EXCEPTIONS:
         return MODIFIER_EXCEPTIONS[class_name]
     stem = class_name
@@ -2718,22 +5607,21 @@ def modifier_bpy_type(class_name):
 
 
 # ----------------------------------------------------------------------
-# Raw-Block-Zugriff (fuer **-Pointerarrays, Textzeilen, Attribute ...)
+# Access to raw blocks (** pointer arrays, text lines, attributes ...)
 # ----------------------------------------------------------------------
 
 class Reader:
     def __init__(self, bf):
         self.bf = bf
-        self.overrides = {}  # ptr -> (blk, bytes) fuer expandierte Single-Attribute
-        self.endian = bf.header.endian.value  # '<' oder '>'
+        self.overrides = {}  # ptr -> (blk, bytes) for expanded single attributes
+        self.endian = bf.header.endian.value  # '<' or '>'
         self.ptr_size = 8 if bf.header.arch.value == "Q" else 4
         self.ptr_fmt = self.endian + ("Q" if self.ptr_size == 8 else "I")
         self.addr_map = {}
         for blk, off in bf.blocks:
             self.addr_map[blk.addr] = (blk, off)
-        # Alle Bloecke je Adresse in Dateireihenfolge (fuer v1-Dateien, in
-        # denen Adress-IDs pro ID neu vergeben werden und daher mehrfach
-        # vorkommen koennen)
+        # All blocks per address in file order (for v1 files, where address IDs
+        # are assigned anew per ID and can therefore occur several times)
         self.addr_multi = {}
         for blk, off in bf.blocks:
             self.addr_multi.setdefault(blk.addr, []).append((blk, off))
@@ -2752,10 +5640,10 @@ class Reader:
             return blk, None
 
     def block_bytes_after(self, ptr, anchor):
-        """Block zu einer Adresse lesen; bei mehrdeutigen Adressen (v1-Dateien
-        vergeben Adress-IDs pro ID-Brospection neu) den ersten Block NACH dem
-        Anker (Datei-Offset) nehmen, denn die Datenbloecke einer ID stehen in
-        der Datei direkt hinter deren ID-Block. Rueckgabe: (blk, bytes, off)."""
+        """Read the block at an address. If the address is ambiguous (v1 files
+        assign address IDs anew per ID), take the first block AFTER the
+        anchor (file offset), because the data of an ID directly follow its
+        ID block in the file. Returns (blk, bytes, offset)."""
         cands = self.addr_multi.get(ptr)
         if not cands:
             return None, None, None
@@ -2807,11 +5695,11 @@ class Reader:
 
 
 # ----------------------------------------------------------------------
-# Generische Extraktion
+# Generic extraction
 # ----------------------------------------------------------------------
 
-def walk_linked(first, max_items=20000):
-    """Geht eine verkettete Liste ueber .next (mit Schutz vor Endlosschleifen)."""
+def walk_linked(first, max_items=1000000):
+    """Follow a linked list through .next (protected against endless loops)."""
     out = []
     seen = set()
     cur = first
@@ -2828,7 +5716,7 @@ def walk_linked(first, max_items=20000):
 
 
 def as_list(v):
-    """tinyblend liefert bei count==1 ein Einzelobjekt statt Tupel."""
+    """tinyblend returns a single object instead of a tuple for count == 1."""
     if v is None:
         return []
     if isinstance(v, tuple):
@@ -2836,14 +5724,14 @@ def as_list(v):
     return [v]
 
 
-def listbase_items(lb, max_items=20000):
+def listbase_items(lb, max_items=1000000):
     if lb is None:
         return []
     return walk_linked(safe_get(lb, "first"), max_items)
 
 
 def simple_scalar(v):
-    """Wandelt einen tinyblend-Feldwert in einen einfachen Python-Wert oder None."""
+    """Turn a tinyblend field value into a simple Python value or None."""
     if isinstance(v, bool):
         return v
     if isinstance(v, int):
@@ -2854,9 +5742,9 @@ def simple_scalar(v):
         if len(v) == 1:
             return v[0]
         s = cstr(v)
-        # nur behalten, wenn es wie Text aussieht
+        # keep it only if it looks like text
         if s and all(32 <= ord(ch) < 127 or ord(ch) > 127 for ch in s):
-            # kurze, plausible Strings; lange Padding-Arrays verwerfen
+            # short, plausible strings; drop long padding arrays
             if len(s) <= 80:
                 return s
         return None
@@ -2872,7 +5760,7 @@ def simple_scalar(v):
 
 
 def simple_props(obj, skip=()):
-    """Alle einfachen (skalaren) Felder eines SDNA-Objekts als dict."""
+    """All simple (scalar) fields of an SDNA object as dict."""
     out = {}
     if obj is None:
         return out
@@ -2891,7 +5779,7 @@ def simple_props(obj, skip=()):
         sv = simple_scalar(v)
         if sv is None:
             continue
-        # komplett leere Strings / Null-Tupel weglassen
+        # leave out empty strings and tuples of zeros
         if sv == "" :
             continue
         out[a] = sv
@@ -2903,11 +5791,11 @@ def simple_props(obj, skip=()):
 # ----------------------------------------------------------------------
 
 class _AttrLayer:
-    """Pseudo-CustomDataLayer fuer das Attribute-Storage (Blender >= 5.0).
+    """Pseudo CustomDataLayer for the attribute storage (Blender >= 5.0).
 
-    Stellt die vom Exporter erwarteten Attribute bereit: ``name`` (bytes),
-    ``type`` (Legacy-CD-Typcode) und ``ptr_data`` (Adresse der Elementdaten,
-    wie bei einem echten CustomDataLayer)."""
+    Offers the attributes the exporter expects: ``name`` (bytes), ``type``
+    (old CD type code) and ``ptr_data`` (address of the element data, as in
+    a real CustomDataLayer)."""
 
     __slots__ = ("name", "type", "ptr_data", "domain", "data_type")
 
@@ -2920,8 +5808,8 @@ class _AttrLayer:
 
 
 def _attr_legacy_type(name, domain, dtype):
-    """Bildet einen AttributeStorage-Typcode auf den klassischen
-    CustomData-Typcode ab, nach dem der Exporter sucht."""
+    """Map a type code of the attribute storage to the old CustomData type
+    code the exporter looks for."""
     if name == "position":
         return 48                      # CD_PROP_FLOAT3
     if "deform" in name:
@@ -2937,7 +5825,7 @@ def _attr_legacy_type(name, domain, dtype):
     if dtype == 9:
         return 17                      # BYTE_COLOR
     if dtype in (7, 8, 10):
-        return 47                      # FLOAT_COLOR (Stride-Check schuetzt)
+        return 47                      # FLOAT_COLOR (the stride is checked)
     return 0
 
 
@@ -3083,7 +5971,7 @@ def _eval_fcurve_keys(keys, frame):
     p2x, p2y = (float(hl[0]), float(hl[1])) if hl else (f1, v1)
     p1x = min(max(p1x, f0), f1)
     p2x = min(max(p2x, f0), f1)
-    # x(t) ist (nach Clamping) monoton -> Bisektion
+    # x(t) is monotonic (after clamping) -> bisection
     t_lo, t_hi = 0.0, 1.0
     for _ in range(24):
         t = 0.5 * (t_lo + t_hi)
@@ -3104,10 +5992,10 @@ _MP_EXP = None
 
 
 def _mp_resolve_jobs(options):
-    """Worker-Anzahl fuer die parallele Objekt-Extraktion aufloesen.
+    """Number of workers for the parallel extraction.
 
-    Standard: alle CPU-Kerne. Abschaltbar mit BLEND2CODE_JOBS=0/off
-    oder explizit gesetzt ueber options["jobs"] / --jobs (CLI)."""
+    Default: all CPU cores. Turned off with BLEND2CODE_JOBS=0/off, or set
+    with options["jobs"] / --jobs (CLI)."""
     _raw = None
     if options:
         _raw = options.get("jobs")
@@ -3127,8 +6015,8 @@ def _mp_resolve_jobs(options):
 
 
 def _mp_min_bytes():
-    """Mindest-Dateigroesse, ab der parallel extrahiert wird (darunter
-    ist der Prozess-Overhead groesser als der Gewinn)."""
+    """Minimum file size for parallel extraction (below that, starting the
+    processes takes longer than it saves)."""
     try:
         return max(0, int(os.environ.get("BLEND2CODE_MP_MIN_BYTES", "4000000")))
     except Exception:
@@ -3179,8 +6067,31 @@ def _mp_extract_object(task):
     return _pl
 
 
+# Used when a file contains no readable scene
+DEFAULT_SCENE = {
+    "name": "", "engine": "", "fps": 24, "fps_base": 1.0, "frame_start": 1,
+    "frame_end": 250, "frame_current": 1, "res_x": 1920, "res_y": 1080,
+    "camera": None, "world": None, "fields": [], "current": True}
+
+
+def _vertex_shares(sizes, cap):
+    """Vertex budget per mesh, proportional to its size. Small meshes keep
+    a minimum, so that they do not end up empty. sizes: [(name, vertices)]"""
+    total = sum(n for _name, n in sizes)
+    if total <= cap:
+        return dict(sizes)
+    count = sum(1 for _name, n in sizes if n > 0) or 1
+    minimum = max(1, min(24, cap // count // 2))
+    shares = {name: min(n, max(int(cap * n / total), min(n, minimum)))
+              for name, n in sizes if n > 0}
+    used = sum(shares.values())
+    if used > cap:
+        shares = {k: max(1, int(v * cap / used)) for k, v in shares.items()}
+    return shares
+
+
 class BlendExporter:
-    def __init__(self, data, filename="datei.blend", options=None):
+    def __init__(self, data, filename="scene.blend", options=None):
         self.options = {
             "embed_geometry": True,
             "include_texts": True,
@@ -3200,13 +6111,13 @@ class BlendExporter:
         self.warnings = []
         self.bf = None
         self.reader = None
-        self.tmp_path = None
-        self.version_str = "unbekannt"
+        self._progress_cb = None
+        self.version_str = "unknown"
         self.objects_info = []
         self.meshes = {}       # name -> info
         self.curves = {}
         self.gp_data = {}
-        self.gn_trees = {}
+        self.node_groups = {}
         self.armatures = {}
         self.materials = {}
         self.texts = {}
@@ -3217,37 +6128,38 @@ class BlendExporter:
         self.collections = {}
         self.simple_data = {}  # lattice/meta/pointcloud/volume/speaker/gpencil...
         self.scenes_info = []
-        self.world_info = None
+        self.worlds = {}
         self.total_verts = 0
         self.total_polys = 0
         self._verts_budget_used = 0
         self._mesh_caps = None
+        self._full_meshes = None
+        self.mesh_code_size = 0
         self._truncated = False
         self._reduced = False
         self._auto_target = None
 
-    # -- Warnungen ------------------------------------------------------
+    # -- Warnings -------------------------------------------------------------
+    def _progress(self, percent, text):
+        if self._progress_cb is not None:
+            self._progress_cb(percent, text)
+
     def warn(self, msg):
         if msg not in self.warnings:
             self.warnings.append(msg)
 
-    # -- Oeffnen --------------------------------------------------------
+    # -- Open -----------------------------------------------------------------
     def open(self):
         data = decompress_blend(self.raw)
-        fd, path = tempfile.mkstemp(suffix=".blend")
-        with os.fdopen(fd, "wb") as f:
-            f.write(data)
-        self.tmp_path = path
         try:
-            self.bf = BlenderFile(path)
+            self.bf = BlenderFile(data)
         except Exception as e:
             raise BlendExportError(
-                f"SDNA-Parser konnte die Datei nicht lesen: {e} "
-                f"(Format nach Dekomprimierung: {_magic_hint(data)}; "
-                f"erste Bytes: {data[:16]!r}). Die Datei wurde evtl. von "
-                "einer neueren Blender-Version gespeichert oder ist "
-                "beschaedigt - bitte in Blender oeffnen und erneut "
-                "speichern (ggf. unkomprimiert).")
+                f"The file could not be parsed: {e} "
+                f"(format after decompression: {_magic_hint(data)}; "
+                f"first bytes: {data[:16]!r}). It is damaged, incomplete or "
+                "was saved by a newer Blender version. Open it in Blender "
+                "and save it again.") from e
         v = self.bf.header.version
         self.version_str = f"{v.major}.{v.minor}.{v.rev}"
         self.reader = Reader(self.bf)
@@ -3259,11 +6171,6 @@ class BlendExporter:
         except Exception:
             pass
         self.bf = None
-        if self.tmp_path and os.path.exists(self.tmp_path):
-            try:
-                os.unlink(self.tmp_path)
-            except Exception:
-                pass
         gc.collect()
 
     def list_struct(self, struct_name):
@@ -3272,7 +6179,7 @@ class BlendExporter:
         except Exception:
             return []
 
-    # -- ID-Properties --------------------------------------------------
+    # -- ID properties --------------------------------------------------------
     def extract_idprops(self, idfield):
         result = {}
         root = safe_get(idfield, "properties")
@@ -3300,7 +6207,7 @@ class BlendExporter:
                         self.reader.endian + fc * n, raw[: n * sz]))
                 except Exception:
                     return None
-            # VECTOR / COLOR als float-Array interpretieren
+            # read VECTOR / COLOR as float array
             n = length if 0 < length <= 16 else (totallen // 4 if totallen else 0)
             if n:
                 try:
@@ -3343,7 +6250,7 @@ class BlendExporter:
                     out[name] = val
                 elif typ == 1:  # INT
                     out[name] = int_val(safe_get(data_obj, "val"))
-                elif typ == 2:  # FLOAT (Bits im int-Feld)
+                elif typ == 2:  # FLOAT (bits in the int field)
                     raw_i = int_val(safe_get(data_obj, "val"))
                     try:
                         out[name] = struct.unpack(
@@ -3351,13 +6258,15 @@ class BlendExporter:
                             struct.pack(self.reader.endian + "i", raw_i))[0]
                     except Exception:
                         out[name] = raw_i
-                elif typ in (3, 5):  # ARRAY (5 = aktuell, 3 = Altbestand)
+                elif typ in (3, 5):  # ARRAY (5 = current, 3 = old files)
                     out[name] = decode_array(prop)
                 elif typ == 10:  # BOOL
                     out[name] = bool(int_val(safe_get(data_obj, "val")))
-                elif typ in (7, 9):  # VECTOR / COLOR o.ae.
-                    out[name] = decode_array(prop)
-                elif typ in (8, 11):  # DOUBLE (val + val2 als 64-Bit)
+                elif typ == 7:  # ID
+                    out[name] = data_ref(safe_get(data_obj, "pointer"))
+                elif typ == 9:  # group array
+                    out[name] = None
+                elif typ in (8, 11):  # DOUBLE (val + val2 as 64 bits)
                     try:
                         lo = int_val(safe_get(data_obj, "val"))
                         hi = int_val(safe_get(data_obj, "val2"))
@@ -3380,7 +6289,7 @@ class BlendExporter:
                 return result[_only]
         return result
 
-    # -- Mesh-Geometrie -------------------------------------------------
+    # -- Mesh geometry --------------------------------------------------------
     def _layer_data_ptr(self, lay):
         return ptr_of(lay, "data")
 
@@ -3427,12 +6336,12 @@ class BlendExporter:
         elif layers is not None and safe_get(layers, "name") is not None \
                 and safe_get(layers, "type") is not None \
                 and safe_get(layers, "ptr_data", None) is not None:
-            # Einzel-Layer (totlayer == 1) kommt als Einzelobjekt zurueck
+            # A single layer (totlayer == 1) comes back as one object
             out = [layers]
         elif layers is not None:
             out = listbase_items(layers)
-        # Blender >= 5.0: Geometrie-Attribute liegen im Attribute-Storage,
-        # manches (z.B. Vertex-Gruppen) weiterhin im CustomData -> vereinen.
+        # Blender >= 5.0: geometry attributes are in the attribute storage,
+        # others (e.g. vertex groups) still in CustomData -> join both.
         try:
             extra = self._attr_layers(mesh, domain)
         except Exception:
@@ -3444,9 +6353,9 @@ class BlendExporter:
                 if nm not in seen:
                     out.append(lay)
                     seen.add(nm)
-        # v1-Dateien: Layer-Datenbloecke ueber den Anker (Block-Offset des
-        # Meshes) aufloesen und als Override registrieren, damit die Decoder
-        # (die nur die Adresse sehen) den richtigen Block einer ID treffen.
+        # v1 files: find the layer data with the anchor (block offset of the
+        # mesh) and register it as override, so that the decoders, which only
+        # see the address, get the right block of an ID.
         if out and getattr(self.bf, 'blend_format_version', 0) >= 1:
             anchor = getattr(mesh, '_blk_off', None)
             if anchor is not None:
@@ -3459,11 +6368,11 @@ class BlendExporter:
         return out
 
     def _sdna_field_offsets(self, type_name):
-        """Feld-Offsets einer SDNA-Struktur nach C-Layoutregeln berechnen.
+        """Field offsets of an SDNA struct by the C layout rules.
 
-        Rueckgabe: (offsets {feldname: offset}, Struct-Groesse) oder (None, 0).
-        Nur fuer flache Strukturen mit skalaren/Pointer-Feldern gedacht
-        (Attribute, AttributeArray, AttributeSingle)."""
+        Returns (offsets {field name: offset}, struct size) or (None, 0).
+        Only for flat structs with scalar and pointer fields (Attribute,
+        AttributeArray, AttributeSingle)."""
         if not hasattr(self, '_sdna_off_cache'):
             self._sdna_off_cache = {}
         if type_name in self._sdna_off_cache:
@@ -3513,13 +6422,13 @@ class BlendExporter:
         return result
 
     def _attribute_entries(self, obj, ast):
-        """Attribute-Eintraege eines AttributeStorage als Rohdaten lesen.
+        """Read the entries of an AttributeStorage as raw data.
 
-        Rueckgabe: (entries, array_offset); entries sind Tupel
+        Returns (entries, array_offset); entries are tuples
         (name_bytes, data_type, domain, storage_type, data_ptr).
-        Das Array wird ueber den Datei-Anker (Block-Offset des Objekts)
-        aufgeloest, weil Adress-IDs in v1-Dateien mehrfach vorkommen.
-        Nur wenn das scheitert, wird der Parser-Tuple benutzt."""
+        The array is found with the file anchor (block offset of the object),
+        because address IDs occur several times in v1 files. The tuple of the
+        parser is used only if that fails."""
         ptr_arr = ptr_of(ast, "dna_attributes")
         anchor = getattr(obj, "_blk_off", None)
         if ptr_arr:
@@ -3541,7 +6450,8 @@ class BlendExporter:
                             dom = struct.unpack_from(en + 'b', b, offs['domain'])[0]
                             stor = struct.unpack_from(en + 'b', b, offs['storage_type'])[0]
                             dptr = struct.unpack_from(en + pf, b, offs['data'])[0]
-                        except Exception:
+                        except Exception as e:
+                            self.warn(f"An attribute could not be read: {e}")
                             continue
                         out.append((name_b, dtype, dom, stor, dptr))
                     return out, arr_off
@@ -3561,13 +6471,12 @@ class BlendExporter:
         return [], None
 
     def _attr_layers(self, obj, domain):
-        """Pseudo-Layer aus dem Attribute-Storage (Blender >= 5.0).
+        """Pseudo layers from the attribute storage (Blender >= 5.0).
 
-        ``domain`` ist der klassische Mesh-Feldname (vdata/ldata/pdata/...).
-        Fuer Meshes wird streng nach der zugehoerigen Attribute-Domain
-        gefiltert (0=Punkt, 1=Kante, 2=Face, 3=Ecke); fuer andere Objekte
-        (PointCloud & Co.) werden alle Attribute angeboten, die Verbraucher
-        filtern selbst nach Namen."""
+        ``domain`` is the old mesh field name (vdata/ldata/pdata/...).
+        Meshes are filtered by the matching attribute domain (0=point,
+        1=edge, 2=face, 3=corner); for other objects (point clouds ...) all
+        attributes are returned and the callers filter by name."""
         ast = safe_get(obj, "attribute_storage")
         if ast is None:
             return []
@@ -3591,9 +6500,9 @@ class BlendExporter:
         return out
 
     def _make_attr_layer(self, entry, count, arr_off):
-        """Einen AttributeStorage-Eintrag in einen Pseudo-Layer ueberfuehren:
-        AttributeArray/AttributeSingle aufloesen, Single-Werte ggf. auf die
-        Domain-Anzahl expandieren."""
+        """Turn an AttributeStorage entry into a pseudo layer: resolve
+        AttributeArray/AttributeSingle and expand single values to the
+        number of elements of the domain."""
         name_b, dtype, adom, stor, data_ptr = entry
         if data_ptr:
             blk2, raw2, _off2 = self.reader.block_bytes_after(data_ptr, arr_off)
@@ -3626,20 +6535,20 @@ class BlendExporter:
         return _AttrLayer(bytes(name_b), ltype, data_ptr, adom, dtype)
 
     def _expand_single(self, ptr, count):
-        """Ein Single-Element (1 Wert fuer alle Elemente) auf ``count``
-        Elemente expandieren und als Override registrieren."""
+        """Expand a single element (one value for all) to ``count`` elements
+        and register it as override."""
         try:
             blk, raw = self.reader.block_bytes(ptr)
             if not raw or len(raw) > 256:
                 return
-            if len(raw) * count > 268435456:  # 256 MB-Schutz
+            if len(raw) * count > 268435456:  # at most 256 MB
                 return
             self.reader.overrides[ptr] = (blk, raw * count)
-        except Exception:
-            pass
+        except Exception as e:
+            self.warn(f"An attribute could not be read: {e}")
 
     def _decode_rgba_layer(self, ptr, count, byte_mode):
-        """Farb-Layer dekodieren: float4 (stride>=16) oder byte4 (stride==4)."""
+        """Decode a color layer: float4 (stride>=16) or byte4 (stride==4)."""
         blk, raw = self.reader.block_bytes(ptr)
         if raw is None or count <= 0:
             return None, None
@@ -3647,9 +6556,9 @@ class BlendExporter:
         if byte_mode:
             if stride != 4:
                 return None, None
-            # Byte-Farben liegen als sRGB-Bytes vor; die bpy-Setter erwarten
-            # Linear-Werte (sie encodieren selbst zurueck zu sRGB-Bytes),
-            # daher hier in Linear umrechnen (exakte sRGB-Formel).
+            # Byte colors are stored as sRGB bytes; the bpy setters expect
+            # linear values (and encode them back to sRGB bytes), so convert to
+            # linear here (exact sRGB formula).
             def _srgb_to_lin(b):
                 c = b / 255.0
                 return c / 12.92 if c <= 0.04045 else ((c + 0.055) / 1.055) ** 2.4
@@ -3663,7 +6572,7 @@ class BlendExporter:
                 for i in range(0, len(vals), 4)], "f"
 
     def _extract_vertex_groups(self, mesh, totvert):
-        """Namen + Gewichte der Vertex-Gruppen (CD_MDEFORMVERT / Legacy)."""
+        """Names and weights of the vertex groups (CD_MDEFORMVERT / old)."""
         names = []
         for vg in listbase_items(safe_get(mesh, "vertex_group_names")):
             names.append(cstr(safe_get(vg, "name")))
@@ -3715,7 +6624,7 @@ class BlendExporter:
         return names, weights
 
     def _extract_shape_keys(self, mesh, verts):
-        """Shape Keys: Name/spec. Wert + nur die geaenderten Koordinaten."""
+        """Shape keys: name, special value and only the changed coordinates."""
         out = []
         key_ptr = ptr_of(mesh, "key")
         if not key_ptr or not verts:
@@ -3724,11 +6633,12 @@ class BlendExporter:
         if key_obj is None:
             return out
         if int_val(safe_get(key_obj, "elemsize")) not in (0, 12):
-            return out  # nur Mesh-Keys (float3-Punkte)
+            return out  # mesh keys only (float3 points)
         blocks = listbase_items(safe_get(key_obj, "block"))
         if len(blocks) <= 1:
             return out
-        for blk in blocks[1:]:  # erster Block ist die Basis
+        names = [cstr(safe_get(b, "name")) or "Key" for b in blocks]
+        for blk in blocks[1:]:  # the first block is the basis
             nm = cstr(safe_get(blk, "name")) or "Key"
             totelem = int_val(safe_get(blk, "totelem"))
             if totelem != len(verts):
@@ -3747,7 +6657,11 @@ class BlendExporter:
                 if tuple(verts[i]) != co:
                     pts.append((i, co))
             out.append({
-                "name": nm, "points": pts,
+                "name": nm, "points": pts, "basis": names[0],
+                "relative": names[int_val(safe_get(blk, "relative"))]
+                if 0 < int_val(safe_get(blk, "relative")) < len(names) else None,
+                "mute": bool(int_val(safe_get(blk, "flag")) & 1),
+                "vgroup": cstr(safe_get(blk, "vgroup")),
                 "value": safe_get(blk, "curval"),
                 "slider_min": safe_get(blk, "slidermin"),
                 "slider_max": safe_get(blk, "slidermax"),
@@ -3771,7 +6685,7 @@ class BlendExporter:
                         "position", "material_index", "sharp_face"):
                     continue
                 if ltype not in (17, 47):
-                    continue  # nur BYTE_COLOR / FLOAT_COLOR
+                    continue  # BYTE_COLOR / FLOAT_COLOR only
                 key = (domain, lname)
                 if key in seen:
                     continue
@@ -3783,6 +6697,182 @@ class BlendExporter:
                                 "data": data, "bpp": bpp})
         return out
 
+
+    def _limit_mesh(self, name, geometry, remaining, totloop, size=None):
+        """Reduce one mesh to `remaining` vertices. `size`: number before
+        an earlier reduction, for the message."""
+        verts, polys, mat_idx, sharp, uv_layers = geometry
+        if remaining <= 0:
+            self._truncated = True
+            self.warn(f"Vertex budget exhausted: mesh '{name}' "
+                      f"({len(verts)} verts) was not embedded.")
+            verts = None
+            polys = None
+        elif len(verts) > remaining:
+            _orig_n = size or len(verts)
+            _reduced_ok = False
+            if self.options.get("auto_reduce", True):
+                try:
+                    verts, polys, mat_idx, sharp, uv_layers = _decimate_geometry(
+                        verts, polys, mat_idx, sharp, uv_layers, remaining)
+                    _reduced_ok = bool(verts) and len(verts) <= remaining
+                except Exception:
+                    _reduced_ok = False
+            self._truncated = True
+            if _reduced_ok:
+                self._reduced = True
+                self.warn(f"Mesh '{name}': smart-reduced from {_orig_n} to "
+                          f"{len(verts)} vertices (look preserved, fewer faces).")
+            else:
+                self.warn(f"Mesh '{name}' has {_orig_n} vertices; "
+                          f"only the first {remaining} were embedded.")
+                verts = verts[:remaining]
+                if polys:
+                    polys = [p for p in polys if all(v < remaining for v in p)]
+                    if mat_idx:
+                        mat_idx = mat_idx[: len(polys)] if polys else None
+                    if sharp:
+                        sharp = sharp[: len(polys)] if polys else None
+                if uv_layers:
+                    uv_layers = [(n, uv[: totloop]) for n, uv in uv_layers]
+        return verts, polys, mat_idx, sharp, uv_layers
+
+    def reduce_meshes(self, target):
+        """Fit the extracted meshes into `target` vertices in total. Can be
+        called repeatedly; continues from the last result if possible,
+        because reducing a large mesh takes several seconds."""
+        if self._full_meshes is None:
+            self._full_meshes = dict(self.meshes)
+            self._full_warnings = list(self.warnings)
+        self.warnings = list(self._full_warnings)
+        self._truncated = self._reduced = False
+        sizes = {n: len(m["verts"]) for n, m in self._full_meshes.items()
+                 if m["verts"]}
+        caps = _vertex_shares(list(sizes.items()), target)
+        keys = ("verts", "polys", "material_indices", "sharp_face",
+                "uv_layers")
+        self.total_verts = self.total_polys = 0
+        for name, full in self._full_meshes.items():
+            info = self.meshes[name]
+            if name in caps and caps[name] < sizes[name]:
+                if len(info["verts"] or ()) < caps[name]:
+                    info = full
+                geometry = self._limit_mesh(
+                    name, [info[k] for k in keys], caps[name],
+                    full["totloop"], sizes[name])
+                info = {**full, **dict(zip(keys, geometry))}
+            else:
+                info = full
+            self.meshes[name] = info
+            self.total_verts += len(info["verts"] or ())
+            self.total_polys += len(info["polys"] or ())
+
+    def drop(self, what):
+        """Leave out a kind of content in the next generate_code()."""
+        self.options[what] = False
+        if what == "include_nodes":
+            for info in [*self.materials.values(), *self.worlds.values(),
+                         *self.lamps.values()]:
+                info["nodetree"] = {"nodes": [], "links": []}
+
+    def _extract_edges(self, mesh, info):
+        """Loose edges and data of single edges:
+        {"loose": [pair], "data": {name: {pair: value}}}"""
+        count = info["totedge"]
+        if count <= 0:
+            return None
+        pairs, data = None, {}
+
+        def flags(name, values):
+            hit = {p: True for p, v in zip(pairs, values) if v}
+            if hit:
+                data[name] = hit
+        layers = self._cd_layers(mesh, "edata")
+        for lay in layers:
+            if cstr(safe_get(lay, "name")) == ".edge_verts":
+                _b, raw = self.reader.block_bytes(self._layer_data_ptr(lay))
+                if raw and len(raw) >= count * 8:
+                    v = struct.unpack(self.reader.endian + "%di" % (count * 2),
+                                      raw[:count * 8])
+                    pairs = [(min(a, b), max(a, b))
+                             for a, b in zip(v[::2], v[1::2])]
+        if pairs is None:  # up to Blender 3.5
+            _b, raw = self.reader.block_bytes(ptr_of(mesh, "medge"))
+            offs, size = self._sdna_field_offsets("MEdge")
+            if not raw or not offs or len(raw) < count * size:
+                return None
+            en = self.reader.endian
+            rows = range(0, count * size, size)
+            pairs = [tuple(sorted(struct.unpack_from(
+                en + "ii", raw, o + offs["v1"]))) for o in rows]
+            bits = [struct.unpack_from(en + "h", raw, o + offs["flag"])[0]
+                    for o in rows]
+            flags("use_seam", [b & 4 for b in bits])
+            flags("use_edge_sharp", [b & 512 for b in bits])
+            for field, name in (("crease", "crease_edge"),
+                                ("bweight", "bevel_weight_edge")):
+                if field in offs:
+                    hit = {p: (raw[o + offs[field]]) / 255.0
+                           for p, o in zip(pairs, rows) if raw[o + offs[field]]}
+                    if hit:
+                        data[name] = hit
+        for name, kind, values in self._plain_attributes(mesh, "edata", count):
+            if name in ("sharp_edge", "uv_seam"):
+                flags("use_edge_sharp" if name == "sharp_edge" else "use_seam",
+                      values)
+                continue
+            if kind == "FLOAT_VECTOR":
+                values = list(zip(values[::3], values[1::3], values[2::3]))
+            elif kind not in ("FLOAT", "INT", "BOOLEAN"):
+                continue
+            hit = {p: v for p, v in zip(pairs, values)
+                   if (any(v) if isinstance(v, tuple) else v)}
+            if hit:
+                data[name] = hit
+        used = set()
+        for poly in info["polys"] or []:
+            prev = poly[-1]
+            for v in poly:
+                used.add((v, prev) if v < prev else (prev, v))
+                prev = v
+        loose = [p for p in pairs if p not in used] if len(used) != count else []
+        return {"loose": loose, "data": data} if loose or data else None
+
+    def _plain_attributes(self, mesh, domain, count):
+        """[(name, bpy type, flat values)] of the generic attributes that no
+        other function reads."""
+        kinds = {10: ("FLOAT", "f", 1), 11: ("INT", "i", 1),
+                 48: ("FLOAT_VECTOR", "f", 3), 49: ("FLOAT2", "f", 2),
+                 50: ("BOOLEAN", "?", 1), 45: ("INT8", "b", 1)}
+        storage = {0: 50, 1: 45, 3: 11, 5: 10, 6: 49, 7: 48}
+        out = []
+        for lay in self._cd_layers(mesh, domain):
+            name = cstr(safe_get(lay, "name"))
+            if name == ".uv_seam":  # until Blender 4.5
+                name = "uv_seam"
+            if not name or name[0] == "." or name in (
+                    "position", "material_index", "sharp_face"):
+                continue
+            code = int_val(safe_get(lay, "type"))
+            if isinstance(lay, _AttrLayer):
+                if code == 2:
+                    continue
+                code = storage.get(lay.data_type, -lay.data_type)
+            if code in (2, 17, 47, -9, -10) or (code == 49 and domain == "ldata"):
+                continue  # vertex groups, colors, UV maps: read elsewhere
+            if code not in kinds:
+                if isinstance(lay, _AttrLayer) or code >= 42:
+                    self.warn(f"Mesh '{obj_name(mesh)}': attribute '{name}' "
+                              "has a type that is not exported.")
+                continue
+            kind, char, dim = kinds[code]
+            n = count * dim
+            _b, raw = self.reader.block_bytes(self._layer_data_ptr(lay))
+            size = n * struct.calcsize(char)
+            if raw and len(raw) >= size:
+                out.append((name, kind, struct.unpack(
+                    self.reader.endian + "%d%s" % (n, char), raw[:size])))
+        return out
 
     def extract_mesh(self, mesh):
         name = obj_name(mesh) or "Mesh"
@@ -3799,17 +6889,18 @@ class BlendExporter:
             "sharp_face": None, "materials": [],
             "vertex_groups": [], "vgroup_weights": [],
             "shape_keys": [], "color_attributes": [],
+            "edges": None, "attributes": [],
             "key_action": None, "key_drivers": [],
             "idprops": self.extract_idprops(safe_get(mesh, "id")),
         }
-        # Material-Slots (Mesh.mat, **-Pointerarray)
+        # Material slots (Mesh.mat, ** pointer array)
         totcol = int_val(safe_get(mesh, "totcol"))
         mat_ptr = ptr_of(mesh, "mat")
         if mat_ptr and totcol > 0:
             for p in self.reader.decode_ptr_array(mat_ptr, totcol):
                 info["materials"].append(self.reader.name_from_ptr(p))
         elif mat_ptr:
-            # totcol evtl. 0 obwohl Slots existieren: Blockgroesse schaetzen
+            # totcol can be 0 although slots exist: use the block size
             blk, raw = self.reader.block_bytes(mat_ptr)
             if raw:
                 n = len(raw) // self.reader.ptr_size
@@ -3820,7 +6911,7 @@ class BlendExporter:
         if not self.options.get("embed_geometry", True):
             return info
 
-        # --- Moderne Attribute (CustomData-Layer) ---
+        # --- Attributes (CustomData layers) ---
         verts = None
         corners = None
         offsets = None
@@ -3835,18 +6926,23 @@ class BlendExporter:
         for lay in self._cd_layers(mesh, "ldata"):
             lname = cstr(safe_get(lay, "name"))
             ptr = self._layer_data_ptr(lay)
-            if lname in (".corner_vert", "corner_vert") or (
-                    int_val(safe_get(lay, "type")) == 11 and "vert" in lname):
+            if lname in (".corner_vert", "corner_vert"):
                 corners = self._decode_int_layer(ptr, info["totloop"])
             elif int_val(safe_get(lay, "type")) == 49 and not lname.startswith("."):
                 uv = self._decode_vec2_layer(ptr, info["totloop"])
                 if uv:
                     uv_layers.append((lname, uv))
+            elif int_val(safe_get(lay, "type")) == 16:
+                # MLoopUV (Blender 2.63 to 3.4): float uv[2], int flag
+                _blk, raw = self.reader.block_bytes(ptr)
+                if raw and len(raw) == info["totloop"] * 12:
+                    uv_layers.append((lname, [
+                        struct.unpack_from(self.reader.endian + "2f", raw, o)
+                        for o in range(0, len(raw), 12)]))
         for lay in self._cd_layers(mesh, "pdata"):
             lname = cstr(safe_get(lay, "name"))
             ptr = self._layer_data_ptr(lay)
-            if lname == "material_index" or (
-                    int_val(safe_get(lay, "type")) == 11 and not lname.startswith(".")):
+            if lname == "material_index":
                 mat_idx = self._decode_int_layer(ptr, info["totpoly"])
             elif lname == "sharp_face":
                 blk, raw = self.reader.block_bytes(ptr)
@@ -3856,7 +6952,7 @@ class BlendExporter:
         if off_ptr and info["totpoly"] > 0:
             offsets = self._decode_int_layer(off_ptr, info["totpoly"] + 1, stride=4)
 
-        # --- Legacy (mvert/mloop/mpoly) als Fallback ---
+        # --- Fallback: before Blender 4.x (mvert/mloop/mpoly) ---
         if verts is None and ptr_of(mesh, "mvert"):
             blk, raw = self.reader.block_bytes(ptr_of(mesh, "mvert"))
             if raw and info["totvert"]:
@@ -3887,6 +6983,10 @@ class BlendExporter:
                     pass
                 offsets = []
                 mpoly_mat = []
+                if sharp is None and stride >= 12:
+                    # MPoly.flag bit 0 = smooth
+                    sharp = [0 if raw[i * stride + 10] & 1 else 1
+                             for i in range(info["totpoly"])]
                 for i in range(info["totpoly"]):
                     o = i * stride
                     ls, tl = struct.unpack_from(self.reader.endian + "ii", raw, o)
@@ -3894,7 +6994,7 @@ class BlendExporter:
                     offsets.append(ls)
                     mpoly_mat.append(mi)
                 last_start = offsets[-1] if offsets else 0
-                # totloop des letzten Polys aus MPoly lesen
+                # read totloop of the last polygon from MPoly
                 if info["totpoly"]:
                     o = (info["totpoly"] - 1) * stride
                     _, tl_last, _ = struct.unpack_from(
@@ -3903,27 +7003,47 @@ class BlendExporter:
                 if mat_idx is None and any(mpoly_mat):
                     mat_idx = mpoly_mat
 
-        # --- Sehr alte Meshes (vor Blender 2.63): MFace-Quads direkt ---
+        # --- Very old meshes (before Blender 2.63): MFace quads ---
         mface_polys = None
-        if ptr_of(mesh, "mface") and info["totpoly"]:
+        if corners is None and ptr_of(mesh, "mface") and info["totpoly"]:
             blk2, raw2 = self.reader.block_bytes(ptr_of(mesh, "mface"))
             if raw2 and len(raw2) >= info["totpoly"] * 20:
                 stride2 = len(raw2) // info["totpoly"]
                 mface_polys = []
                 mf_mat = []
+                mf_sharp = []
+                mf_index = []
                 for i in range(info["totpoly"]):
                     o = i * stride2
                     vs = struct.unpack_from(self.reader.endian + "iiii", raw2, o)
+                    if vs[3] == 0:  # triangle
+                        vs = vs[:3]
                     poly = []
                     for v in vs:
                         if not poly or poly[-1] != v:
                             poly.append(v)
                     if len(poly) >= 3:
                         mface_polys.append(poly)
+                        mf_index.append(i)
                         mf_mat.append(struct.unpack_from(
                             self.reader.endian + "h", raw2, o + 16)[0])
+                        mf_sharp.append(0 if raw2[o + 19] & 1 else 1)
+                if sharp is None:
+                    sharp = mf_sharp
                 if mat_idx is None and any(mf_mat):
                     mat_idx = mf_mat
+                for lay in self._cd_layers(mesh, "fdata"):
+                    if int_val(safe_get(lay, "type")) != 5:  # MTFace
+                        continue
+                    _blk, raw = self.reader.block_bytes(
+                        self._layer_data_ptr(lay))
+                    size = len(raw or b"") // info["totpoly"]
+                    if size >= 32:
+                        uv_layers.append((cstr(safe_get(lay, "name")), [
+                            struct.unpack_from(self.reader.endian + "2f", raw,
+                                               i * size + corner * 8)
+                            for i, poly in zip(mf_index, mface_polys)
+                            for corner in range(len(poly))]))
 
         polys = None
         if mface_polys is not None:
@@ -3935,11 +7055,15 @@ class BlendExporter:
                 if 0 <= a <= b <= len(corners):
                     polys.append(list(corners[a:b]))
         elif corners is not None and info["totpoly"]:
-            # Gleichmaessig annehmen: totloop/totpoly pro Face (nur Notfall)
+            # Assume equal faces: totloop/totpoly per face (last resort)
             per = info["totloop"] // max(1, info["totpoly"]) if info["totpoly"] else 0
             if per:
                 polys = [list(corners[i * per:(i + 1) * per])
                          for i in range(info["totpoly"])]
+
+        if sharp is None and polys:
+            # Files without a "sharp_face" attribute: every face is smooth
+            sharp = [0] * len(polys)
 
         # --- Optional: weld duplicate vertices ---
         if verts and self.options.get("weld"):
@@ -3950,55 +7074,22 @@ class BlendExporter:
                 if len(verts) < _before:
                     self.warn(f"Mesh '{name}': welded {_before - len(verts)} "
                               f"duplicate vertices.")
-            except Exception:
-                pass
+            except Exception as e:
+                self.warn(f"Mesh '{name}': duplicate vertices could not be welded: {e}")
 
-        # --- Budget / Truncation ---
-        max_verts = int(self.options.get("max_verts", 100000000))
-        if verts and len(verts) > 0:
+        if verts:
             _caps = getattr(self, "_mesh_caps", None)
+            max_verts = int(self.options.get("max_verts", 100000000))
             if _caps is not None:
                 remaining = int(_caps.get(name, len(verts)))
             elif max_verts >= 100000000:
                 remaining = len(verts)
             else:
                 remaining = max_verts - self._verts_budget_used
-            if remaining <= 0:
-                self._truncated = True
-                self.warn(f"Vertex budget exhausted: mesh '{name}' "
-                          f"({len(verts)} verts) was not embedded.")
-                verts = None
-                polys = None
-            elif len(verts) > remaining:
-                _orig_n = len(verts)
-                _reduced_ok = False
-                if self.options.get("auto_reduce", True):
-                    try:
-                        verts, polys, mat_idx, sharp, uv_layers = _decimate_geometry(
-                            verts, polys, mat_idx, sharp, uv_layers, remaining)
-                        _reduced_ok = bool(verts) and len(verts) <= remaining
-                    except Exception:
-                        _reduced_ok = False
-                self._truncated = True
-                if _reduced_ok:
-                    self._reduced = True
-                    self.warn(f"Mesh '{name}': smart-reduced from {_orig_n} to "
-                              f"{len(verts)} vertices (look preserved, fewer faces).")
-                else:
-                    self.warn(f"Mesh '{name}' has {_orig_n} vertices; "
-                              f"only the first {remaining} were embedded.")
-                    verts = verts[:remaining]
-                    if polys:
-                        polys = [p for p in polys if all(v < remaining for v in p)]
-                        if mat_idx:
-                            mat_idx = mat_idx[: len(polys)] if polys else None
-                        if sharp:
-                            sharp = sharp[: len(polys)] if polys else None
-                    if uv_layers:
-                        uv_layers = [(n, uv[: info["totloop"]]) for n, uv in uv_layers]
-                self._verts_budget_used += len(verts)
-            else:
-                self._verts_budget_used += len(verts)
+            verts, polys, mat_idx, sharp, uv_layers = self._limit_mesh(
+                name, (verts, polys, mat_idx, sharp, uv_layers), remaining,
+                info["totloop"])
+            self._verts_budget_used += len(verts or ())
 
         info["verts"] = verts
         info["polys"] = polys
@@ -4007,23 +7098,34 @@ class BlendExporter:
             info["material_indices"] = mat_idx
         if sharp is not None:
             info["sharp_face"] = sharp
-        # Vertex-Gruppen / Shape Keys / Farb-Attribute nur bei vollstaendiger
-        # Geometrie (bei gekuerzter Geometrie passen Indizes nicht mehr)
+        # Vertex groups, shape keys and color attributes only with complete
+        # geometry (the indices no longer fit reduced geometry)
         if verts and len(verts) == info["totvert"]:
+            try:
+                info["edges"] = self._extract_edges(mesh, info)
+            except Exception as e:
+                self.warn(f"Mesh '{name}': edges could not be read ({e}).")
+            if len(polys or []) == info["totpoly"]:
+                for dom, field, cnt in (("POINT", "vdata", info["totvert"]),
+                                        ("FACE", "pdata", info["totpoly"]),
+                                        ("CORNER", "ldata", info["totloop"])):
+                    info["attributes"] += [
+                        (dom,) + a for a in
+                        self._plain_attributes(mesh, field, cnt)]
             try:
                 _gn, _gw = self._extract_vertex_groups(mesh, info["totvert"])
                 info["vertex_groups"] = _gn
                 info["vgroup_weights"] = _gw
-            except Exception:
-                pass
+            except Exception as e:
+                self.warn(f"Mesh '{name}': vertex groups could not be read ({e}).")
             try:
                 info["color_attributes"] = self._extract_mesh_colors(mesh, info)
-            except Exception:
-                pass
+            except Exception as e:
+                self.warn(f"Mesh '{name}': color attributes could not be read ({e}).")
             try:
                 info["shape_keys"] = self._extract_shape_keys(mesh, verts)
-            except Exception:
-                pass
+            except Exception as e:
+                self.warn(f"Mesh '{name}': shape keys could not be read ({e}).")
             try:
                 _kp = ptr_of(mesh, "key")
                 _kobj = self.reader.obj_from_addr(_kp) if _kp else None
@@ -4032,17 +7134,18 @@ class BlendExporter:
                     if ptr_of(_kadt, "action"):
                         _aobj = self.reader.obj_from_addr(ptr_of(_kadt, "action"))
                         info["key_action"] = obj_name(_aobj)
+                        info["key_slot"] = int_val(safe_get(_kadt, "slot_handle"))
                     if self.options.get("include_animation", True):
                         info["key_drivers"] = self.extract_drivers(_kadt)
-            except Exception:
-                pass
+            except Exception as e:
+                self.warn(f"Mesh '{name}': shape key animation could not be read ({e}).")
         if verts:
             self.total_verts += len(verts)
         if polys:
             self.total_polys += len(polys)
         return info
 
-    # -- Kurven ---------------------------------------------------------
+    # -- Curves ---------------------------------------------------------------
     def extract_curve(self, curve):
         name = obj_name(curve) or "Curve"
         if name in self.curves:
@@ -4052,16 +7155,18 @@ class BlendExporter:
         info = {
             "name": name, "bpy_type": ctype, "type_int": ctype_int,
             "splines": [], "body": None,
+            "fields": read_mapped("CURVE/" + ctype, curve),
+            "anim": self._extract_anim(curve), "fake_user": has_fake_user(curve),
             "props": simple_props(curve, skip=("id", "adt", "ipo", "key")),
             "idprops": self.extract_idprops(safe_get(curve, "id")),
             "materials": [],
         }
-        # Material-Slots der Kurve
+        # Material slots of the curve
         totcol = int_val(safe_get(curve, "totcol"))
         if ptr_of(curve, "mat") and totcol > 0:
             for p in self.reader.decode_ptr_array(ptr_of(curve, "mat"), totcol):
                 info["materials"].append(self.reader.name_from_ptr(p))
-        # Font-Text
+        # Text of a text object
         body_ptr = ptr_of(curve, "str")
         if body_ptr:
             b_obj = self.reader.obj_from_addr(body_ptr)
@@ -4071,7 +7176,14 @@ class BlendExporter:
             bval = safe_get(curve, "body")
             if isinstance(bval, (bytes, bytearray)):
                 info["body"] = cstr(bytes(bval))
-        # Splines (Feld heisst 'nurb')
+        if ctype != "FONT" and int_val(safe_get(curve, "flag")) & 1:
+            # The same two bits mean something else on 3D curves.
+            fill = {0: "FULL", 2: "FRONT", 4: "BACK", 6: "HALF"}.get(
+                int_val(safe_get(curve, "flag")) & 6)
+            info["fields"] = [f for f in info["fields"] if f[0] != "fill_mode"]
+            if fill and fill != "FULL":
+                info["fields"].append(("fill_mode", fill))
+        # Splines (the field is called 'nurb')
         for sp in listbase_items(safe_get(curve, "nurb")):
             sinfo = {
                 "type_int": int_val(safe_get(sp, "type")),
@@ -4079,6 +7191,10 @@ class BlendExporter:
                 "orderv": int_val(safe_get(sp, "orderv")),
                 "flagu": int_val(safe_get(sp, "flagu")),
                 "flagv": int_val(safe_get(sp, "flagv")),
+                "pntsu": int_val(safe_get(sp, "pntsu"), 1),
+                "pntsv": int_val(safe_get(sp, "pntsv"), 1),
+                "mat_nr": int_val(safe_get(sp, "mat_nr")),
+                "fields": read_mapped("SPLINE", sp),
                 "points": [],
             }
             bt = safe_get(sp, "bezt")
@@ -4113,15 +7229,13 @@ class BlendExporter:
         self.curves[name] = info
         return info
 
-    # -- Node-Trees (Material / World) ----------------------------------
+    # -- Node trees (material / world) ----------------------------------------
     def _socket_default(self, sock):
         stype = int_val(safe_get(sock, "type"))
         resolved = None
-        field_used = None
         for fname in ("default_value", "socket_data", "storage"):
             if ptr_of(sock, fname):
                 resolved = safe_get(sock, fname)
-                field_used = fname
                 break
         if resolved is None:
             return None
@@ -4146,8 +7260,16 @@ class BlendExporter:
             except Exception:
                 return None
             return None
-        # Objekt (ValueFloat / ValueVector / ...)
+        # object (ValueFloat / ValueVector / ...)
         v = safe_get(resolved, "value")
+        if stype in (8, 9, 11, 12, 13):  # Object, Image, Collection, ...
+            return data_ref(v)
+        if stype == 7:  # String
+            return cstr(v) if isinstance(v, (bytes, bytearray)) else None
+        if stype == 14:  # Rotation
+            v = safe_get(resolved, "value_euler")
+        if stype == 15:  # Menu: only the number is stored, not the identifier
+            return None
         if v is None:
             v = safe_get(resolved, "val")
         if isinstance(v, tuple):
@@ -4159,14 +7281,12 @@ class BlendExporter:
         if isinstance(v, (int, float)):
             if stype == 4:
                 return bool(v)
-            if stype == 5:
-                return int(v)
             return float(v) if stype == 0 else v
         return simple_scalar(v)
 
     def extract_grease_pencil(self, gp):
-        """Grease-Pencil-Daten lesen: v3 (Blender >= 5.0, CurvesGeometry
-        in Drawings) und v2 (bGPdata mit Layer/Frame/Stroke-Listen)."""
+        """Read Grease Pencil data: v3 (Blender >= 5.0, CurvesGeometry in
+        drawings) and v2 (bGPdata with lists of layers, frames, strokes)."""
         name = obj_name(gp) or "GreasePencil"
         info = {"name": name, "version": 3, "layers": [], "drawings": [],
                 "materials": []}
@@ -4227,8 +7347,8 @@ class BlendExporter:
                     _vp = ptr_of(_fs, "values")
                     if _sz and _kp and _vp:
                         _keys = self._decode_int_layer(_kp, _sz, stride=4) or []
-                        # values ist ein Array von GreasePencilFrame-Structs
-                        # (drawing_index = erstes int-Feld), keine Pointer.
+                        # values is an array of GreasePencilFrame structs
+                        # (drawing_index = first int field), not of pointers.
                         _dis = []
                         _blk, _raw = self.reader.block_bytes(_vp)
                         if _raw:
@@ -4251,13 +7371,13 @@ class BlendExporter:
             _root = safe_get(gp, "root_group_ptr")
             if _root is not None:
                 _walk_layer_node(_root)
-                # Root-Gruppe selbst erzeugt keinen Layer-Eintrag (nur
-                # Kinder); falls Root ein Layer waere, faellt er durch.
+                # The root group itself makes no layer entry (only its
+                # children); if the root is a layer, it falls through.
             if not info["layers"] and info["drawings"]:
                 info["layers"] = [{"name": "Layer",
                                    "frames": [(1, 0)]}]
         else:
-            # ---- v2 (Legacy) ----
+            # ---- v2 (old) ----
             info["version"] = 2
             _matp = ptr_of(gp, "mat")
             _totcol = int_val(safe_get(gp, "totcol"), 0)
@@ -4300,50 +7420,72 @@ class BlendExporter:
         self.gp_data[name] = info
         return info
 
-    def _collect_gn_trees(self):
-        """Geometry-Nodes-Gruppen sammeln, die von Modifiern referenziert
-        werden (NodeTree in Blender <= 4.x, bNodeTree in >= 5.0)."""
-        self.gn_trees = {}
-        _names = []
-        for _info in getattr(self, "objects_info", []):
-            for _mod in _info.get("modifiers", []):
-                _ng = (_mod.get("refs") or {}).get("node_group")
-                if _ng and _ng not in _names:
-                    _names.append(_ng)
-        if not _names:
-            return
-        _blocks = {}
-        for _cls in ("bNodeTree", "NodeTree"):
-            for _nt in self.list_struct(_cls):
-                _nm = obj_name(_nt)
-                if _nm in _names and _nm not in _blocks:
-                    _blocks[_nm] = _nt
-        # Auch verschachtelte Gruppen (Group-Nodes in GN-Trees) einsammeln
-        _queue = [_blocks[_nm] for _nm in _names if _nm in _blocks]
-        _seen = set(_names)
-        for _nt in list(_queue):
-            try:
-                _tr = self.extract_nodetree(_nt)
-            except Exception:
+    def _collect_node_groups(self):
+        """Read every node group that a material, world, light, modifier or
+        another group uses."""
+        self.node_groups = {}
+        wanted = []
+        trees = [m["nodetree"] for m in self.materials.values()]
+        trees += [w["nodetree"] for w in self.worlds.values()]
+        trees += [lamp["nodetree"] for lamp in self.lamps.values()]
+        for info in self.objects_info:
+            for mod in info.get("modifiers", []):
+                wanted.append((mod.get("refs") or {}).get("node_group"))
+
+        def used_by(tree):
+            return [n.get("group") for n in tree.get("nodes", [])]
+        for tree in trees:
+            wanted += used_by(tree)
+        blocks = {}
+        for cls in ("bNodeTree", "NodeTree"):
+            for nt in self.list_struct(cls):
+                name = obj_name(nt)
+                blocks.setdefault(name, nt)
+                if has_fake_user(nt):
+                    wanted.append(name)
+        while wanted:
+            name = wanted.pop()
+            if not name or name in self.node_groups or name not in blocks:
                 continue
-            for _nd in _tr.get("nodes", []):
-                _sub = (_nd.get("storage_refs") or {}).get("node_tree")
-                if _sub and _sub not in _seen:
-                    _seen.add(_sub)
-                    for _cls in ("bNodeTree", "NodeTree"):
-                        for _cand in self.list_struct(_cls):
-                            if obj_name(_cand) == _sub:
-                                _blocks[_sub] = _cand
-                                _queue.append(_cand)
-                                break
-        for _nm, _nt in _blocks.items():
-            try:
-                self.gn_trees[_nm] = self.extract_nodetree(_nt)
-            except Exception:
-                continue
+            tree = self.extract_nodetree(blocks[name])
+            tree["fake_user"] = has_fake_user(blocks[name])
+            self.node_groups[name] = tree
+            wanted += used_by(tree)
+
+    def _extract_anim(self, block):
+        """Action and drivers of a data-block, None if it has neither."""
+        adt = safe_get(block, "adt")
+        if adt is None or not self.options.get("include_animation", True):
+            return None
+        action = self.reader.obj_from_addr(ptr_of(adt, "action")) \
+            if ptr_of(adt, "action") else None
+        drivers = self.extract_drivers(adt)
+        if action is None and not drivers:
+            return None
+        return {"action": obj_name(action),
+                "slot": int_val(safe_get(adt, "slot_handle")),
+                "drivers": drivers}
+
+    def _extract_curve_mapping(self, mapping):
+        """CurveMapping (RGB Curves, Float Curve ...) as point lists."""
+        curves = []
+        for cm in as_list(safe_get(mapping, "cm")):
+            pts = []
+            for p in as_list(safe_get(cm, "curve")):
+                x, y = safe_get(p, "x"), safe_get(p, "y")
+                if isinstance(x, float) and isinstance(y, float):
+                    flag = int_val(safe_get(p, "flag"))
+                    pts.append((x, y, "VECTOR" if flag & 2 else
+                                "AUTO_CLAMPED" if flag & 4 else "AUTO"))
+            curves.append(pts)
+        while curves and not curves[-1]:
+            curves.pop()
+        return curves
 
     def extract_nodetree(self, tree):
-        result = {"nodes": [], "links": []}
+        result = {"nodes": [], "links": [],
+                  "idname": cstr(safe_get(tree, "idname")),
+                  "anim": self._extract_anim(tree)}
         if tree is None:
             return result
         _NODE_TYPE_RENAMES = {
@@ -4362,70 +7504,48 @@ class BlendExporter:
             ninfo = {
                 "name": cstr(safe_get(node, "name")),
                 "idname": cstr(safe_get(node, "idname")),
-                "location": safe_get(node, "location") or (0, 0),
+                # "locx" and "locy" before Blender 4.3
+                "location": _stored_value(node, "location|locx+locy")
+                or (0, 0),
                 "inputs": [],
-                "storage_props": {},
-                "storage_refs": {},
+                "outputs": [],
+                "group": None, "group_id": None,
+                "parent": cstr(safe_get(safe_get(node, "parent"), "name")),
             }
-            # Eingaben mit Default-Werten
+            ninfo["fields"] = read_mapped("NODE/" + ninfo["idname"], node)
+            if ninfo["idname"] not in KNOWN_NODE_TYPES:
+                self.warn(f"Node '{ninfo['name']}' ({ninfo['idname']}): "
+                          "settings of this node type are not known, only "
+                          "its input values are exported.")
+            # Inputs with default values
             for sock in listbase_items(safe_get(node, "inputs")):
                 dv = self._socket_default(sock)
                 ninfo["inputs"].append({
                     "name": cstr(safe_get(sock, "name")),
+                    "identifier": cstr(safe_get(sock, "identifier")),
                     "type": int_val(safe_get(sock, "type")),
                     "default": dv,
                 })
-            # Storage-Struktur (z.B. Noise-Einstellungen, ColorBand)
+            for sock in listbase_items(safe_get(node, "outputs")):
+                dv = None
+                if ninfo["idname"] in VALUE_IN_OUTPUT_NODES:
+                    dv = self._socket_default(sock)
+                ninfo["outputs"].append({
+                    "name": cstr(safe_get(sock, "name")),
+                    "identifier": cstr(safe_get(sock, "identifier")),
+                    "default": dv,
+                })
+            ref = data_ref(safe_get(node, "id"))
+            if ref is not None and ref.cls in ("NodeTree", "bNodeTree"):
+                ninfo["group"] = ref.name
             storage = safe_get(node, "storage")
-            if storage is not None and not isinstance(storage, (bytes, bytearray, int, float)):
-                ninfo["storage_props"] = simple_props(storage)
-                # Referenzen auf Datenbloecke im Storage (z.B. Image im TexImage-Node)
-                for a in dir(storage):
-                    if a.startswith("_") or a.startswith("ptr_"):
-                        continue
-                    if a in ("file", "tree", "CACHE", "CLASSES", "FMT", "VERSION"):
-                        continue
-                    try:
-                        v = getattr(storage, a)
-                    except Exception:
-                        continue
-                    if v is not None and not isinstance(v, (int, float, bytes, tuple, str)):
-                        nm = obj_name(v)
-                        if nm:
-                            ninfo["storage_refs"][a] = nm
-                # Blender 5.x: ID-Referenz des Nodes selbst (bNode.id)
-                # traegt z.B. das Image beim TexImage-Node (das *image-Feld
-                # wurde aus NodeTexImage entfernt).
-                _idref = safe_get(node, "id")
-                _idnm = obj_name(_idref) if _idref is not None else None
-                if _idnm:
-                    _tn = None
-                    try:
-                        _addr = ptr_of(node, "id")
-                        for _h, _o in self.bf.blocks:
-                            if _h.addr == _addr:
-                                _tn = self.bf.index.type_names[
-                                    self.bf.index.structures[_h.sdna][0]]
-                                break
-                    except Exception:
-                        _tn = None
-                    if _tn == "Image":
-                        ninfo["storage_refs"].setdefault("image", _idnm)
-                    elif _tn == "Material":
-                        ninfo["storage_refs"]["material"] = _idnm
-                    elif _tn in ("NodeTree", "bNodeTree"):
-                        ninfo["storage_refs"]["node_tree"] = _idnm
-                    elif _tn == "Object":
-                        ninfo["storage_refs"].setdefault("object", _idnm)
-                # ColorBand-Elemente (Color Ramp)
-                if ninfo["idname"] == "ShaderNodeValToRGB":
-                    elems = self._colorband_elements(storage)
-                    if elems:
-                        ninfo["ramp_elements"] = elems
-                        cb_props = simple_props(storage)
-                        for k in ("tot", "colormode", "color_mode"):
-                            if k in cb_props:
-                                ninfo["storage_props"][k] = cb_props[k]
+            if type(storage).__name__ == "ColorBand":
+                ninfo["ramp"] = self._extract_colorband(storage)
+            elif type(storage).__name__ == "CurveMapping":
+                ninfo["curves"] = self._extract_curve_mapping(storage)
+            elif safe_get(storage, "mapping") is not None:
+                ninfo["curves"] = self._extract_curve_mapping(
+                    safe_get(storage, "mapping"))
             _orig_idn = ninfo["idname"]
             if _orig_idn in ("ShaderNodeMaterial", "ShaderNodeInputMaterial"):
                 ninfo["skip"] = True
@@ -4435,20 +7555,25 @@ class BlendExporter:
                 if _iren:
                     for _inp in ninfo["inputs"]:
                         if _inp["name"] in _iren:
-                            _inp["name"] = _iren[_inp["name"]]
+                            _inp["renamed"] = _iren[_inp["name"]]
             result["nodes"].append(ninfo)
+        # Links are stored by socket position: names are not unique (Mix
+        # Shader has two "Shader" inputs, Math several "Value").
+        by_name = {n["name"]: n for n in result["nodes"]}
         for link in listbase_items(safe_get(tree, "links")):
-            try:
-                fn = safe_get(link, "fromnode")
-                tn = safe_get(link, "tonode")
-                fs = safe_get(link, "fromsock")
-                ts = safe_get(link, "tosock")
-                result["links"].append((
-                    cstr(safe_get(fn, "name")), cstr(safe_get(fs, "name")),
-                    cstr(safe_get(tn, "name")), cstr(safe_get(ts, "name")),
-                ))
-            except Exception:
+            fn, tn = safe_get(link, "fromnode"), safe_get(link, "tonode")
+            fs, ts = safe_get(link, "fromsock"), safe_get(link, "tosock")
+            src = by_name.get(cstr(safe_get(fn, "name")))
+            dst = by_name.get(cstr(safe_get(tn, "name")))
+            if src is None or dst is None:
                 continue
+            fi = self._socket_index(src["outputs"], fs)
+            ti = self._socket_index(dst["inputs"], ts)
+            if fi is None or ti is None:
+                self.warn(f"Link {src['name']} -> {dst['name']} could not "
+                          "be read.")
+                continue
+            result["links"].append((src["name"], fi, dst["name"], ti))
         # Interface-Sockets (Group Input/Output, v.a. Geometry Nodes)
         _iface = []
         try:
@@ -4472,40 +7597,66 @@ class BlendExporter:
                         if _st is not None:
                             _iface.append({
                                 "name": cstr(safe_get(_it, "name")),
+                                "identifier": cstr(safe_get(_it, "identifier")),
+                                "default": self._interface_default(_it, cstr(_st)),
                                 "socket_type": cstr(_st),
                                 "flag": int_val(safe_get(_it, "flag"), 1),
                             })
                         else:
                             _walk_panel(_it, _depth + 1)
                 _walk_panel(safe_get(_ti, "root_panel"))
-        except Exception:
-            pass
+        except Exception as e:
+            self.warn("The inputs and outputs of a node group could not be "
+                      f"read: {e}")
         result["interface"] = _iface
         return result
 
-    def _colorband_elements(self, storage):
-        elems = []
-        data = safe_get(storage, "data")
-        tot = int_val(safe_get(storage, "tot"))
-        # data kann ein Pointer-Array auf CBData-Strukturen sein
-        ptr = ptr_of(storage, "data")
-        items = []
-        if isinstance(data, tuple):
-            items = list(data)
-        elif ptr and tot > 0:
-            for p in self.reader.decode_ptr_array(ptr, tot):
-                o = self.reader.obj_from_addr(p)
-                if o is not None:
-                    items.append(o)
-        for el in items:
-            pos = safe_get(el, "pos")
-            col = safe_get(el, "col")
-            if pos is None:
-                pos = safe_get(el, "position")
-            if isinstance(pos, (int, float)) and col is not None:
-                elems.append((float(pos), tuple(float(c) for c in col)
-                              if isinstance(col, tuple) else col))
-        return elems
+    @staticmethod
+    def _socket_index(infos, sock):
+        ident = cstr(safe_get(sock, "identifier"))
+        name = cstr(safe_get(sock, "name"))
+        for i, inf in enumerate(infos):
+            if inf["identifier"] == ident and ident:
+                return i
+        for i, inf in enumerate(infos):
+            if inf["name"] == name:
+                return i
+        return None
+
+    def _interface_default(self, item, socket_type):
+        """Default value of a node group input, None if it has none."""
+        data = safe_get(item, "socket_data")
+        v = safe_get(data, "value")
+        if socket_type.startswith(("NodeSocketObject", "NodeSocketCollection",
+                                   "NodeSocketMaterial", "NodeSocketImage",
+                                   "NodeSocketTexture", "NodeSocketMenu")):
+            return None
+        if socket_type.startswith("NodeSocketBool"):
+            return bool(int_val(v))
+        if socket_type.startswith("NodeSocketString"):
+            return cstr(v) if isinstance(v, (bytes, bytearray)) else None
+        if isinstance(v, tuple):
+            dim = int_val(safe_get(data, "dimensions"), 3)
+            return tuple(v[:dim]) if socket_type.startswith(
+                "NodeSocketVector") else tuple(v)
+        return v if isinstance(v, (int, float)) else None
+
+    def _extract_colorband(self, band):
+        tot = int_val(safe_get(band, "tot"))
+        stops = []
+        for el in as_list(safe_get(band, "data"))[:tot]:
+            stops.append((float(safe_get(el, "pos") or 0.0),
+                          tuple(float(safe_get(el, c) or 0.0) for c in "rgba")))
+        return {
+            "stops": stops,
+            "color_mode": {0: "RGB", 1: "HSV", 2: "HSL"}.get(
+                int_val(safe_get(band, "color_mode")), "RGB"),
+            "interpolation": {0: "LINEAR", 1: "EASE", 2: "B_SPLINE",
+                              3: "CARDINAL", 4: "CONSTANT"}.get(
+                int_val(safe_get(band, "ipotype")), "LINEAR"),
+            "hue_interpolation": {0: "NEAR", 1: "FAR", 2: "CW", 3: "CCW"}.get(
+                int_val(safe_get(band, "ipotype_hue")), "NEAR"),
+        }
 
     def extract_material(self, mat):
         name = obj_name(mat) or "Material"
@@ -4514,18 +7665,21 @@ class BlendExporter:
         diffuse = safe_get(mat, "diffuse_color")
         info = {
             "name": name,
-            "diffuse_color": tuple(diffuse) if isinstance(diffuse, tuple) else None,
+            "diffuse_color": tuple(diffuse) if isinstance(diffuse, tuple)
+            else _stored_value(mat, "r+g+b+a|r+g+b+alpha"),
             "use_nodes": bool(int_val(safe_get(mat, "use_nodes"), 0)) if safe_get(mat, "use_nodes") is not None else None,
             "nodetree": {"nodes": [], "links": []},
             "idprops": self.extract_idprops(safe_get(mat, "id")),
-            "props": {},
+            "fields": read_mapped("MATERIAL", mat),
+            "fake_user": has_fake_user(mat),
+            "anim": self._extract_anim(mat),
         }
         if self.options.get("include_nodes", True):
             info["nodetree"] = self.extract_nodetree(safe_get(mat, "nodetree"))
         self.materials[name] = info
         return info
 
-    # -- Einfache Datenbloecke ------------------------------------------
+    # -- Simple data-blocks ---------------------------------------------------
     def extract_lamp(self, lamp):
         name = obj_name(lamp) or "Lamp"
         if name in self.lamps:
@@ -4541,11 +7695,14 @@ class BlendExporter:
         info = {
             "name": name,
             "type_int": int_val(safe_get(lamp, "type")),
-            "energy": safe_get(lamp, "energy"),
             "color": _rgb,
-            "props": simple_props(lamp, skip=("id", "adt", "preview", "nodes")),
+            "fields": [],
+            "nodetree": self.extract_nodetree(safe_get(lamp, "nodetree")),
+            "anim": self._extract_anim(lamp), "fake_user": has_fake_user(lamp),
             "idprops": self.extract_idprops(safe_get(lamp, "id")),
         }
+        info["fields"] = read_mapped(
+            "LIGHT/" + LAMP_TYPE_MAP.get(info["type_int"], "POINT"), lamp)
         self.lamps[name] = info
         return info
 
@@ -4556,6 +7713,8 @@ class BlendExporter:
         info = {
             "name": name,
             "props": simple_props(cam, skip=("id", "adt", "dof", "pano")),
+            "fields": read_mapped("CAMERA", cam),
+            "anim": self._extract_anim(cam), "fake_user": has_fake_user(cam),
             "idprops": self.extract_idprops(safe_get(cam, "id")),
         }
         _cp = info["props"]
@@ -4573,7 +7732,7 @@ class BlendExporter:
         bones = []
 
         def _collect_bones(first):
-            # bonebase enthaelt nur Top-Level-Bones; Kinder liegen in childbase
+            # bonebase holds only top-level bones; children are in childbase
             for bone in listbase_items(first):
                 parent_name = None
                 if ptr_of(bone, "parent"):
@@ -4586,6 +7745,10 @@ class BlendExporter:
                     "head": tuple(safe_get(bone, "arm_head") or (0, 0, 0)),
                     "tail": tuple(safe_get(bone, "arm_tail") or (0, 0, 0)),
                     "roll": safe_get(bone, "arm_roll") or 0.0,
+                    # files before Blender 2.5 store no roll
+                    "z_axis": None if safe_get(bone, "arm_roll") is not None
+                    else _stored_value(
+                        bone, "arm_mat.8+arm_mat.9+arm_mat.10"),
                     "flag": int_val(safe_get(bone, "flag")),
                 })
                 _collect_bones(safe_get(bone, "childbase"))
@@ -4618,7 +7781,11 @@ class BlendExporter:
         if name in self.images:
             return self.images[name]
         size = safe_get(img, "size")
-        gx, gy = safe_get(img, "gen_x"), safe_get(img, "gen_y")
+        # settings of generated images: per tile since Blender 3.1
+        tiles = listbase_items(safe_get(img, "tiles"), 1)
+        made = tiles[0] if tiles and isinstance(
+            safe_get(tiles[0], "gen_x"), int) else img
+        gx, gy = safe_get(made, "gen_x"), safe_get(made, "gen_y")
         if isinstance(gx, int) and gx and isinstance(gy, int) and gy:
             imgsize = (gx, int_val(gy))
         elif isinstance(size, tuple) and len(size) >= 2 and size[0]:
@@ -4627,13 +7794,25 @@ class BlendExporter:
             imgsize = None
         info = {
             "name": name,
-            "filepath": cstr(safe_get(img, "filepath")),
+            # stored as "name" in the file
+            "filepath": cstr(_stored_value(img, "filepath|name") or b""),
             "size": imgsize,
             "source": int_val(safe_get(img, "source")),
-            "alpha_mode": int_val(safe_get(img, "alpha_mode")) if safe_get(img, "alpha_mode") is not None else None,
+            "type": int_val(safe_get(img, "type")),
+            "colorspace": cstr(_stored_value(
+                img, "colorspace_settings.name") or b"") or None,
+            "generated": (
+                {1: "UV_GRID", 2: "COLOR_GRID"}.get(
+                    int_val(safe_get(made, "gen_type")), "BLANK"),
+                tuple(safe_get(made, "gen_color") or (0.0, 0.0, 0.0, 1.0))),
+            "alpha_mode": {1: "PREMUL", 2: "CHANNEL_PACKED", 3: "NONE"}.get(
+                int_val(safe_get(img, "alpha_mode"))),
         }
         try:
             _pf_ptr = ptr_of(img, "packedfile")
+            if not _pf_ptr:
+                _items = listbase_items(safe_get(img, "packedfiles"), 1)
+                _pf_ptr = ptr_of(_items[0], "packedfile") if _items else 0
             _pf = self.reader.obj_from_addr(_pf_ptr) if _pf_ptr else None
             if _pf is not None:
                 _size = int_val(safe_get(_pf, "size"))
@@ -4646,8 +7825,8 @@ class BlendExporter:
                                 len(info["packed"]) >= 24:
                             info["size"] = struct.unpack(
                                 ">II", info["packed"][16:24])
-        except Exception:
-            pass
+        except Exception as e:
+            self.warn(f"Image '{name}': the packed file could not be read: {e}")
         self.images[name] = info
         return info
 
@@ -4659,6 +7838,8 @@ class BlendExporter:
             return self.simple_data[key]
         info = {"category": category, "name": name,
                 "props": simple_props(data_obj, skip=("id", "adt"))}
+        if category == "SPEAKER":
+            info["fields"] = read_mapped("SPEAKER", data_obj)
         if category == "LATTICE":
             info["points_u"] = int_val(safe_get(data_obj, "pntsu"))
             info["points_v"] = int_val(safe_get(data_obj, "pntsv"))
@@ -4684,7 +7865,8 @@ class BlendExporter:
             info["elements"] = elems
         elif category == "POINTCLOUD":
             info["totpoint"] = int_val(safe_get(data_obj, "totpoint"))
-            # Positionen aus Layer 'position' (PointCloud: pdata, Mesh-artig: vdata)
+            # Positions from the layer 'position' (PointCloud: pdata, like a
+            # mesh: vdata)
             try:
                 _lays = []
                 for _dom in ("pdata", "vdata"):
@@ -4697,12 +7879,15 @@ class BlendExporter:
                             self._layer_data_ptr(lay), info["totpoint"])
                         if pos:
                             info["positions"] = pos[:5000]
-            except Exception:
-                pass
+                        if pos and len(pos) > 5000:
+                            self.warn(f"Point cloud '{name}': only the first "
+                                      f"5000 of {len(pos)} points are written.")
+            except Exception as e:
+                self.warn(f"Point cloud '{name}' could not be read: {e}")
         self.simple_data[key] = info
         return info
 
-    # -- Animation / Driver ---------------------------------------------
+    # -- Animation / drivers --------------------------------------------------
     def extract_fcurve(self, fc):
         keys = []
         bt = safe_get(fc, "bezt")
@@ -4716,6 +7901,7 @@ class BlendExporter:
                         "h1": int_val(safe_get(k, "h1")),
                         "h2": int_val(safe_get(k, "h2")),
                         "ipo": int_val(safe_get(k, "ipo")),
+                        "easing": int_val(safe_get(k, "easing")),
                     })
         if not keys:
             fpt = safe_get(fc, "fpt")
@@ -4733,9 +7919,23 @@ class BlendExporter:
                 _rb, _rraw = self.reader.block_bytes(_rptr)
                 if _rraw is not None:
                     _rp = bytes(_rraw)
+        cycles, others = None, 0
+        for mod in listbase_items(safe_get(fc, "modifiers")):
+            if int_val(safe_get(mod, "type")) == 4:
+                d = safe_get(mod, "data")
+                cycles = tuple(
+                    ("NONE", "REPEAT", "REPEAT_OFFSET", "MIRROR")[
+                        int_val(safe_get(d, f)) & 3]
+                    for f in ("before_mode", "after_mode")) + (
+                    int_val(safe_get(d, "before_cycles")),
+                    int_val(safe_get(d, "after_cycles")))
+            else:
+                others += 1
         return {
             "rna_path": cstr(_rp) if _rp else "",
             "array_index": int_val(safe_get(fc, "array_index")),
+            "linear_extend": int_val(safe_get(fc, "extend")) == 1,
+            "cycles": cycles, "other_modifiers": others,
             "keys": keys,
         }
 
@@ -4752,7 +7952,7 @@ class BlendExporter:
             try:
                 fcurves = self._extract_slotted_fcurves(act)
             except Exception as e:
-                self.warn(f"Slotted-Action '{name}' konnte nicht gelesen werden: {e}")
+                self.warn(f"Action '{name}' could not be read: {e}")
         info = {
             "name": name,
             "idroot": int_val(safe_get(act, "idroot")),
@@ -4794,6 +7994,7 @@ class BlendExporter:
                     bag = self.reader.obj_from_addr(bp)
                     if bag is None:
                         continue
+                    slot = int_val(safe_get(bag, "slot_handle"))
                     fc_ptrs = self.reader.decode_ptr_array(
                         ptr_of(bag, "fcurve_array"),
                         int_val(safe_get(bag, "fcurve_array_num")))
@@ -4801,6 +8002,7 @@ class BlendExporter:
                         fc = self.reader.obj_from_addr(fp)
                         if fc is not None:
                             out.append(self.extract_fcurve(fc))
+                            out[-1]["slot"] = slot
         return out
 
     def extract_drivers(self, adt):
@@ -4839,10 +8041,13 @@ class BlendExporter:
                         dpath = cstr(safe_get(t, "data_path"))
                     targets.append({
                         "id_name": idname,
+                        "id": data_ref(safe_get(t, "id")),
                         "idtype_int": int_val(safe_get(t, "idtype")),
                         "data_path": dpath,
                         "pchan_name": cstr(safe_get(t, "pchan_name")),
                         "transChan": int_val(safe_get(t, "transChan")),
+                        "rotation_mode": int_val(safe_get(t, "rotation_mode")),
+                        "flag": int_val(safe_get(t, "flag")),
                     })
                 variables.append({
                     "name": cstr(safe_get(var, "name")),
@@ -4850,15 +8055,16 @@ class BlendExporter:
                     "targets": targets,
                 })
             drivers.append({
-                "rna_path": cstr(safe_get(fc, "rna_path")),
+                "rna_path": self.extract_fcurve(fc)["rna_path"],
                 "array_index": int_val(safe_get(fc, "array_index")),
                 "type_int": int_val(safe_get(drv, "type"), 1),
                 "expression": cstr(safe_get(drv, "expression")),
+                "flag": int_val(safe_get(drv, "flag")),
                 "variables": variables,
             })
         return drivers
 
-    # -- Modifier / Constraints ------------------------------------------
+    # -- Modifiers / constraints ----------------------------------------------
     def extract_modifiers(self, obj):
         mods = []
         cur = safe_get(safe_get(obj, "modifiers"), "first")
@@ -4869,7 +8075,8 @@ class BlendExporter:
             mname = cstr(safe_get(base, "name"))
             cls = type(cur).__name__
             props = simple_props(cur, skip=("modifier",))
-            # Zeiger-Ziele (Boolean-Objekt, Mirror-Objekt, Array-Objekt ...)
+            # Targets of pointers (Boolean object, mirror object, array object
+            # ...)
             refs = {}
             for a in dir(cur):
                 if a.startswith("ptr_") or a.startswith("_"):
@@ -4907,11 +8114,20 @@ class BlendExporter:
                         _settings["_psys_name"] = cstr(safe_get(_psys, "name"))
             except Exception:
                 _settings = {}
+            inputs = {}
+            if cls == "NodesModifierData":
+                inputs = self.extract_idprops(safe_get(cur, "settings"))
+                if len(inputs) == 1 and isinstance(
+                        next(iter(inputs.values())), dict):
+                    inputs = next(iter(inputs.values()))
             mods.append({
                 "name": mname, "class": cls,
                 "bpy_type": modifier_bpy_type(cls),
                 "type_int": int_val(safe_get(base, "type")),
                 "props": props, "refs": refs, "settings": _settings,
+                "fields": (read_mapped("MOD/" + modifier_bpy_type(cls), cur)
+                           + read_mapped("MODBASE", cur)),
+                "inputs": inputs,
             })
             cur = safe_get(base, "next")
         return mods
@@ -4935,45 +8151,28 @@ class BlendExporter:
                         nm = obj_name(v)
                         if nm:
                             refs[a] = nm
-            axes = {}
-            if data_obj is not None:
-                if cls == "bTrackToConstraint":
-                    # Blender >= 4.0: Achsen in reserved1/reserved2
-                    _r1 = int_val(safe_get(data_obj, "reserved1"))
-                    _r2 = int_val(safe_get(data_obj, "reserved2"))
-                    _fl = int_val(safe_get(data_obj, "flags"))
-                    _track = _r1 if 0 <= _r1 <= 5 else None
-                    _up = _r2 if 0 <= _r2 <= 2 else None
-                    if (_track is None or _up is None) and _fl:
-                        if _track is None and 0 <= (_fl & 7) <= 5:
-                            _track = _fl & 7
-                        if _up is None and 0 <= ((_fl >> 3) & 3) <= 2:
-                            _up = (_fl >> 3) & 3
-                    axes = {"track_axis": _track, "up_axis": _up}
-                elif cls == "bDampTrackConstraint":
-                    _tf = int_val(safe_get(data_obj, "trackflag"))
-                    axes = {"track_axis": _tf if 0 <= _tf <= 5 else None}
-                elif cls == "bLockTrackConstraint":
-                    _tf = int_val(safe_get(data_obj, "trackflag"))
-                    _lf = int_val(safe_get(data_obj, "lockflag"))
-                    axes = {"track_axis": _tf if 0 <= _tf <= 5 else None,
-                            "lock_axis": _lf if 0 <= _lf <= 2 else None}
+            bpy_type = DNA_CLASS_TYPES.get(cls, "")
+            if bpy_type.startswith("CON/"):
+                bpy_type = bpy_type[4:]
+            else:
+                bpy_type = CONSTRAINT_TYPE_MAP.get(cls)
+            inverse = safe_get(data_obj, "invmat")
             cons.append({
                 "name": cstr(safe_get(con, "name")),
                 "class": cls,
-                "bpy_type": CONSTRAINT_TYPE_MAP.get(cls),
-                "type_int": int_val(safe_get(con, "type")),
-                "enforce": safe_get(con, "enforce"),
-                "props": props, "refs": refs, "axes": axes,
+                "bpy_type": bpy_type,
+                "props": props, "refs": refs,
+                "fields": read_mapped("CON/" + str(bpy_type), con),
+                "inverse_matrix": inverse if isinstance(inverse, tuple)
+                and len(inverse) == 16 else None,
             })
         return cons
 
-    # -- Objekte ----------------------------------------------------------
+    # -- Objects --------------------------------------------------------------
     def _mp_budget_ok(self):
-        # Parallele Extraktion ist nur sicher, wenn das Vertex-Budget
-        # nicht von der Reihenfolge abhaengt: entweder existieren
-        # feste Pro-Mesh-Caps, oder das Budget wird ueberhaupt nicht
-        # erreicht (kein Abschneiden moeglich).
+        # Parallel extraction is only safe if the vertex budget does not depend
+        # on the order: either there are fixed caps per mesh, or the budget
+        # cannot be reached at all.
         if getattr(self, "_mesh_caps", None) is not None:
             return True
         _cap = int(self.options.get("max_verts", 100000000) or 100000000)
@@ -4984,13 +8183,11 @@ class BlendExporter:
             _tot += int_val(safe_get(_m, "totvert"))
         return _tot <= _cap
 
-    def _extract_objects_parallel(self, objs, jobs, progress_cb=None):
-        # Objekt-Extraktion auf mehrere Prozesse verteilen. Jede
-        # Objekt-Extraktion ist unabhaengig (gemeinsame Datenbloecke
-        # werden per Name dedupliziert); die Ergebnisse werden in
-        # Original-Reihenfolge zusammengefuert, sodass das Ergebnis
-        # identisch zur seriellen Extraktion ist. Jeder Fehler faellt
-        # auf den seriellen Pfad zurueck (Aufrufer behandelt das).
+    def _extract_objects_parallel(self, objs, jobs):
+        # Distribute the objects over several processes. Each one can be read
+        # on its own (shared data-blocks are deduplicated by name). The results
+        # are merged in the original order, so they are the same as in one
+        # process. After any error the caller continues in one process.
         import multiprocessing as _mp
         import tempfile as _tf
         from concurrent.futures import ProcessPoolExecutor as _PPE
@@ -5007,12 +8204,15 @@ class BlendExporter:
         _fd, _path = _tf.mkstemp(suffix=".blend", prefix="blend2code_")
         try:
             with os.fdopen(_fd, "wb") as _fh:
-                _fh.write(self.raw)
+                _fh.write(decompress_blend(self.raw))
             _ctx_name = os.environ.get("BLEND2CODE_MP_CONTEXT", "")
             if _ctx_name in ("spawn", "fork", "forkserver"):
                 _ctx = _mp.get_context(_ctx_name)
             else:
-                _ctx = _mp.get_context("spawn" if os.name == "nt" else "fork")
+                # a process with several threads (web server) must not fork
+                _ctx = _mp.get_context(
+                    "fork" if os.name == "posix" and sys.platform != "darwin"
+                    and threading.active_count() == 1 else "spawn")
             _caps = getattr(self, "_mesh_caps", None)
             _payloads = {}
             with _PPE(max_workers=jobs, mp_context=_ctx,
@@ -5025,12 +8225,8 @@ class BlendExporter:
                 for _fut in _asc(_futs):
                     _payloads[_futs[_fut]] = _fut.result()
                     _done += 1
-                    if progress_cb is not None:
-                        try:
-                            progress_cb(15 + int(35 * _done / max(1, len(_tasks))),
-                                        "Reading objects (parallel)")
-                        except Exception:
-                            pass
+                    self._progress(15 + 35 * _done // max(1, len(_tasks)),
+                                   "Reading objects (parallel)")
             for _i in range(len(_tasks)):
                 _pl = _payloads[_i]
                 for _w in _pl["warnings"]:
@@ -5054,7 +8250,7 @@ class BlendExporter:
                 if _pl["info"] is not None:
                     self.objects_info.append(_pl["info"])
                 if _pl["error"]:
-                    self.warn(f"Objekt konnte nicht gelesen werden: {_pl['error']}")
+                    self.warn(f"An object could not be read: {_pl['error']}")
             self.total_verts = sum(len(_m.get("verts") or [])
                                    for _m in self.meshes.values())
             self.total_polys = sum(len(_m.get("polys") or [])
@@ -5062,7 +8258,7 @@ class BlendExporter:
         finally:
             try:
                 os.unlink(_path)
-            except Exception:
+            except OSError:
                 pass
 
     def extract_object(self, obj):
@@ -5094,8 +8290,9 @@ class BlendExporter:
             "scale": tuple(safe_get(obj, "size") or (1, 1, 1)),
             "parent_name": None,
             "parentinv": tuple(safe_get(obj, "parentinv") or ()),
-            "empty_drawtype": int_val(safe_get(obj, "empty_drawtype")),
-            "empty_image": None,
+            # Blender 2.50 did not fill in the quaternion
+            "fields": [f for f in read_mapped("OBJECT", obj)
+                       if f != ("delta_rotation_quaternion", (0.0,) * 4)],
             "materials_obj": [],
             "modifiers": [],
             "constraints": [],
@@ -5113,28 +8310,39 @@ class BlendExporter:
             info["hide_render"] = bool(_rf & 4)     # OB_RESTRICT_RENDER
         if ptr_of(obj, "parent"):
             info["parent_name"] = self.reader.name_from_ptr(ptr_of(obj, "parent"))
-        # Material-Slots auf Objekt-Ebene
+            info["parent_type"] = int_val(safe_get(obj, "partype")) & 15
+            info["parent_bone"] = cstr(safe_get(obj, "parsubstr"))
+            info["parent_vertices"] = tuple(
+                int_val(safe_get(obj, f)) for f in ("par1", "par2", "par3"))
+        # Material slots of the object
         totcol_o = int_val(safe_get(obj, "totcol"))
         if ptr_of(obj, "mat") and totcol_o > 0:
             for p in self.reader.decode_ptr_array(ptr_of(obj, "mat"), totcol_o):
                 info["materials_obj"].append(self.reader.name_from_ptr(p))
-        # AnimData: Action + Driver
+            # one byte per slot: 1 = material linked to the object itself
+            _mb, _mbits = self.reader.block_bytes(ptr_of(obj, "matbits"))
+            _mbits = bytes(_mbits or b"").ljust(totcol_o, b"\0")
+            info["material_links"] = [
+                (i, name) for i, name in enumerate(info["materials_obj"])
+                if _mbits[i]]
+        # AnimData: action and drivers
         adt = safe_get(obj, "adt")
         if adt is not None:
             if ptr_of(adt, "action"):
                 act_obj = self.reader.obj_from_addr(ptr_of(adt, "action"))
                 info["action_name"] = obj_name(act_obj)
+                info["action_slot"] = int_val(safe_get(adt, "slot_handle"))
             if self.options.get("include_animation", True):
                 info["drivers"] = self.extract_drivers(adt)
         if self.options.get("include_animation", True):
             info["modifiers"] = self.extract_modifiers(obj)
             info["constraints"] = self.extract_constraints(obj)
         else:
-            # Modifier sind keine Animation - trotzdem immer behalten:
+            # Modifiers are no animation: always keep them
             info["modifiers"] = self.extract_modifiers(obj)
             info["constraints"] = self.extract_constraints(obj)
 
-        # Datenblock registrieren / extrahieren
+        # Read the data-block
         if data_obj is not None:
             try:
                 if data_cls == "Mesh":
@@ -5162,16 +8370,16 @@ class BlendExporter:
                 else:
                     self.extract_simple_data(data_obj, data_cls or "DATA")
             except Exception as e:
-                self.warn(f"Datenblock '{data_name}' ({data_cls}) konnte nicht "
-                          f"vollstaendig gelesen werden: {e}")
-        # Rigid-Body-Physik des Objekts
+                self.warn(f"The data '{data_name}' ({data_cls}) could not be "
+                          f"read completely: {e}")
+        # Rigid body physics of the object
         _rbo = safe_get(obj, "rigidbody_object")
         if _rbo is not None:
             try:
                 info["rigid"] = simple_props(_rbo) or None
             except Exception:
                 info["rigid"] = None
-        # Statische Pose: Knochen-Transforms, Custom-Props, Knochen-Constraints
+        # Static pose: bone transforms, custom properties, bone constraints
         _pose_obj = safe_get(obj, "pose")
         if _pose_obj is not None:
             try:
@@ -5205,24 +8413,26 @@ class BlendExporter:
                     _pd_all[_bn] = _entry
                 if _pd_all:
                     info["pose"] = _pd_all
-            except Exception:
-                pass
-        # Vertex-Gruppen pro Objekt (Legacy < 4.0: Object.defbase;
-        # neuere Dateien speichern sie im Mesh -> dort gelesen)
+            except Exception as e:
+                self.warn(f"Object '{name}': the pose could not be read: {e}")
+        # Vertex groups per object (before 4.0: Object.defbase; newer files
+        # store them in the mesh, where they are read)
         if data_cls == "Mesh" and data_obj is not None:
             try:
                 _db = safe_get(obj, "defbase")
                 if _db is not None and safe_get(data_obj, "vertex_group_names") is None:
                     info["vgroup_names"] = [cstr(safe_get(vg, "name"))
                                             for vg in listbase_items(_db)]
-            except Exception:
-                pass
+            except Exception as e:
+                self.warn(f"Object '{name}': the vertex group names could "
+                          f"not be read: {e}")
         self.objects_info.append(info)
         return info
 
-    # -- Sammlungen / Szenen ----------------------------------------------
+    # -- Collections / scenes -------------------------------------------------
     def extract_collections(self):
-        # Master-Collection(s) der Szenen bestimmen (nicht als eigene Collection erzeugen)
+        # Find the master collections of the scenes (not created as
+        # collections)
         masters = set()
         for sc in self.list_struct("Scene"):
             for attr in ("collection", "master_collection"):
@@ -5247,7 +8457,8 @@ class BlendExporter:
                     obj_names.append(nm)
             child_names = []
             for ch in listbase_items(safe_get(col, "children")):
-                # Neu: CollectionChild-Wrapper mit .collection; alt: Collection direkt
+                # New: CollectionChild wrapper with .collection; old: the
+                # collection itself
                 tgt = safe_get(ch, "collection") or ch
                 nm = obj_name(tgt)
                 if nm and nm not in masters:
@@ -5255,14 +8466,30 @@ class BlendExporter:
             self.collections[name] = {
                 "name": name, "objects": obj_names, "children": child_names,
             }
-        # Mitgliedschaft auf Objekte zurueckrechnen
+        # Note the membership at the objects
+        by_name = {oi["name"]: oi for oi in self.objects_info}
         for cname, cinfo in self.collections.items():
             for oname in cinfo["objects"]:
-                for oi in self.objects_info:
-                    if oi["name"] == oname and cname not in oi["collections"]:
-                        oi["collections"].append(cname)
+                oi = by_name.get(oname)
+                if oi is not None and cname not in oi["collections"]:
+                    oi["collections"].append(cname)
+
+    def _scene_root(self, sc):
+        """(object names, collection names) directly in a scene's root."""
+        root = safe_get(sc, "master_collection") or safe_get(sc, "collection")
+        objs = [obj_name(safe_get(co, "ob"))
+                for co in listbase_items(safe_get(root, "gobject"))]
+        cols = [obj_name(safe_get(ch, "collection"))
+                for ch in listbase_items(safe_get(root, "children"))]
+        if root is None:  # before Blender 2.80
+            objs = [obj_name(safe_get(b, "object"))
+                    for b in listbase_items(safe_get(sc, "base"))]
+        return [o for o in objs if o], [c for c in cols if c]
 
     def extract_scenes(self):
+        current = None
+        for glob in self.list_struct("FileGlobal"):
+            current = obj_name(safe_get(glob, "curscene")) or current
         for sc in self.list_struct("Scene"):
             r = safe_get(sc, "r")
             cam_name = None
@@ -5277,8 +8504,8 @@ class BlendExporter:
                 if _rw is not None:
                     try:
                         self.rigid_world = simple_props(_rw) or None
-                    except Exception:
-                        pass
+                    except Exception as e:
+                        self.warn(f"The rigid body world could not be read: {e}")
             self.scenes_info.append({
                 "name": obj_name(sc),
                 "engine": cstr(safe_get(r, "engine")) if r else "",
@@ -5293,28 +8520,72 @@ class BlendExporter:
                 "res_y": int_val(safe_get(r, "ysch"), 1080) if r else 1080,
                 "camera": cam_name,
                 "world": world_name,
-                "props": simple_props(r, skip=("imformat", "preview", "dither_intensity")) if r else {},
+                "fields": [
+                    # name of the same view before Blender 2.80
+                    (k, "Standard" if v == "Default" and
+                     k.endswith("view_transform") else v)
+                    for k, v in read_mapped("SCENE", sc)],
+                "root": self._scene_root(sc),
+                "anim": self._extract_anim(sc),
+                "current": obj_name(sc) == current,
             })
-        # Welt
+        # The active scene comes first: it becomes the startup scene
+        self.scenes_info.sort(key=lambda i: not i["current"])
+        # World
         for w in self.list_struct("World"):
             wname = obj_name(w) or "World"
-            winfo = {"name": wname, "nodetree": {"nodes": [], "links": []}}
-            if self.options.get("include_nodes", True):
-                winfo["nodetree"] = self.extract_nodetree(safe_get(w, "nodetree"))
-            else:
-                winfo["nodetree"] = self.extract_nodetree(safe_get(w, "nodetree"))
-            self.world_info = winfo
+            self.worlds[wname] = {
+                "name": wname, "fields": read_mapped("WORLD", w),
+                "fake_user": has_fake_user(w), "anim": self._extract_anim(w),
+                "nodetree": self.extract_nodetree(safe_get(w, "nodetree"))
+                if self.options.get("include_nodes", True)
+                else {"nodes": [], "links": []}}
 
-    # -- Gesamt-Extraktion --------------------------------------------------
+    # -- Reading everything ---------------------------------------------------
+    # Data-blocks that are not converted: struct name in the file -> text
+    NOT_CONVERTED = {
+        "bSound": "sound", "MovieClip": "movie clip", "Mask": "mask",
+        "Tex": "texture (brushes, particles, Displace)",
+        "LightProbe": "light probe", "Curves": "hair curves",
+        "CacheFile": "cache file (Alembic, USD)"}
+
+    def _warn_not_converted(self):
+        for struct_name, what in self.NOT_CONVERTED.items():
+            names = [obj_name(b) for b in self.list_struct(struct_name)]
+            if names:
+                self.warn(f"Not converted: {what}: " + _some(names))
+        fonts = [obj_name(f) for f in self.list_struct("VFont")
+                 if cstr(_stored_value(f, "filepath|name") or b"")
+                 != "<builtin>"]
+        if fonts:
+            self.warn("Not converted: font: " + _some(fonts)
+                      + "; the texts get Blender's default font")
+        linked = [cstr(_stored_value(b, "filepath|name") or b"")
+                  for b in self.list_struct("Library")]
+        if linked:
+            self.warn("Data linked from other files is not converted: "
+                      + _some(linked) + ". Make it local in Blender first.")
+        for scene in self.list_struct("Scene"):
+            editing = safe_get(scene, "ed")
+            if editing is not None and listbase_items(
+                    safe_get(editing, "seqbase"), 1):
+                self.warn(f"Scene '{obj_name(scene)}': the strips of the "
+                          "video sequencer are not converted")
+            if ptr_of(scene, "compositing_node_group") or \
+                    ptr_of(scene, "nodetree"):
+                self.warn(f"Scene '{obj_name(scene)}': the compositor nodes "
+                          "are not converted")
+        loose = [i["name"] for i in self.images.values()
+                 if i["filepath"] and not i.get("packed")
+                 and i["type"] not in (4, 5)]
+        if loose:
+            self.warn("Not packed, the script loads it from its file: image: "
+                      + _some(loose))
+
     def extract_all(self):
         self.open()
         try:
-            _cb = getattr(self, "_progress_cb", None)
-            if _cb is not None:
-                try:
-                    _cb(12, "Parsing file structure")
-                except Exception:
-                    pass
+            self._progress(12, "Parsing file structure")
             if self.options.get("auto_reduce", True):
                 try:
                     _tot = 0
@@ -5325,82 +8596,66 @@ class BlendExporter:
                         _mesh_verts.append((obj_name(_m) or "Mesh", _tv))
                     _given = int(self.options.get("target_verts", 0) or 0)
                     _cap = int(self.options.get("max_verts", 100000000))
-                    if _given >= 1000:
+                    if _given > 0:
                         _cap = min(_cap, _given)
                     if _tot > _cap and _cap > 0:
                         # Proportional per-mesh shares instead of one global
                         # budget that starves later meshes (empty shells).
                         # Mode 'Alles' has a huge cap and never lands here.
-                        self._mesh_caps = {}
-                        _nmesh = sum(1 for _x in _mesh_verts if _x[1] > 0) or 1
-                        _min_share = max(1, min(24, _cap // _nmesh // 2))
-                        for _mn, _mv in _mesh_verts:
-                            if _mv <= 0:
-                                continue
-                            _share = int(_cap * _mv / _tot)
-                            _share = max(_share, min(_mv, _min_share))
-                            self._mesh_caps[_mn] = min(_share, _mv)
-                        _csum = sum(self._mesh_caps.values())
-                        if _csum > _cap:
-                            _f = float(_cap) / float(_csum)
-                            for _mn in self._mesh_caps:
-                                self._mesh_caps[_mn] = max(1, int(self._mesh_caps[_mn] * _f))
+                        self._mesh_caps = _vertex_shares(_mesh_verts, _cap)
                         self._auto_target = _cap
                         self.warn(f"Vertex budget {_cap}: scene declares {_tot} "
                                   f"vertices - meshes are proportionally reduced "
-                                  f"to fit (mode 'Alles' keeps full geometry).")
-                except Exception:
-                    pass
-            # Datenbloecke zuerst katalogisieren (fuer Referenzen)
+                                  f"to fit (the scope 'Everything' keeps the full geometry).")
+                except Exception as e:
+                    self.warn(f"The vertex budget could not be shared: {e}")
+            # List the data-blocks first (for references)
             for mat in self.list_struct("Material"):
                 try:
                     self.extract_material(mat)
                 except Exception as e:
-                    self.warn(f"Material konnte nicht gelesen werden: {e}")
+                    self.warn(f"A material could not be read: {e}")
             for img in self.list_struct("Image"):
                 try:
                     self.extract_image(img)
-                except Exception:
-                    pass
+                except Exception as e:
+                    self.warn(f"Image '{obj_name(img)}' could not be read: {e}")
             for txt in self.list_struct("Text"):
                 try:
                     self.extract_text(txt)
                 except Exception as e:
-                    self.warn(f"Textblock konnte nicht gelesen werden: {e}")
+                    self.warn(f"A text could not be read: {e}")
             for act in self.list_struct("bAction"):
                 try:
                     self.extract_action(act)
                 except Exception as e:
-                    self.warn(f"Action konnte nicht gelesen werden: {e}")
+                    self.warn(f"An action could not be read: {e}")
             _objs = self.list_struct("Object")
             _parallel_done = False
             _jobs = _mp_resolve_jobs(self.options)
             if _jobs > 1 and len(_objs) >= 4 and len(self.raw) >= _mp_min_bytes():
                 _jobs = min(_jobs, len(_objs))
-                # Sehr grosse Dateien: Worker-Zahl begrenzen, damit der
-                # Speicherverbrauch (Dateikopie je Prozess) im Rahmen bleibt.
+                # Very large files: limit the workers, because each one holds a
+                # copy of the file in memory.
                 if len(self.raw) > 512000000:
                     _jobs = min(_jobs, 4)
                 elif len(self.raw) > 128000000:
                     _jobs = min(_jobs, 8)
                 if _jobs > 1 and self._mp_budget_ok():
                     try:
-                        self._extract_objects_parallel(_objs, _jobs, _cb)
+                        self._extract_objects_parallel(_objs, _jobs)
                         _parallel_done = True
                     except Exception as _mpe:
-                        self.warn(f"Parallele Extraktion fehlgeschlagen ({_mpe}) - serielle Extraktion wird verwendet.")
+                        self.warn(f"The worker processes failed ({_mpe}); continued in one process.")
             if not _parallel_done:
                 for _oi, o in enumerate(_objs):
-                    if _cb is not None and _objs:
-                        try:
-                            _cb(15 + int(35 * _oi / len(_objs)), "Reading objects")
-                        except Exception:
-                            pass
+                    self._progress(15 + 35 * _oi // len(_objs),
+                                   "Reading objects")
                     try:
                         self.extract_object(o)
                     except Exception as e:
-                        self.warn(f"Objekt konnte nicht gelesen werden: {e}")
-            # Uebrige Datenbloecke, die evtl. nicht an Objekten haengen
+                        self.warn(f"An object could not be read: {e}")
+            # Other data-blocks that may not belong to an object
             for lamp in self.list_struct("Lamp"):
                 self.extract_lamp(lamp)
             for cam in self.list_struct("Camera"):
@@ -5409,44 +8664,53 @@ class BlendExporter:
                 for arm in self.list_struct(arm_name):
                     self.extract_armature(arm)
             try:
+                self._warn_not_converted()
+            except Exception as e:
+                self.warn(f"The file could not be checked completely: {e}")
+            try:
                 self.extract_collections()
             except Exception as e:
-                self.warn(f"Collections konnten nicht gelesen werden: {e}")
+                self.warn(f"Collections could not be read: {e}")
             try:
                 self.extract_scenes()
             except Exception as e:
-                self.warn(f"Szene konnte nicht gelesen werden: {e}")
+                self.warn(f"The scene could not be read: {e}")
             try:
-                self._collect_gn_trees()
+                self._collect_node_groups()
             except Exception as e:
-                self.warn(f"Geometry Nodes konnten nicht gelesen werden: {e}")
+                self.warn(f"Node groups could not be read: {e}")
         finally:
             self.close()
 
     # =====================================================================
-    # CODE-GENERIERUNG (nur Code!)
+    # CODE GENERATION
     # =====================================================================
 
     def generate_code(self):
-        _gcb = getattr(self, "_progress_cb", None)
-        if _gcb is not None:
-            try:
-                _gcb(53, "Generating code")
-            except Exception:
-                pass
+        self._progress(53, "Generating code")
         _drop_comments = bool(self.options.get("kompakt")) or not self.options.get("comments", True)
 
         class _CodeLines(list):
-            """Listen-Unterklasse: ohne Kommentare (Option "comments" aus
-            oder Kompakt-Modus) fallen Kommentarzeilen komplett weg -
-            die erzeugte Datei enthaelt dann nur Code."""
+            """List subclass: without comments (option "comments" off or Compact)
+            comment lines are left out, the file then holds only code."""
             def append(self, s):
-                if _drop_comments and s.lstrip().startswith("#"):
-                    return
+                if s.lstrip().startswith("#"):
+                    if _drop_comments:
+                        return
+                    # Names from the file end up in comments: a line break
+                    # in one would turn the rest into code.
+                    s = one_line(s)
                 super().append(s)
 
         L = _CodeLines()
         ap = L.append
+        self._animated = []  # (variable, animation) of all data-blocks
+        self._actions_done = {}
+        self._late = []    # settings that refer to blocks created later
+        self._ready = {"Image", "NodeTree", "bNodeTree"}
+        self._obj_vars = {}
+        self._col_vars = {}
+        self._object_names = {o["name"] for o in self.objects_info}
         self._prims = {}
         if self.options.get("rekonstruktiv"):
             for _nm, _inf in self.meshes.items():
@@ -5456,29 +8720,28 @@ class BlendExporter:
             if self._prims and not getattr(self, "_prim_warned", False):
                 self._prim_warned = True
                 self.warnings.append(
-                    "Rekonstruktiv-Modus: %d von %d Mesh(es) als exakte "
-                    "Blender-Primitiven erkannt (kuerzerer Code)."
+                    "Reconstruct mode: %d of %d meshes recognized as exact "
+                    "Blender primitives (shorter code)."
                     % (len(self._prims), len(self.meshes)))
 
         ap("# ============================================================")
-        ap("# BLENDER -> CODE  (von blend_to_code erzeugt)")
-        ap("# Compatibility : core geometry runs on Blender 2.80+; tested on 4.5 and 5.3")
-        ap(f"# Quelldatei : {self.filename}")
-        ap(f"# Blender-Datei-Version: {self.version_str}")
-        ap(f"# Objekte: {len(self.objects_info)} | Meshes: {len(self.meshes)} | "
-           f"Materialien: {len(self.materials)} | Aktionen: {len(self.actions)} | "
-           f"Textbloecke: {len(self.texts)}")
-        ap(f"# Vertices gesamt: {self.total_verts} | Polygone: {self.total_polys}")
+        ap("# BLENDER -> CODE")
+        ap("# Tested with Blender 4.2, 4.5 and 5.0")
+        ap(f"# Source file: {self.filename}")
+        ap(f"# Saved with Blender: {self.version_str}")
+        ap(f"# Objects: {len(self.objects_info)} | Meshes: {len(self.meshes)} | "
+           f"Materials: {len(self.materials)} | Actions: {len(self.actions)} | "
+           f"Texts: {len(self.texts)}")
+        ap(f"# Vertices in total: {self.total_verts} | Faces: {self.total_polys}")
         if self._truncated:
-            ap("# HINWEIS: Geometrie wurde wegen des Groessen-Limits gekuerzt")
-            ap("# (siehe TRUNCATED-Kommentare bei den betroffenen Meshes).")
+            ap("# NOTE: the geometry was reduced because of the size limit")
+            ap("# (see the TRUNCATED comments at the meshes).")
         if getattr(self, "_prims", None):
-            ap(f"# Rekonstruktiv-Modus: {len(self._prims)} Primitiv(e) erkannt")
-        ap("# Ausfuehren: In Blender im Scripting-Tab einfuegen und Run druecken,")
-        ap("# oder: blender --background --python diese_datei.py")
-        ap("# Hinweis: Node-/Modifier-Einstellungen, die unten als Kommentar")
-        ap("# stehen, sind Rohwerte aus der .blend - die KI kann sie bei Bedarf")
-        ap("# in passende bpy-API uebersetzen.")
+            ap(f"# Reconstruct mode: {len(self._prims)} primitives recognized")
+        ap("# Run it in a NEW Blender session: it clears the open scene first.")
+        ap("# Scripting workspace > paste > Run, or: blender --python FILE.py")
+        ap("# Lines starting with 'Not set:' in the console name the settings")
+        ap("# that this version of Blender does not accept.")
         ap("# ============================================================")
         ap("import bpy")
         ap("import math")
@@ -5486,34 +8749,50 @@ class BlendExporter:
             ap("import zlib as _zlib")
             ap("import base64 as _b64")
         ap("")
-        ap("# --- Szene leeren ---")
+        ap("# --- Clear the open scene ---")
         ap("bpy.ops.wm.read_factory_settings(use_empty=True)")
         ap("")
 
-        self._gen_images(L)
-        self._gen_materials(L)
-        self._gen_meshes(L)
-        self._gen_curves(L)
-        self._gen_lamps_cameras(L)
-        self._gen_simple_data(L)
-        self._gen_armatures_data(L)
-        self._gen_collections_create(L)
-        self._gen_gn_trees(L)
-        self._gen_grease_pencils(L)
-        self._gen_objects(L)
-        self._gen_armature_bones(L)
-        self._gen_modifiers_constraints(L)
-        self._gen_rigid_bodies(L)
-        self._gen_animation(L)
+        body = _CodeLines()
+        self._gen_scenes_create(body)
+        self._gen_images(body)
+        self._gen_node_groups_create(body)
+        self._gen_materials(body)
+        self._ready.add("Material")
+        self._gen_node_groups_fill(body)
+        start = len(body)
+        self._gen_meshes(body)
+        self.mesh_code_size = sum(len(x) + 1 for x in body[start:])
+        self._gen_curves(body)
+        self._gen_lamps_cameras(body)
+        self._gen_simple_data(body)
+        self._gen_armatures_data(body)
+        self._gen_collections_create(body)
+        self._ready.add("Collection")
+        self._gen_grease_pencils(body)
+        self._gen_objects(body)
+        self._ready.add("Object")
+        self._gen_armature_bones(body)
+        self._gen_modifiers_constraints(body)
+        self._gen_rigid_bodies(body)
+        self._gen_scene_world(body)
+        self._gen_animation(body)
         if self.options.get("include_texts", True):
-            self._gen_texts(L)
-        self._gen_scene_world(L)
+            self._gen_texts(body)
+        if self._late:
+            body.append("# --- References to data created above ---")
+            for line in self._late:
+                body.append(line)
+            body.append("")
+        self._gen_helpers(L, body)
+        L.extend(body)
         if self.options.get("save_blend"):
             _stem = self.filename or "reconstructed"
             if _stem.lower().endswith(".blend"):
                 _stem = _stem[:-6]
             _stem = _stem.replace("/", "_").replace("\\", "_") or "reconstructed"
-            _out_name = _stem + ".blend"
+            # not the name of the source file, which would be overwritten
+            _out_name = _stem + "_rebuilt.blend"
             ap("")
             ap("try:")
             ap("    import os as _os")
@@ -5525,169 +8804,292 @@ class BlendExporter:
             ap("    except Exception:")
             ap("        pass")
         ap("")
-        ap("# Ende. Alle Objekte wurden erzeugt.")
+        ap("# End of the script.")
         return "\n".join(L) + "\n"
 
-    # -- Bilder -----------------------------------------------------------
+    # -- Images ---------------------------------------------------------------
     def _gen_images(self, L):
         if not self.images:
             return
         ap = L.append
-        ap("# --- Bilder ---")
+        ap("# --- Images ---")
         _suffixes = [(b"\x89PNG", ".png"), (b"\xff\xd8", ".jpg"),
                      (b"GIF8", ".gif"), (b"BM", ".bmp"),
                      (b"\x76\x2f\x31\x01", ".exr"), (b"#?", ".hdr")]
         for ii, info in enumerate(self.images.values()):
-            _packed = info.get("packed") if self.options.get("embed_images", True) else None
-            if _packed and len(_packed) <= 64 * 1024 * 1024:
-                import base64 as _b64mod
-                _suf = ".png"
-                for _magic, _s in _suffixes:
-                    if _packed[:len(_magic)] == _magic:
-                        _suf = _s
-                        break
-                _b64 = _b64mod.b64encode(_packed).decode("ascii")
-                _w, _h = (info["size"] or (64, 64))[0], (info["size"] or (64, 64))[1]
-                ap(f"# Image '{info['name']}': gepackte Bilddaten eingebettet "
-                   f"({len(_packed)} Bytes)")
-                ap("import base64 as _b64, os as _os, tempfile as _tf")
-                ap(f"_fd, _pp = _tf.mkstemp(suffix={_suf!r})")
-                ap(f"_img{ii} = None")
-                ap("try:")
-                ap("    with _os.fdopen(_fd, 'wb') as _fh:")
-                ap("        _fh.write(_b64.b64decode(")
-                for _s0 in range(0, len(_b64), 100):
-                    ap(f"            {_b64[_s0:_s0 + 100]!r}")
-                ap("        ))")
-                ap("except Exception:")
-                ap("    pass")
-                ap("try:")
-                ap(f"    _img{ii} = bpy.data.images.load(_pp, check_existing=False)")
-                ap(f"    _img{ii}.name = {info['name']!r}")
-                ap(f"    _img{ii}.pack()")
-                ap("except Exception:")
-                ap(f"    _img{ii} = bpy.data.images.new({info['name']!r}, {_w}, {_h})")
-                ap("try:")
-                ap("    _os.unlink(_pp)")
-                ap("except Exception:")
-                ap("    pass")
-                ap(f"del _img{ii}")
-                ap("")
+            if info["type"] in (4, 5):  # Render Result, Viewer Node
                 continue
-            if _packed:
-                ap(f"# Image '{info['name']}': Bilddaten zu gross zum Einbetten "
-                   f"({len(_packed) // (1024 * 1024)} MB) - nur Verweis/Platzhalter")
-            ap(f"# Image '{info['name']}' Groesse: {info['size']} "
-               f"Quelle(int): {info['source']}")
+            packed = info.get("packed") \
+                if self.options.get("embed_images", True) else None
+            if packed and len(packed) > 64 * 1024 * 1024:
+                self.warn(f"Image '{info['name']}': {len(packed) >> 20} MB of "
+                          "packed data are too large to embed.")
+                packed = None
+            args = [repr(info["name"]), repr(info["size"] or (64, 64))]
             if info["filepath"]:
-                ap("try:")
-                ap(f"    bpy.data.images.load({info['filepath']!r}, check_existing=True)")
-                ap("except Exception:")
-                ap(f"    bpy.data.images.new({info['name']!r}, "
-                   f"{(info['size'] or (64, 64))[0]}, {(info['size'] or (64, 64))[1]})"
-                   f"  # Originalbild am Pfad nicht gefunden - Platzhalter")
-            else:
-                ap(f"bpy.data.images.new({info['name']!r}, "
-                   f"{(info['size'] or (64, 64))[0]}, {(info['size'] or (64, 64))[1]})")
-            ap("")
+                args.append(f"path={info['filepath']!r}")
+            if info["colorspace"]:
+                args.append(f"colorspace={info['colorspace']!r}")
+            if info["alpha_mode"]:
+                args.append(f"alpha={info['alpha_mode']!r}")
+            if info["source"] == 4 and not packed:
+                args.append(f"generated={info['generated']!r}")
+            if not packed:
+                ap(f"_image({', '.join(args)})")
+                continue
+            suffix = next((suf for magic, suf in _suffixes
+                           if packed.startswith(magic)), ".png")
+            args += [f"suffix={suffix!r}", "data=("]
+            ap(f"_image({', '.join(args)}")
+            text = base64.b64encode(packed).decode("ascii")
+            for start in range(0, len(text), 100):
+                ap(f"    {text[start:start + 100]!r}")
+            ap("))")
+        ap("")
 
-    # -- Materialien / Nodes ----------------------------------------------
+    # -- Materials / nodes ----------------------------------------------------
     def _gen_materials(self, L):
         if not self.materials:
             return
         ap = L.append
-        ap("# --- Materialien ---")
+        ap("# --- Materials ---")
         for mi, (name, info) in enumerate(self.materials.items()):
             mv = f"mat_{mi}"
             ap(f"{mv} = bpy.data.materials.new(name={name!r})")
-            if info.get("diffuse_color"):
+            if info.get("diffuse_color") and not _same_value(
+                    info["diffuse_color"], (0.8, 0.8, 0.8, 1.0)):
                 ap(f"{mv}.diffuse_color = {vec_repr(info['diffuse_color'], 4)}")
-            nodes = info["nodetree"].get("nodes", [])
-            if nodes:
-                self._gen_node_tree(L, info["nodetree"], mv, f"m{mi}")
-            if info.get("idprops"):
-                ap(f"# Custom Properties von Material '{name}': "
-                   f"{_dict_comment(info['idprops'])}")
+            self._emit_set(ap, mv, info["fields"], f"Material '{name}'")
+            self._emit_block(ap, mv, info)
+            if info["nodetree"].get("nodes"):
+                self._gen_node_tree(L, info["nodetree"], f"nt_m{mi}", f"m{mi}", mv)
+            self._emit_idprops(ap, mv, info.get("idprops"))
             ap("")
 
-    def _gen_node_tree(self, L, tree, owner_var, prefix, create_lines=None):
+    def _gen_helpers(self, L, body):
+        text = "\n".join(line for line in body
+                         if not line.lstrip().startswith(("#", "'", '"')))
+        used = {h for h in SCRIPT_HELPERS if h + "(" in text}
+        for h in list(used):
+            used.update(SCRIPT_HELPER_NEEDS.get(h, ()))
+        for name, code in SCRIPT_HELPERS.items():
+            if name in used:
+                for line in code.strip("\n").split("\n"):
+                    L.append(line)
+                L.append("")
+                L.append("")
+
+    # -- Setting properties -----------------------------------------------
+    def _value_code(self, v):
+        """Python literal for a mapped value (see read_mapped)."""
+        if isinstance(v, frozenset):
+            return repr(set(sorted(v))) if len(v) < 2 else (
+                "{" + ", ".join(map(repr, sorted(v))) + "}")
+        if isinstance(v, tuple):
+            if v and isinstance(v[0], str):
+                return repr(list(v))  # alternatives
+            return "(" + ", ".join(map(self._value_code, v)) + (
+                ",)" if len(v) == 1 else ")")
+        if isinstance(v, float):
+            return fnum(v)
+        return repr(v)
+
+    def _ref_code(self, ref):
+        """(expression, available now) for a DataRef; (None, _) if that
+        kind of data is not part of the output."""
+        coll = DATA_COLLECTIONS.get(ref.cls)
+        known = {"Object": self._object_names,
+                 "NodeTree": self.node_groups, "bNodeTree": self.node_groups,
+                 "Collection": self.collections}.get(ref.cls)
+        if coll is None or (known is not None and ref.name not in known):
+            return None, False
+        if ref.cls == "Object" and ref.name in self._obj_vars:
+            return self._obj_vars[ref.name], True
+        if ref.cls == "Collection" and ref.name in self._col_vars:
+            return self._col_vars[ref.name], True
+        return f"bpy.data.{coll}.get({ref.name!r})", ref.cls in self._ready
+
+    def _split_refs(self, items, what):
+        """[(key, value)] -> (settable now, settable at the end) with values
+        as code. References that cannot be resolved are reported."""
+        now, later = [], []
+        for key, v in items:
+            if isinstance(v, DataRef):
+                code, ready = self._ref_code(v)
+                if code is None:
+                    self.warn(f"{what}: '{key}' uses {v.cls} '{v.name}', "
+                              "which is not exported.")
+                    continue
+                (now if ready else later).append((key, code))
+            else:
+                now.append((key, self._value_code(v)))
+        return now, later
+
+    @staticmethod
+    def _call_lines(head, items, tail=")"):
+        """`head{key: value, ...}tail`, wrapped to readable lines."""
+        parts = [f"{k!r}: {v}" for k, v in items]
+        one = f"{head}{{{', '.join(parts)}}}{tail}"
+        if len(one) <= 110:
+            return [one]
+        lines, cur = [head + "{"], "   "
+        for part in parts:
+            if len(cur) + len(part) > 106 and cur.strip():
+                lines.append(cur)
+                cur = "   "
+            cur += " " + part + ","
+        lines += [cur, "}" + tail]
+        return lines
+
+    @staticmethod
+    def _emit_items(ap, head, items, tail):
+        """`head` + comma separated items + `tail`, wrapped."""
+        lines, cur = [], ""
+        for item in items:
+            if len(cur) + len(item) > 104:
+                lines.append(cur)
+                cur = ""
+            cur += item + ", "
+        cur = cur.rstrip(", ")
+        if not lines:
+            ap(head + cur + tail)
+            return
+        ap(head)
+        for line in lines + [cur]:
+            ap("    " + line)
+        ap(tail)
+
+    def _emit_set(self, ap, var, fields, what="", indent=""):
+        """Write a _set() call for mapped fields (see read_mapped)."""
+        fields = sorted(fields, key=lambda f: SET_FIRST.get(f[0], 99))
+        now, later = self._split_refs(fields, what or var)
+        if now:
+            for line in self._call_lines(f"_set({var}, ", now):
+                ap(indent + line)
+        if later:
+            self._late += self._call_lines(f"_set({var}, ", later)
+
+    def _emit_block(self, ap, var, info):
+        """What all data-blocks have in common."""
+        if info.get("fake_user"):
+            ap(f"{var}.use_fake_user = True")
+        self._animated.append((var, info.get("anim")))
+
+    def _emit_idprops(self, ap, var, props):
+        for k, v in (props or {}).items():
+            if isinstance(v, DataRef):
+                code, ready = self._ref_code(v)
+                if code:
+                    (ap if ready else self._late.append)(f"{var}[{k!r}] = {code}")
+            elif v is not None:
+                ap(f"{var}[{k!r}] = {prop_repr(v)}")
+
+    # -- Node trees -------------------------------------------------------
+    @staticmethod
+    def _socket_key(node, sockets, index):
+        """How the script finds a socket: position for node groups,
+        otherwise the identifier, which is unique within a node."""
+        if node["idname"] in SOCKETS_BY_POSITION:
+            return index
+        sock = node[sockets][index]
+        key = sock.get("renamed") or sock["identifier"] or sock["name"]
+        if node["idname"] == "ShaderNodeBsdfPrincipled" and \
+                sockets == "inputs" and key in PRINCIPLED_RENAMED:
+            key += "|" + PRINCIPLED_RENAMED[key]
+        return key
+
+    def _gen_node_tree(self, L, tree, ntv, prefix, owner_var=None):
         ap = L.append
-        ntv = f"nt_{prefix}"
-        if create_lines:
-            for _cl in create_lines:
-                ap(_cl)
-        else:
+        if owner_var:
             ap(f"{owner_var}.use_nodes = True")
             ap(f"{ntv} = {owner_var}.node_tree")
-            ap(f"for _n in list({ntv}.nodes): {ntv}.nodes.remove(_n)")
-        node_vars = {}
+            ap(f"{ntv}.nodes.clear()")
+        self._animated.append((ntv, tree.get("anim")))
+        nodes = {}
         for ni, node in enumerate(tree.get("nodes", [])):
-            nv = f"node_{prefix}_{ni}"
             if node.get("skip"):
                 continue
-            node_vars[node["name"]] = nv
+            nv = f"node_{prefix}_{ni}"
+            nodes[node["name"]] = (nv, node)
             idname = node["idname"] or "ShaderNodeBsdfPrincipled"
-            ap(f"{nv} = {ntv}.nodes.new(type={idname!r})")
-            if node["name"]:
-                ap(f"{nv}.name = {node['name']!r}")
-            loc = node.get("location") or (0, 0)
-            try:
-                ap(f"{nv}.location = ({fnum(loc[0])}, {fnum(loc[1])})")
-            except Exception:
-                pass
-            # Storage-Referenz: Bild im Image-Node zuweisen
-            for field, imgname in (node.get("storage_refs") or {}).items():
-                if field == "image":
-                    ap(f"if {imgname!r} in bpy.data.images: "
-                       f"{nv}.image = bpy.data.images[{imgname!r}]")
-                elif field == "material":
-                    ap(f"if 'Material' in {nv}.inputs and {imgname!r} in bpy.data.materials:")
-                    ap(f"    {nv}.inputs['Material'].default_value = bpy.data.materials[{imgname!r}]")
-                elif field == "node_tree":
-                    ap(f"if hasattr({nv}, 'node_tree') and {imgname!r} in bpy.data.node_groups:")
-                    ap(f"    {nv}.node_tree = bpy.data.node_groups[{imgname!r}]")
-            # Color-Ramp-Elemente
-            if node.get("ramp_elements"):
-                ap(f"# ColorRamp-Elemente von '{node['name']}':")
-                for ei, (pos, col) in enumerate(node["ramp_elements"]):
-                    if ei == 0:
-                        ap(f"{nv}.color_ramp.elements[0].position = {fnum(pos)}")
-                        ap(f"{nv}.color_ramp.elements[0].color = {vec_repr(col, 4)}")
-                    elif ei == 1:
-                        ap(f"if len({nv}.color_ramp.elements) > 1:")
-                        ap(f"    {nv}.color_ramp.elements[1].position = {fnum(pos)}")
-                        ap(f"    {nv}.color_ramp.elements[1].color = {vec_repr(col, 4)}")
-                    else:
-                        ap(f"_el = {nv}.color_ramp.elements.new({fnum(pos)})")
-                        ap(f"_el.color = {vec_repr(col, 4)}")
-            # Eingabe-Defaults
-            for inp in node.get("inputs", []):
-                dv = inp.get("default")
-                if dv is None or not inp["name"]:
-                    continue
-                if isinstance(dv, tuple):
-                    dv_s = vec_repr(dv)
-                elif isinstance(dv, bool):
-                    dv_s = repr(dv)
-                elif isinstance(dv, int):
-                    dv_s = repr(dv)
-                elif isinstance(dv, float):
-                    dv_s = fnum(dv)
-                else:
-                    continue
-                ap(f"if {inp['name']!r} in {nv}.inputs: "
-                   f"{nv}.inputs[{inp['name']!r}].default_value = {dv_s}")
-            if node.get("storage_props"):
-                ap(f"# Storage von {idname} '{node['name']}': "
-                   f"{_dict_comment(node['storage_props'])}")
-        for (fn, fs, tn, ts) in tree.get("links", []):
-            if fn in node_vars and tn in node_vars:
-                ap(f"if {fs!r} in {node_vars[fn]}.outputs and {ts!r} in {node_vars[tn]}.inputs:")
-                ap(f"    {ntv}.links.new({node_vars[fn]}.outputs[{fs!r}], "
-                   f"{node_vars[tn]}.inputs[{ts!r}])")
+            what = f"Node '{node['name']}'"
+            if idname in DYNAMIC_NODES:
+                self.warn(f"{what} ({idname}): its own item list is not "
+                          "exported; check this node and its links.")
+            fields = list(node.get("fields") or [])
+            if node.get("group"):
+                fields.append(("node_tree", DataRef("NodeTree", node["group"])))
+            now, later = self._split_refs(fields, what)
+            loc = vec_repr(tuple(node.get("location") or (0, 0))[:2])
+            for line in self._call_lines(
+                    f"{nv} = _node({ntv}, {idname!r}, {node['name']!r}, "
+                    f"{loc}, ", now):
+                ap(line)
+            if later:
+                self._late += self._call_lines(f"_set({nv}, ", later)
+            if node.get("ramp"):
+                b = node["ramp"]
+                stops = ", ".join(f"({fnum(p)}, {vec_repr(c)})"
+                                  for p, c in b["stops"])
+                ap(f"_ramp({nv}, [{stops}], {b['color_mode']!r}, "
+                   f"{b['interpolation']!r}, {b['hue_interpolation']!r})")
+            if node.get("curves"):
+                curves = ", ".join(
+                    "[" + ", ".join(f"({fnum(x)}, {fnum(y)}, {h!r})"
+                                    for x, y, h in c) + "]"
+                    for c in node["curves"])
+                ap(f"_curves({nv}, [{curves}])")
+            for sockets, tail in (("inputs", ")"), ("outputs", ", 'outputs')")):
+                vals = [(self._socket_key(node, sockets, i), s["default"])
+                        for i, s in enumerate(node.get(sockets, []))
+                        if s["default"] is not None]
+                now, later = self._split_refs(vals, what)
+                if now:
+                    for line in self._call_lines(f"_inputs({nv}, ", now, tail):
+                        ap(line)
+                if later:
+                    self._late += self._call_lines(f"_inputs({nv}, ", later, tail)
+        for nv, node in nodes.values():
+            if node.get("parent") in nodes:
+                ap(f"_set({nv}, {{'parent': {nodes[node['parent']][0]}}})")
+        for fn, fi, tn, ti in tree.get("links", []):
+            if fn in nodes and tn in nodes:
+                (fv, fnode), (tv, tnode) = nodes[fn], nodes[tn]
+                ap(f"_link({ntv}, {fv}, {self._socket_key(fnode, 'outputs', fi)!r}, "
+                   f"{tv}, {self._socket_key(tnode, 'inputs', ti)!r})")
         ap("")
 
-    # -- Primitiv-Erkennung fuer den Rekonstruktiv-Modus -------------------
+    def _gen_node_groups_create(self, L):
+        """All groups with their interface first: groups can contain groups."""
+        if not self.node_groups:
+            return
+        ap = L.append
+        ap("# --- Node groups ---")
+        for gi, (name, tree) in enumerate(self.node_groups.items()):
+            kind = tree.get("idname")
+            if not kind:
+                kind = ("GeometryNodeTree" if any(
+                    n["idname"].startswith("GeometryNode")
+                    for n in tree["nodes"]) else "ShaderNodeTree")
+            ap(f"group_{gi} = bpy.data.node_groups.new({name!r}, {kind!r})")
+            if tree.get("fake_user"):
+                ap(f"group_{gi}.use_fake_user = True")
+            for sock in tree.get("interface", []):
+                stype = sock.get("socket_type") or "NodeSocketGeometry"
+                for in_out, bit in (("INPUT", 1), ("OUTPUT", 2)):
+                    if not sock.get("flag", 1) & bit:
+                        continue
+                    default = sock.get("default") if bit == 1 else None
+                    tail = "" if default is None else ", " + self._value_code(default)
+                    ap(f"_interface(group_{gi}, {sock['name']!r}, {in_out!r}, "
+                       f"{stype!r}{tail})")
+        ap("")
+
+    def _gen_node_groups_fill(self, L):
+        for gi, tree in enumerate(self.node_groups.values()):
+            self._gen_node_tree(L, tree, f"group_{gi}", f"g{gi}")
+
+    # -- Finding primitives for the scope 'Reconstructive' --------------------
     @staticmethod
     def _prim_key(v):
         return (round(float(v[0]), 4), round(float(v[1]), 4),
@@ -5746,7 +9148,7 @@ class BlendExporter:
                 newfaces += [(a, ab, ca), (b, bc, ab), (c, ca, bc),
                              (ab, bc, ca)]
             faces = newfaces
-        # Blender teilt linear und normalisiert erst am Ende auf den Radius
+        # Blender divides linearly and only then normalizes to the radius
         gen = []
         for (x, y, z) in verts:
             ln = _m.sqrt(x * x + y * y + z * z) or 1.0
@@ -5755,11 +9157,11 @@ class BlendExporter:
         return gen, [list(f) for f in faces]
 
     def _detect_primitive(self, info):
-        # Erkennt exakte Blender-Primitiven (Wuerfel, Kugel, Zylinder,
-        # Kegel, Torus, Ebene, Kreis). Liefert (opsname, parameter, label)
-        # oder None. Verifiziert wird streng: die generierte Vertex- und
-        # Polygonmenge muss exakt (4 Dezimalen) mit der Datei matchen -
-        # sonst faellt das Mesh auf die exakten Vertexlisten zurueck.
+        # Recognizes exact Blender primitives (cube, sphere, cylinder, cone,
+        # torus, plane, circle). Returns (operator, parameters, label) or None.
+        # The check is strict: the generated vertices and polygons must match
+        # the file exactly (4 decimals), otherwise the exact vertex lists are
+        # written.
         verts = info.get("verts")
         if not verts or len(verts) != info.get("totvert"):
             return None
@@ -5792,9 +9194,9 @@ class BlendExporter:
                 gpoly = set(frozenset(gkeys[i] for i in p) for p in gen_polys)
                 if gpoly == polysets:
                     return True
-            # Toleranz-Fallback gegen Rundungsgrenzen an der 4. Dezimale:
-            # jeder generierte Vertex wird seinem naechsten echten Vertex
-            # zugeordnet (Zellen-Raster-Suche, Toleranz 2.5e-4).
+            # Tolerance for rounding at the 4th decimal: each generated vertex
+            # is matched with its nearest real vertex (search in a cell grid,
+            # tolerance 2.5e-4).
             _tol2 = 2.5e-4 ** 2
             _cell = 1e-3
             _buckets = {}
@@ -5864,7 +9266,7 @@ class BlendExporter:
             return [(r * _m.cos(a0 + 2 * _m.pi * i / n),
                      r * _m.sin(a0 + 2 * _m.pi * i / n), z) for i in range(n)]
 
-        # ---- Wuerfel ------------------------------------------------------
+        # ---- Cube ------------------------------------------------------
         if nv == 8 and len(polys) == 6:
             axes = []
             ok = True
@@ -5895,7 +9297,7 @@ class BlendExporter:
                         params += f", scale=({fnum(b / a)}, {fnum(c / a)}, 1)"
                     return ("primitive_cube_add", params, "Wuerfel")
 
-        # ---- Ebene ---------------------------------------------------------
+        # ---- Plane ----------------------------------------------------------
         if nv == 4 and len(polys) == 1 and len(polys[0]) == 4:
             if all(abs(v[2]) < 1e-6 for v in vs):
                 xs = sorted(set(k[0] for k in keys))
@@ -5912,7 +9314,7 @@ class BlendExporter:
                             return ("primitive_plane_add",
                                     f"size={fnum(2 * a)}", "Ebene")
 
-        # ---- Kreis (alle Vertices in einer Ebene z~0) ---------------------
+        # ---- Circle (all vertices in one plane z~0) -------------------------
         zmin = min(v[2] for v in vs)
         zmax = max(v[2] for v in vs)
         if abs(zmax - zmin) < 1e-4:
@@ -5940,12 +9342,12 @@ class BlendExporter:
                                 f"vertices={n}, radius={fnum(r)}, "
                                 f"fill_type='TRIFAN'", "Kreis TRIFAN")
 
-        # ---- Ebenen-Sortierung fuer Zylinder/Kegel/Kugel -------------------
+        # ---- Sort planes for cylinder/cone/sphere ---------------------------
         levels = {}
         for v in vs:
             levels.setdefault(round(v[2], 4), []).append(v)
 
-        # ---- Zylinder / Kegel (genau zwei z-Ebenen) ------------------------
+        # ---- Cylinder / cone (exactly two z planes) -------------------------
         if len(levels) == 2:
             zs_sorted = sorted(levels)
             lv = [levels[z] for z in zs_sorted]
@@ -6004,7 +9406,7 @@ class BlendExporter:
                         return ("primitive_cone_add", params, f"Kegel {fill}")
 
             elif rf0 and not rf1 and len(lv[1]) == 1 and len(ctr1) == 1:
-                # Kegel mit Spitze oben (Radius2 = 0)
+                # Cone with the tip on top (radius2 = 0)
                 n, r0, a0 = rf0
                 fill = None
                 if len(polys) == n and not ctr0:
@@ -6033,7 +9435,7 @@ class BlendExporter:
                         return ("primitive_cone_add", params,
                                 f"Kegel spitz {fill}")
 
-        # ---- UV-Kugel / Ellipsoid (ausgerichtete Achsen) -------------------
+        # ---- UV sphere / ellipsoid (aligned axes) ---------------------------
         if len(levels) >= 3:
             zs_sorted = sorted(levels)
             bot = levels[zs_sorted[0]]
@@ -6117,7 +9519,7 @@ class BlendExporter:
                                 return ("primitive_uv_sphere_add",
                                         params, "UV-Kugel")
 
-        # ---- Ico-Kugel ------------------------------------------------------
+        # ---- Ico sphere -----------------------------------------------------
         if polys and all(len(p) == 3 for p in polys):
             radii = [_m.hypot(v[0], v[1], v[2]) for v in vs]
             r = radii[0]
@@ -6184,22 +9586,20 @@ class BlendExporter:
             return
         ap = L.append
         _seen_geom = {}
-        ap("# --- Mesh-Daten ---")
-        _pcb = getattr(self, "_progress_cb", None)
+        ap("# --- Meshes ---")
         _mtot = max(1, len(self.meshes))
         for mi, (name, info) in enumerate(self.meshes.items()):
-            if _pcb is not None:
-                try:
-                    _pcb(58 + int(30 * mi / _mtot), "Generating mesh code")
-                except Exception:
-                    pass
+            self._progress(58 + 30 * mi // _mtot, "Generating mesh code")
             mv = f"mesh_{mi}"
-            ap(f"# Mesh '{name}': {info['totvert']} Vertices, "
-               f"{info['totpoly']} Polygone, {info['totedge']} Edges")
+            ap(f"# Mesh '{name}': {info['totvert']} vertices, "
+               f"{info['totpoly']} faces, {info['totedge']} Edges")
+            _full = len(info["verts"] or ()) == info["totvert"]
+            _edges = (info.get("edges") if _full else None) or {
+                "loose": [], "data": {}}
             _prim = getattr(self, "_prims", {}).get(name)
             if _prim is not None:
                 _op, _params, _label = _prim
-                ap(f"# Primitiv erkannt ({_label}) - statt Vertexliste:")
+                ap(f"# Recognized as a primitive ({_label}):")
                 ap(f"bpy.ops.mesh.{_op}({_params}, location=(0, 0, 0))")
                 ap("_tmp_obj = bpy.context.active_object")
                 ap(f"{mv} = _tmp_obj.data")
@@ -6214,10 +9614,11 @@ class BlendExporter:
                 ap("del _tmp_obj")
             elif info["verts"] is None:
                 ap(f"{mv} = bpy.data.meshes.new(name={name!r})")
-                ap(f"# TRUNCATED/OHNE GEOMETRIE: '{name}' wurde nicht "
-                   f"eingebettet (Kompakt-Modus oder Budget-Limit).")
+                ap(f"# TRUNCATED: the geometry of '{name}' is not "
+                   f"included (vertex budget).")
             else:
                 _dup_of = None
+                _loose = repr(_edges["loose"])
                 try:
                     _mkey = _mesh_geom_key(info)
                     _dup_of = _seen_geom.get(_mkey)
@@ -6226,10 +9627,10 @@ class BlendExporter:
                 except Exception:
                     _dup_of = None
                 if _dup_of is not None:
-                    # Identische Geometrie: Daten stehen schon oben, nur
-                    # ein neues, unabhaengiges Mesh-Objekt daraus erzeugen.
+                    # Same geometry: the data are already written above, only
+                    # make a new, independent mesh from them.
                     ap(f"{mv} = bpy.data.meshes.new(name={name!r})")
-                    ap(f"{mv}.from_pydata(_verts_{_dup_of}, [], "
+                    ap(f"{mv}.from_pydata(_verts_{_dup_of}, {_loose}, "
                        f"_polys_{_dup_of})")
                     ap(f"{mv}.update()")
                 else:
@@ -6266,22 +9667,27 @@ class BlendExporter:
                             ap("    " + line)
                         ap("]")
                     ap(f"{mv} = bpy.data.meshes.new(name={name!r})")
-                    ap(f"{mv}.from_pydata(_verts_{mi}, [], _polys_{mi})")
+                    if len(_loose) > 100:
+                        self._emit_items(ap, f"_edges_{mi} = [",
+                                         map(repr, _edges["loose"]), "]")
+                        _loose = f"_edges_{mi}"
+                    ap(f"{mv}.from_pydata(_verts_{mi}, {_loose}, _polys_{mi})")
                     ap(f"{mv}.update()")
             if info["verts"] is not None:
-                # Material-Indizes pro Polygon
+                # Material index per polygon
                 if info.get("material_indices") and any(info["material_indices"]):
-                    ap(f"# Material-Index pro Polygon fuer '{name}':")
+                    ap(f"# Material index per face of '{name}':")
                     ap(f"for _p, _mi in zip({mv}.polygons, "
                        f"{info['material_indices']!r}): _p.material_index = _mi")
-                # Smooth / Sharp
-                if info.get("sharp_face") and not all(info["sharp_face"]):
-                    ap("try:")
-                    ap(f"    for _p, _s in zip({mv}.polygons, "
-                       f"{info['sharp_face']!r}): _p.use_smooth = not bool(_s)")
-                    ap("except Exception:")
-                    ap("    pass")
-                # UV-Layer
+                sharp = info.get("sharp_face")
+                if sharp and not all(sharp):
+                    smooth = (f"[True] * {len(sharp)}" if not any(sharp)
+                              else "[" + ",".join("0" if v else "1"
+                                                  for v in sharp) + "]")
+                    ap(f"_smooth = {smooth}")
+                    ap(f"if len({mv}.polygons) == len(_smooth):")
+                    ap(f"    {mv}.polygons.foreach_set('use_smooth', _smooth)")
+                # UV layers
                 for uv_name, uv_data in (info.get("uv_layers", [])
                                           if self.options.get("include_uvs", True)
                                           else []):
@@ -6306,9 +9712,24 @@ class BlendExporter:
                     ap("for _loop, _uvv in zip(_uv.data, _uv_data): "
                        "_loop.uv = _uvv")
                     ap("del _uv_data")
-                # Zusatzdaten nur bei vollstaendiger Geometrie
-                _full = len(info["verts"]) == info["totvert"]
-                # Farb-Attribute
+                # Additional data only with complete geometry
+                for _an, _vals in _edges["data"].items():
+                    if _an.startswith("use_"):
+                        self._emit_items(
+                            ap, f"_edge_data({mv}, {_an!r}, dict.fromkeys([",
+                            map(repr, _vals), "], True))")
+                    else:
+                        self._emit_items(
+                            ap, f"_edge_data({mv}, {_an!r}, {{",
+                            (f"{k!r}: {prop_repr(v) if not isinstance(v, tuple) else vec_repr(v)}"
+                             for k, v in _vals.items()), "})")
+                for _dom, _an, _kind, _vals in (
+                        info.get("attributes", []) if _full else []):
+                    self._emit_items(
+                        ap, f"_attribute({mv}, {_an!r}, {_kind!r}, {_dom!r}, [",
+                        (fnum(v) if isinstance(v, float) else str(int(v))
+                         for v in _vals) if any(_vals) else (), "])")
+                # Color attributes
                 _poly_full = len(info.get("polys") or []) == info["totpoly"]
                 for _ca in info.get("color_attributes", []):
                     _dom = _ca["domain"]
@@ -6319,7 +9740,7 @@ class BlendExporter:
                         continue
                     _bt = ('FLOAT_COLOR' if _ca.get("bpp") == "f"
                            else 'BYTE_COLOR')
-                    ap(f"# Farb-Attribut '{_ca['name']}' ({_bt}, {_dom})")
+                    ap(f"# Color attribute '{_ca['name']}' ({_bt}, {_dom})")
                     ap("try:")
                     ap(f"    _ca = {mv}.color_attributes.new("
                        f"        name={_ca['name']!r}, type={_bt!r}, domain={_dom!r})")
@@ -6332,74 +9753,41 @@ class BlendExporter:
                     ap("except Exception:")
                     ap("    pass")
 
-            # Material-Slots
+            # Material slots
             for slot_name in info.get("materials", []):
                 if slot_name:
                     ap(f"{mv}.materials.append(bpy.data.materials[{slot_name!r}])")
                 else:
                     ap(f"{mv}.materials.append(None)")
-            if info.get("idprops"):
-                ap(f"# Custom Properties von Mesh '{name}': "
-                   f"{_dict_comment(info['idprops'])}")
+            self._emit_idprops(ap, mv, info.get("idprops"))
             ap("")
 
-    # -- Kurven ---------------------------------------------------------------
+    # -- Curves ---------------------------------------------------------------
     def _gen_curves(self, L):
         if not self.curves:
             return
         ap = L.append
-        ap("# --- Kurven / Text-Objekte ---")
+        ap("# --- Curves and text objects ---")
         for ci, (name, info) in enumerate(self.curves.items()):
             cv = f"curve_{ci}"
             bpy_type = info["bpy_type"] if info["bpy_type"] in ("CURVE", "SURFACE", "FONT") else "CURVE"
             ap(f"{cv} = bpy.data.curves.new(name={name!r}, type={bpy_type!r})")
-            props = info.get("props", {})
-            if bpy_type == "FONT":
-                if info.get("body"):
-                    ap(f"{cv}.body = {info['body']!r}")
-                if "fsize" in props:
-                    ap(f"{cv}.size = {fnum(props['fsize'])}")
-                if "ext1" in props:
-                    ap(f"{cv}.extrude = {fnum(props['ext1'])}")
-            else:
-                if "resolu" in props:
-                    ap(f"{cv}.resolution_u = {int(props['resolu'])}")
-                if "resolv" in props:
-                    ap(f"{cv}.resolution_v = {int(props['resolv'])}")
-                if "ext1" in props:
-                    ap(f"{cv}.extrude = {fnum(props['ext1'])}")
-                _bdv = None
-                if "ext2" in props:
-                    _bdv = props["ext2"]
-                elif "bevel_radius" in props:
-                    _bdv = props["bevel_radius"]
-                if _bdv is not None:
-                    ap(f"{cv}.bevel_depth = {fnum(_bdv)}")
-                    if "bevresol" in props:
-                        ap(f"{cv}.bevel_resolution = {int(props['bevresol'])}")
-                if "flag" in props:
-                    ap(f"{cv}.dimensions = {('3D' if (int(props['flag']) & 1) else '2D')!r}")
-                if "bevfac1" in props:
-                    ap(f"# bevel/abgerundete Fase (Rohwert bevfac1): "
-                       f"{_dict_comment({'bevfac1': props['bevfac1'], 'bevfac2': props.get('bevfac2')})}")
+            if bpy_type == "FONT" and info.get("body"):
+                ap(f"{cv}.body = {info['body']!r}")
+            self._emit_set(ap, cv, info["fields"], f"Curve '{name}'")
+            self._emit_block(ap, cv, info)
             for slot_name in info.get("materials", []):
                 if slot_name:
                     ap(f"{cv}.materials.append(bpy.data.materials[{slot_name!r}])")
             # Splines
-            for si, sp in enumerate(info.get("splines", [])):
+            if bpy_type == "SURFACE" and any(
+                    sp["pntsv"] > 1 for sp in info["splines"]):
+                self.warn(f"Surface '{name}': bpy cannot create a grid of "
+                          "surface points, only one row of points per patch "
+                          "is rebuilt.")
+            for sp in info.get("splines", []) if bpy_type != "FONT" else []:
                 stype = SPLINE_TYPE_MAP.get(sp["type_int"], "POLY")
-                # Splines aus der .blend haben Vorrang vor dem Default-Spline
-                if si == 0 and bpy_type != "FONT":
-                    ap(f"_sp = {cv}.splines[0] if {cv}.splines else {cv}.splines.new(type={stype!r})")
-                else:
-                    ap(f"_sp = {cv}.splines.new(type={stype!r})")
-                ap(f"_sp.type = {stype!r}")
-                if sp.get("flagu") is not None:
-                    ap(f"_sp.use_cyclic_u = {bool(sp['flagu'] & 1)}"
-                       f"  # Rohwert flagu={sp['flagu']}")
-                if sp.get("flagv"):
-                    ap(f"# flagv={sp['flagv']} (zyklisch in V-Richtung: "
-                       f"{bool(sp['flagv'] & 1)})")
+                ap(f"_sp = {cv}.splines.new(type={stype!r})")
                 pts = sp.get("points", [])
                 if sp.get("kind") == "BEZIER" and pts:
                     ap(f"_sp.bezier_points.add({len(pts) - 1})")
@@ -6428,26 +9816,28 @@ class BlendExporter:
                             ap(f"_sp.points[{pi}].radius = {fnum(p['radius'])}")
                         if p.get("tilt"):
                             ap(f"_sp.points[{pi}].tilt = {fnum(p['tilt'])}")
-            if info.get("idprops"):
-                ap(f"# Custom Properties der Kurve '{name}': "
-                   f"{_dict_comment(info['idprops'])}")
+                if sp["mat_nr"]:
+                    ap(f"_sp.material_index = {sp['mat_nr']}")
+                # after the points: the order is limited by their number
+                self._emit_set(ap, "_sp", sp["fields"], f"Curve '{name}'")
+            self._emit_idprops(ap, cv, info.get("idprops"))
             ap("")
 
-    # -- Lampen & Kameras (eigene Methode: auch ohne Kurven noetig) -------
+    # -- Lights and cameras (own method: also needed without curves) ----------
     def _gen_lamps_cameras(self, L):
         if not self.lamps and not self.cameras:
             return
         ap = L.append
-        ap("# --- Lampen & Kameras ---")
+        ap("# --- Lights and cameras ---")
         for li, (name, info) in enumerate(self.lamps.items()):
             lv = f"lamp_{li}"
             lt = LAMP_TYPE_MAP.get(info["type_int"], "POINT")
             ap(f"{lv} = bpy.data.lights.new(name={name!r}, type={lt!r})")
-            if info.get("energy") is not None:
-                ap(f"{lv}.energy = {fnum(info['energy'])}")
-            if info.get("color"):
-                ap(f"{lv}.color = {vec_repr(info['color'], 3)}")
-            ap(f"# Lampen-Rohwerte '{name}': {_dict_comment(info.get('props', {}))}")
+            self._emit_set(ap, lv, info["fields"], f"Light '{name}'")
+            self._emit_block(ap, lv, info)
+            if info["nodetree"].get("nodes"):
+                self._gen_node_tree(L, info["nodetree"], f"nt_l{li}", f"l{li}", lv)
+            self._emit_idprops(ap, lv, info.get("idprops"))
             ap("")
         for ci2, (name, info) in enumerate(self.cameras.items()):
             cv2 = f"camera_{ci2}"
@@ -6457,17 +9847,9 @@ class BlendExporter:
                 ct = CAMERA_TYPE_MAP.get(int(p["type"]))
                 if ct:
                     ap(f"{cv2}.type = {ct!r}")
-            if "lens" in p:
-                ap(f"{cv2}.lens = {fnum(p['lens'])}")
-            if "ortho_scale" in p:
-                ap(f"{cv2}.ortho_scale = {fnum(p['ortho_scale'])}")
-            if "clip_start" in p:
-                ap(f"{cv2}.clip_start = {fnum(p['clip_start'])}")
-            if "clip_end" in p:
-                ap(f"{cv2}.clip_end = {fnum(p['clip_end'])}")
-            if "sensor_width" in p:
-                ap(f"{cv2}.sensor_width = {fnum(p['sensor_width'])}")
-            ap(f"# Kamera-Rohwerte '{name}': {_dict_comment(p)}")
+            self._emit_set(ap, cv2, info["fields"], f"Camera '{name}'")
+            self._emit_block(ap, cv2, info)
+            self._emit_idprops(ap, cv2, info.get("idprops"))
             ap("")
 
     # -- Lattice / Meta / PointCloud / Volume / Speaker -----------------------
@@ -6475,7 +9857,7 @@ class BlendExporter:
         if not self.simple_data:
             return
         ap = L.append
-        ap("# --- Uebrige Daten (Gitter, Meta, Punkte, Volumen, Lautsprecher) ---")
+        ap("# --- Other data (lattices, metaballs, points, volumes, speakers) ---")
         counters = {}
         for (cat, name), info in self.simple_data.items():
             counters[cat] = counters.get(cat, 0) + 1
@@ -6501,63 +9883,61 @@ class BlendExporter:
                 pos = info.get("positions")
                 if pos:
                     pos_repr = py_repr(pos) if isinstance(pos, (list, tuple)) else repr(pos)
-                    ap(f"# Punktwolke '{name}': {info.get('totpoint')} Punkte "
-                       f"ueber Temp-Mesh + convert erzeugt")
+                    ap(f"# Point cloud '{name}': {info.get('totpoint')} points, "
+                       "made from a temporary mesh")
                     ap(f"{var} = bpy.data.objects.new({name!r} + '_tmp', "
                        f"bpy.data.meshes.new({name!r} + '_tmpmesh'))")
                     ap(f"bpy.context.collection.objects.link({var})")
                     ap(f"{var}.data.from_pydata({pos_repr}, [], [])")
                     ap(f"{var}.data.update()")
-                    ap(f"bpy.ops.object.select_all(action='DESELECT')")
+                    ap("bpy.ops.object.select_all(action='DESELECT')")
                     ap(f"{var}.select_set(True)")
                     ap(f"bpy.context.view_layer.objects.active = {var}")
-                    ap(f"bpy.ops.object.convert(target='POINTCLOUD')")
-                    # convert ersetzt das Objekt durch ein PointCloud-Objekt:
-                    # Datablock uebernehmen, Temp-Objekt entfernen (das
-                    # eigentliche Objekt legt die Objekt-Sektion an).
-                    ap(f"_pc_obj = bpy.context.view_layer.objects.active")
+                    ap("bpy.ops.object.convert(target='POINTCLOUD')")
+                    # convert replaces the object with a point cloud object:
+                    # keep the data-block and remove the temporary object (the
+                    # object section makes the real one).
+                    ap("_pc_obj = bpy.context.view_layer.objects.active")
                     ap(f"{var} = _pc_obj.data")
                     ap(f"{var}.name = {name!r}")
-                    ap(f"bpy.data.objects.remove(_pc_obj)")
-                    ap(f"# {name}: {info.get('totpoint')} Punkte konvertiert")
+                    ap("bpy.data.objects.remove(_pc_obj)")
                 else:
                     ap(f"{var} = bpy.data.pointclouds.new(name={name!r})")
-                    ap(f"# Punktwolke '{name}': {info.get('totpoint', 0)} Punkte "
-                       f"(Positionen nicht extrahierbar)")
+                    ap(f"# Point cloud '{name}': {info.get('totpoint', 0)} points, "
+                       "positions could not be read")
             elif cat == "VOLUME":
                 ap(f"{var} = bpy.data.volumes.new(name={name!r})")
-                ap(f"# Volumen-Rohwerte: {_dict_comment(info.get('props', {}))}")
+                ap(f"# Raw values of the volume: {_dict_comment(info.get('props', {}))}")
             elif cat == "SPEAKER":
-                ap(f"{var} = bpy.data.sounds.new(name={name!r})")
-                ap(f"# Lautsprecher-Rohwerte: {_dict_comment(info.get('props', {}))}")
+                ap(f"{var} = bpy.data.speakers.new(name={name!r})")
+                self._emit_set(ap, var, info["fields"], f"Speaker '{name}'")
             else:
-                ap(f"# Datenblock '{name}' vom Typ '{cat}' "
-                   f"(Rohwerte: {_dict_comment(info.get('props', {}))})")
-                ap(f"{var} = None  # {cat}-Datentyp wird hier nicht erzeugt")
+                ap(f"# Data '{name}' of type '{cat}' "
+                   f"(raw values: {_dict_comment(info.get('props', {}))})")
+                ap(f"{var} = None  # {cat}: not created")
             ap("")
 
-    # -- Armature-Daten (Bones kommen spaeter im Edit-Mode) ---------------------
+    # -- Armature data (bones follow later in edit mode) ----------------------
     def _gen_armatures_data(self, L):
         if not self.armatures:
             return
         ap = L.append
-        ap("# --- Armature-Daten (Bones siehe unten) ---")
+        ap("# --- Armatures (bones: see below) ---")
         for ai, (name, info) in enumerate(self.armatures.items()):
             ap(f"armdata_{ai} = bpy.data.armatures.new(name={name!r})")
             ap("")
 
-    # -- Collections erzeugen ---------------------------------------------------
+    # -- Collections ----------------------------------------------------------
     def _gen_collections_create(self, L):
         if not self.collections:
             return
         ap = L.append
         ap("# --- Collections ---")
-        self._col_vars = {}
         for ci, name in enumerate(self.collections.keys()):
             var = f"col_{ci}"
             self._col_vars[name] = var
             ap(f"{var} = bpy.data.collections.new(name={name!r})")
-        # Hierarchie
+        # Hierarchy
         child_set = set()
         for cname, cinfo in self.collections.items():
             if cname not in self._col_vars:
@@ -6566,17 +9946,26 @@ class BlendExporter:
                 if child in self._col_vars:
                     ap(f"{self._col_vars[cname]}.children.link({self._col_vars[child]})")
                     child_set.add(child)
+        in_scene = set()
+        for si, sc in enumerate(self.scenes_info):
+            for cname in sc["root"][1]:
+                if cname in self._col_vars:
+                    in_scene.add(cname)
+                    ap(f"scene_{si}.collection.children.link({self._col_vars[cname]})")
         for cname, var in self._col_vars.items():
-            if cname not in child_set:
-                ap(f"bpy.context.scene.collection.children.link({var})")
+            if cname not in child_set | in_scene:
+                # e.g. only used by collection instances
+                ap(f"{var}.use_fake_user = True")
         ap("")
 
-    # -- Objekte ------------------------------------------------------------------
+    # -- Objects --------------------------------------------------------------
     def _data_var_for(self, info):
         name = info.get("data_name")
         cls = info.get("data_class")
         if name is None:
             return "None"
+        if cls == "Image":
+            return f"bpy.data.images.get({name!r})"
         if cls == "Mesh" and name in self.meshes:
             return f"mesh_{list(self.meshes.keys()).index(name)}"
         if cls == "Curve" and name in self.curves:
@@ -6597,31 +9986,6 @@ class BlendExporter:
             if inf and inf.get("_var"):
                 return inf["_var"]
         return "None"
-
-    def _gen_gn_trees(self, L):
-        if not self.gn_trees:
-            return
-        ap = L.append
-        ap("# --- Geometry Nodes (Node-Gruppen) ---")
-        self._gn_vars = {}
-        for gi, (tname, tree) in enumerate(self.gn_trees.items()):
-            gv = f"gn_{gi}"
-            self._gn_vars[tname] = gv
-            ntv = f"nt_gn{gi}"
-            create = [
-                f"{ntv} = bpy.data.node_groups.new(name={tname!r}, type='GeometryNodeTree')",
-                f"{gv} = {ntv}",
-                f"for _n in list({ntv}.nodes): {ntv}.nodes.remove(_n)",
-            ]
-            for sock in tree.get("interface", []):
-                _io = "OUTPUT" if (sock.get("flag", 1) & 2) else "INPUT"
-                _st = sock.get("socket_type") or "NodeSocketGeometry"
-                create.append(
-                    f"try: {ntv}.interface.new_socket(name={sock['name']!r}, "
-                    f"in_out={_io!r}, socket_type={_st!r})")
-                create.append("except Exception: pass")
-            self._gen_node_tree(L, tree, gv, f"gn{gi}", create_lines=create)
-            ap("")
 
     def _gen_grease_pencils(self, L):
         if not self.gp_data:
@@ -6688,17 +10052,20 @@ class BlendExporter:
 
     def _gen_objects(self, L):
         ap = L.append
-        ap("# --- Objekte ---")
-        self._obj_vars = {}
+        ap("# --- Objects ---")
+        roots = {}
+        for si, sc in enumerate(self.scenes_info):
+            for oname in sc["root"][0]:
+                roots.setdefault(oname, []).append(si)
         _mesh_extras_done = set()
         _mesh_vgroup_sig = {}
         for oi, info in enumerate(self.objects_info):
             ov = f"obj_{oi}"
             self._obj_vars[info["name"]] = ov
-            # VG-Signatur dieses Objekts: in Blender >= 4.0 haengen
-            # Gruppen am Mesh (geteilt), in Legacy-Dateien pro Objekt.
-            # Weicht sie vom ersten Nutzer ab, bekommt dieses Objekt
-            # eine Mesh-Kopie, damit es keine fremden Gruppen erbt.
+            # Vertex groups of this object: since Blender 4.0 they belong to
+            # the mesh (shared), in older files to each object. If they differ
+            # from the first user of the mesh, this object gets a copy of the
+            # mesh, so that it does not inherit foreign groups.
             _minfo0 = self.meshes.get(info.get("data_name") or "")
             _dname0 = info.get("data_name") or ""
             _desired0 = info.get("vgroup_names")
@@ -6716,12 +10083,13 @@ class BlendExporter:
                 ap(f"{_clone_var} = {_dvar}.copy()")
             if _dname0 and _dname0 not in _mesh_vgroup_sig:
                 _mesh_vgroup_sig[_dname0] = _sig0
-            # Ein leeres Objekt fuer unbekannte Datentypen, damit der Rest laeuft
+            # An empty for unknown data types, so that the rest works
             ap(f"{ov} = bpy.data.objects.new(name={info['name']!r}, "
                f"object_data={_clone_var or _dvar})")
-            ap(f"bpy.context.scene.collection.objects.link({ov})")
+            for si in roots.get(info["name"], []):
+                ap(f"scene_{si}.collection.objects.link({ov})")
             for cname in info.get("collections", []):
-                if hasattr(self, "_col_vars") and cname in self._col_vars:
+                if cname in self._col_vars:
                     ap(f"{self._col_vars[cname]}.objects.link({ov})")
             ap(f"{ov}.location = {vec_repr(info['loc'], 3)}")
             if info["rotmode"] == 0:
@@ -6749,7 +10117,11 @@ class BlendExporter:
                 ap(f"{ov}.hide_viewport = {bool(int_val(info['hide_viewport']))}")
             if info.get("hide_render"):
                 ap(f"{ov}.hide_render = {bool(int_val(info['hide_render']))}")
-            # Vertex-Gruppen (gehoeren zum Objekt, nicht zum Mesh)
+            fields = info["fields"]
+            if info.get("data_name"):  # settings of empties
+                fields = [f for f in fields if not f[0].startswith("empty_")]
+            self._emit_set(ap, ov, fields, f"Object '{info['name']}'")
+            # Vertex groups (belong to the object, not to the mesh)
             _minfo = self.meshes.get(info.get("data_name") or "")
             _dname = info.get("data_name") or ""
             _first_mesh_use = _dname not in _mesh_extras_done
@@ -6758,7 +10130,7 @@ class BlendExporter:
                 if _clone_var is not None:
                     ap(f"{ov}.vertex_groups.clear()")
                 if _desired0:
-                    ap(f"# Vertex-Gruppen von '{info['name']}':")
+                    ap(f"# Vertex groups of '{info['name']}':")
                 for _gi, _gn in enumerate(_desired0):
                     _gname = _gn if _gn else "Gruppe" + str(_gi)
                     ap(f"{ov}.vertex_groups.new(name={_gname!r})")
@@ -6774,53 +10146,67 @@ class BlendExporter:
                         for _s0 in range(0, len(_idxs), 400):
                             ap(f"{ov}.vertex_groups[{_gname!r}].add("
                                f"{_idxs[_s0:_s0 + 400]!r}, {fnum(_w)}, 'REPLACE')")
-            # Shape Keys (gehoeren zum Objekt; Basis = aktuelle Mesh-Koordinaten)
+            # Shape keys (belong to the object; basis = current mesh
+            # coordinates)
             if (_first_mesh_use and _minfo and info.get("data_class") == "Mesh"
                     and _minfo.get("verts")
                     and len(_minfo["verts"]) == _minfo["totvert"]
                     and _minfo.get("shape_keys")):
-                ap(f"# Shape Keys von '{info['name']}':")
-                ap(f"{ov}.shape_key_add(name='Basis', from_mix=False)")
+                ap(f"# Shape keys of '{info['name']}':")
+                ap(f"{ov}.shape_key_add(name={_minfo['shape_keys'][0]['basis']!r}, from_mix=False)")
                 for _sk in _minfo["shape_keys"]:
                     ap(f"_kb = {ov}.shape_key_add("
                        f"name={_sk['name']!r}, from_mix=False)")
                     for _idx, _co in _sk["points"]:
                         ap(f"_kb.data[{_idx}].co = {vec_repr(_co, 3)}")
-                    if _sk.get("value") is not None:
-                        ap(f"_kb.value = {fnum(_sk['value'])}")
                     if (_sk.get("slider_min") is not None
                             and _sk.get("slider_max") is not None
                             and (_sk["slider_min"], _sk["slider_max"]) != (0.0, 1.0)):
                         ap(f"_kb.slider_min = {fnum(_sk['slider_min'])}")
                         ap(f"_kb.slider_max = {fnum(_sk['slider_max'])}")
-            # Objekt-Material-Slots (falls abweichend vom Mesh)
-            _mobj = [s for s in info.get("materials_obj", []) if s]
-            if _mobj:
-                ap(f"# Material-Slots auf Objekt '{info['name']}' verlinkt "
-                   f"(OBJECT-Link): {_dict_comment({'slots': info['materials_obj']})}")
-            # Custom Properties
-            for pk, pv in (info.get("idprops") or {}).items():
-                if pv is not None:
-                    ap(f"{ov}[{pk!r}] = {py_repr(pv)}")
+                    if _sk.get("value") is not None:
+                        ap(f"_kb.value = {fnum(_sk['value'])}")
+                    if _sk["mute"]:
+                        ap("_kb.mute = True")
+                    if _sk["vgroup"]:
+                        ap(f"_kb.vertex_group = {_sk['vgroup']!r}")
+                    if _sk["relative"]:
+                        ap(f"_kb.relative_key = {ov}.data.shape_keys"
+                           f".key_blocks.get({_sk['relative']!r})")
+            # Material slots of the object (if different from the mesh)
+            for _si, _mn in info.get("material_links", []):
+                ap(f"if len({ov}.material_slots) > {_si}:")
+                ap(f"    {ov}.material_slots[{_si}].link = 'OBJECT'")
+                ap(f"    {ov}.material_slots[{_si}].material = "
+                   + (f"bpy.data.materials.get({_mn!r})" if _mn else "None"))
+            self._emit_idprops(ap, ov, info.get("idprops"))
             ap("")
-        # Parenting danach (alle Eltern existieren jetzt)
+        # Parenting last (all parents exist now)
         ap("# --- Parenting ---")
         for info in self.objects_info:
             if info.get("parent_name") and info["parent_name"] in self._obj_vars:
                 ov = self._obj_vars[info["name"]]
                 ap(f"{ov}.parent = {self._obj_vars[info['parent_name']]}")
+                ptype = info.get("parent_type")
+                if ptype == 4:
+                    ap(f"_set({ov}, {{'parent_type': ['ARMATURE', 'LATTICE']}})")
+                elif ptype in (5, 6):
+                    ap(f"{ov}.parent_type = "
+                       + ("'VERTEX'" if ptype == 5 else "'VERTEX_3'"))
+                    ap(f"{ov}.parent_vertices = {info['parent_vertices']!r}")
+                elif ptype == 7:
+                    ap(f"{ov}.parent_type = 'BONE'")
+                    ap(f"{ov}.parent_bone = {info['parent_bone']!r}")
                 pinv = info.get("parentinv") or ()
                 if len(pinv) == 16 and not all(
                         abs(pinv[i * 4 + j] - (1.0 if i == j else 0.0)) < 1e-9
                         for i in range(4) for j in range(4)):
-                    rows = [vec_repr(pinv[i * 4:(i + 1) * 4], 4) for i in range(4)]
-                    ap("from mathutils import Matrix as _Matrix")
-                    ap(f"{ov}.matrix_parent_inverse = _Matrix(({', '.join(rows)}))")
+                    self._emit_matrix(ap, f"{ov}.matrix_parent_inverse", pinv)
         ap("")
 
-    # -- Armature-Bones ---------------------------------------------------------
+    # -- Armature bones -------------------------------------------------------
     def _gen_armature_bones(self, L):
-        # Finde Objekt-Variablen fuer Armaturen
+        # Find the object variables of the armatures
         targets = []
         for info in self.objects_info:
             if info.get("data_class") in ("bArmature", "Armature") \
@@ -6829,14 +10215,13 @@ class BlendExporter:
         if not targets:
             return
         ap = L.append
-        ap("# --- Armature-Bones ---")
+        ap("# --- Bones ---")
         for info in targets:
             ov = self._obj_vars.get(info["name"])
             arm = self.armatures[info["data_name"]]
             if not ov or not arm.get("bones"):
                 continue
-            ap(f"bpy.context.view_layer.objects.active = {ov}")
-            ap(f"{ov}.select_set(True)")
+            ap(f"_state = _begin({ov})")
             ap("bpy.ops.object.mode_set(mode='EDIT')")
             ap(f"_arm = {ov}.data")
             for bi, bone in enumerate(arm["bones"]):
@@ -6845,6 +10230,8 @@ class BlendExporter:
                 ap(f"_eb.tail = {vec_repr(bone['tail'], 3)}")
                 if bone.get("roll"):
                     ap(f"_eb.roll = {fnum(bone['roll'])}")
+                elif bone.get("z_axis"):
+                    ap(f"_eb.align_roll({vec_repr(bone['z_axis'], 3)})")
                 if bone.get("parent"):
                     ap(f"_eb.parent = _arm.edit_bones[{bone['parent']!r}]")
                     if bone.get("flag", 0) & 16:
@@ -6887,161 +10274,18 @@ class BlendExporter:
                     ap(f"try: {_pbv}.custom_shape = {self._obj_vars[_csh]}")
                     ap("except Exception: pass")
                 for _con in _pd.get("constraints") or []:
-                    if not _con.get("bpy_type"):
-                        ap(f"# Knochen-Constraint '{_con['name']}' ({_con['class']}) Rohwerte: {_dict_comment(_con.get('props', {}))} Refs: {_dict_comment(_con.get('refs', {}))}")
-                        continue
-                    _cv = f"{ov}_bcon"
-                    ap(f"{_cv} = None")
-                    ap("try:")
-                    ap(f"    {_cv} = {_pbv}.constraints.new(type={_con['bpy_type']!r})")
-                    ap(f"    {_cv}.name = {_con['name']!r}")
-                    ap("except Exception: pass")
-                    ap(f"if {_cv}:")
-                    _ind = "    "
-                    _p = _con.get("props", {}) or {}
-                    _refs = _con.get("refs", {}) or {}
-                    if _con.get("enforce") is not None:
-                        ap(f"{_ind}{_cv}.influence = {fnum(_con['enforce'])}")
-                    _bt = _con["bpy_type"]
-                    if _bt in ("LIMIT_LOCATION", "LIMIT_SCALE"):
-                        for _axl in ("x", "y", "z"):
-                            if _p.get("min" + _axl) is not None:
-                                ap(f"{_ind}{_cv}.min_{_axl} = {fnum(_p['min' + _axl])}")
-                            if _p.get("max" + _axl) is not None:
-                                ap(f"{_ind}{_cv}.max_{_axl} = {fnum(_p['max' + _axl])}")
-                        _fl = int_val(_p.get("flag"))
-                        for _axl, _bmn, _bmx in (("x", 1, 2), ("y", 4, 8), ("z", 16, 32)):
-                            ap(f"{_ind}{_cv}.use_min_{_axl} = {bool(_fl & _bmn)}")
-                            ap(f"{_ind}{_cv}.use_max_{_axl} = {bool(_fl & _bmx)}")
-                    elif _bt == "LIMIT_ROTATION":
-                        for _axl in ("x", "y", "z"):
-                            if _p.get("min" + _axl) is not None:
-                                ap(f"{_ind}{_cv}.min_{_axl} = {fnum(_p['min' + _axl])}")
-                            if _p.get("max" + _axl) is not None:
-                                ap(f"{_ind}{_cv}.max_{_axl} = {fnum(_p['max' + _axl])}")
-                        _fl = int_val(_p.get("flag"))
-                        for _axl, _bit in (("x", 1), ("y", 2), ("z", 4)):
-                            ap(f"{_ind}{_cv}.use_limit_{_axl} = {bool(_fl & _bit)}")
-                    elif _bt in ("TRACK_TO", "DAMPED_TRACK", "LOCKED_TRACK"):
-                        _ax = _con.get("axes") or {}
-                        _tmap = ["TRACK_X", "TRACK_Y", "TRACK_Z",
-                                 "TRACK_NEGATIVE_X", "TRACK_NEGATIVE_Y",
-                                 "TRACK_NEGATIVE_Z"]
-                        _umap = ["UP_X", "UP_Y", "UP_Z"]
-                        _lmap = ["LOCK_X", "LOCK_Y", "LOCK_Z"]
-                        if (_ax.get("track_axis") is not None
-                                and 0 <= _ax["track_axis"] < 6):
-                            ap(f"{_ind}{_cv}.track_axis = {_tmap[_ax['track_axis']]!r}")
-                        if (_ax.get("up_axis") is not None
-                                and 0 <= _ax["up_axis"] < 3):
-                            ap(f"{_ind}{_cv}.up_axis = {_umap[_ax['up_axis']]!r}")
-                        if (_ax.get("lock_axis") is not None
-                                and 0 <= _ax["lock_axis"] < 3):
-                            ap(f"{_ind}{_cv}.lock_axis = {_lmap[_ax['lock_axis']]!r}")
-                    elif _bt in ("COPY_LOCATION", "COPY_ROTATION", "COPY_SCALE"):
-                        _cfl = int_val(_p.get("flag"), 7)
-                        for _axl, _bit in (("x", 1), ("y", 2), ("z", 4)):
-                            ap(f"{_ind}{_cv}.use_{_axl} = {bool(_cfl & _bit)}")
-                        if _bt == "COPY_SCALE" and _p.get("power") is not None:
-                            ap(f"{_ind}{_cv}.power = {fnum(_p['power'])}")
-                    elif _bt == "IK":
-                        if _p.get("rootbone") is not None:
-                            ap(f"{_ind}{_cv}.chain_count = {int_val(_p['rootbone'])}")
-                        if _p.get("poleangle") is not None:
-                            ap(f"{_ind}{_cv}.pole_angle = {fnum(_p['poleangle'])}")
-                        if _p.get("iterations") is not None:
-                            ap(f"{_ind}if hasattr({_cv}, 'iterations'): {_cv}.iterations = {int_val(_p['iterations'])}")
-                        _ifl = int_val(_p.get("flag"))
-                        ap(f"{_ind}if hasattr({_cv}, 'use_stretch'): {_cv}.use_stretch = {bool(_ifl & 1)}")
-                    elif _bt == "CHILD_OF":
-                        _flat = []
-                        def _fin(_x):
-                            if isinstance(_x, (list, tuple)):
-                                for _y in _x:
-                                    _fin(_y)
-                            else:
-                                _flat.append(_x)
-                        _fin(_p.get("inverse_matrix") or ())
-                        if len(_flat) == 16:
-                            _rows = [vec_repr(tuple(_flat[_i * 4:(_i + 1) * 4]), 4) for _i in range(4)]
-                            ap(f"{_ind}from mathutils import Matrix as _Matrix")
-                            ap(f"{_ind}{_cv}.inverse_matrix = _Matrix(({', '.join(_rows)}))")
-                    elif _bt == "FLOOR":
-                        if _p.get("offset") is not None:
-                            ap(f"{_ind}{_cv}.offset = {fnum(_p['offset'])}")
-                    elif _bt == "SHRINKWRAP":
-                        _sd = _p.get("distance", _p.get("dist"))
-                        if _sd is not None:
-                            ap(f"{_ind}if hasattr({_cv}, 'distance'): {_cv}.distance = {fnum(_sd)}")
-                    elif _bt in ("TRANSFORM", "ARMATURE", "ACTION"):
-                        ap(f"{_ind}# (Details dieses Constraint-Typs werden nicht uebernommen)")
-                    _tref = _refs.get("target") or _refs.get("tar")
-                    if _tref and _tref in self._obj_vars:
-                        ap(f"{_ind}{_cv}.target = {self._obj_vars[_tref]}")
-                        _sub = _p.get("subtarget")
-                        if isinstance(_sub, str) and _sub:
-                            ap(f"{_ind}{_cv}.subtarget = {_sub!r}")
-                    _pref = _refs.get("poletar") or _refs.get("pole_target")
-                    if _pref and _pref in self._obj_vars:
-                        ap(f"{_ind}if hasattr({_cv}, 'pole_target'): {_cv}.pole_target = {self._obj_vars[_pref]}")
-            ap(f"{ov}.select_set(False)")
+                    self._emit_constraint(ap, _pbv, f"{ov}_bcon", _con)
+            ap(f"_end({ov}, _state)")
             ap("")
 
-    # -- Modifier & Constraints ----------------------------------------------------
-    # Bekannte 1:1-Feld->Attribut-Mappings (Rest als Kommentar)
-    MOD_MAP = {
-        "BevelModifierData": {"value": "width", "res": "segments",
-                              "profile": "profile", "bevel_angle": "angle"},
-        "SubsurfModifierData": {"levels": "levels", "renderLevels": "render_levels"},
-        "DecimateModifierData": {"ratio": "ratio", "decimate_type": None},
-        "ArrayModifierData": {"count": "count"},
-        "SolidifyModifierData": {"offset": "thickness", "offset_fac": "offset"},
-        "MirrorModifierData": {},
-        "BooleanModifierData": {},
-        "ScrewModifierData": {"angle": "angle", "steps": "steps",
-                              "render_steps": "render_steps",
-                              "screw_offset": "screw_offset"},
-        "SimpleDeformModifierData": {"angle": "angle", "factor": "factor"},
-        "CastModifierData": {"factor": "factor", "radius": "radius"},
-        "SmoothModifierData": {"factor": "factor", "iterations": "iterations"},
-        "CorrectiveSmoothModifierData": {"factor": "factor", "iterations": "iterations"},
-        "WeightedNormalModifierData": {"weight": "weight", "keep_sharp": "keep_sharp"},
-        "WireframeModifierData": {"thickness": "thickness", "offset": "offset",
-                                  "use_replace": "use_replace"},
-        "EdgeSplitModifierData": {"split_angle": "split_angle"},
-        "ShrinkwrapModifierData": {"distance": "distance"},
-        "MultiresModifierData": {"levels": "levels", "render_levels": "render_levels"},
-        "MultiResModifierData": {"levels": "levels", "render_levels": "render_levels"},
-        "OceanModifierData": {},
-        "ParticleSystemModifierData": {},
-        "UVWarpModifierData": {},
-        "HookModifierData": {},
-        "LatticeModifierData": {},
-        "CurveModifierData": {},
-        "ExplodeModifierData": {},
-        "SmokeModifierData": {},
-        "SoftBodyModifierData": {},
-        "SoftbodyModifierData": {},
-        "FluidsimModifierData": {},
-        "SurfaceModifierData": {},
-        "ClothModifierData": {},
-        "CollisionModifierData": {},
-        "DynamicPaintModifierData": {},
-        "MaskModifierData": {},
-        "BuildModifierData": {},
-        "MeshSequenceCacheModifierData": {},
-        "NurbsPathModifierData": {},
-        "GreasePencilModifierData": {},
-    }
-
-
+    # -- Modifiers and constraints --------------------------------------------
     def _gen_rigid_bodies(self, L):
         _rw = getattr(self, "rigid_world", None)
         _robjs = [i for i in self.objects_info if i.get("rigid")]
         if _rw is None and not _robjs:
             return
         ap = L.append
-        ap("# --- Rigid-Body-Physik ---")
+        ap("# --- Rigid bodies ---")
 
         def _rbw_expr():
             return ("getattr(bpy.context.scene, 'rigidbody_world', None) "
@@ -7083,12 +10327,12 @@ class BlendExporter:
                     continue
                 _r = info["rigid"] or {}
                 _typ = "PASSIVE" if int_val(_r.get("type")) == 1 else "ACTIVE"
-                ap(f"bpy.context.view_layer.objects.active = {ov}")
-                ap(f"{ov}.select_set(True)")
+                ap(f"_state = _begin({ov})")
                 ap("try:")
                 ap(f"    bpy.ops.rigidbody.object_add(type={_typ!r})")
-                ap("except Exception: pass")
-                ap(f"{ov}.select_set(False)")
+                ap("except Exception as _e:")
+                ap(f"    print('Not created: rigid body', {info['name']!r}, _e)")
+                ap(f"_end({ov}, _state)")
                 ap(f"_rb = {ov}.rigid_body")
                 ap("if _rb:")
                 _fl = int_val(_r.get("flag"))
@@ -7109,155 +10353,78 @@ class BlendExporter:
                         ap(f"    if hasattr(_rb, {_ra!r}): _rb.{_ra} = {fnum(_sv)}")
         ap("")
 
+    def _emit_constraint(self, ap, owner, var, con):
+        what = f"Constraint '{con['name']}'"
+        if not con.get("bpy_type"):
+            self.warn(f"{what} ({con['class']}) is not exported.")
+            return
+        ap(f"{var} = _new({owner}.constraints, {con['bpy_type']!r})")
+        self._emit_set(ap, var, [("name", con["name"])] + con["fields"], what)
+        if con["bpy_type"] == "CHILD_OF" and con.get("inverse_matrix"):
+            self._emit_matrix(ap, f"{var}.inverse_matrix", con["inverse_matrix"])
+        if con["bpy_type"] == "ARMATURE":
+            self.warn(f"{what}: the bone targets are not exported.")
+
+    @staticmethod
+    def _emit_matrix(ap, target, flat):
+        """`flat` is column-major, as stored in the file."""
+        rows = ", ".join(vec_repr(flat[i::4]) for i in range(4))
+        ap(f"{target} = Matrix(({rows}))")
+
+    def _emit_gn_inputs(self, ap, mv, mod):
+        """Geometry Nodes modifier inputs, by position in the interface."""
+        tree = self.node_groups.get((mod.get("refs") or {}).get("node_group"))
+        if not tree:
+            return
+        ids = [s["identifier"] for s in tree.get("interface", [])
+               if s.get("flag", 1) & 1]
+        now, later = [], []
+        for key, v in (mod.get("inputs") or {}).items():
+            for i, ident in enumerate(ids):
+                suffix = key[len(ident):]
+                if ident and key.startswith(ident) and suffix in (
+                        "", "_use_attribute", "_attribute_name"):
+                    if isinstance(v, DataRef):
+                        code, ready = self._ref_code(v)
+                        if code:
+                            (now if ready else later).append(((i, suffix), code))
+                    elif suffix == "_use_attribute":
+                        now.append(((i, suffix), repr(bool(v))))
+                    elif v is not None:
+                        now.append(((i, suffix), prop_repr(v)))
+        for items, out in ((now, ap), (later, self._late.append)):
+            if items:
+                for line in self._call_lines(f"_gn_inputs({mv}, ", items):
+                    out(line)
+
     def _gen_modifiers_constraints(self, L):
         ap = L.append
         has = any(i.get("modifiers") or i.get("constraints")
                   for i in self.objects_info)
         if not has:
             return
-        ap("# --- Modifier & Constraints ---")
+        ap("# --- Modifiers and constraints ---")
         for info in self.objects_info:
             ov = self._obj_vars.get(info["name"])
             if not ov:
                 continue
             for mod in info.get("modifiers", []):
                 if mod["bpy_type"] in MODIFIER_SKIP_TYPES:
-                    ap(f"# Modifier '{mod['name']}' ({mod['bpy_type']}) wird von "
-                       f"modernen Blender-Versionen nicht mehr unterstuetzt - "
-                       f"uebersprungen")
+                    ap(f"# Modifier '{mod['name']}' ({mod['bpy_type']}): "
+                       "removed in newer versions of Blender, left out")
                     continue
                 mv = f"{ov}_mod"
-                ap(f"{mv} = {ov}.modifiers.new(name={mod['name']!r}, "
-                   f"type={mod['bpy_type']!r})")
-                mapping = self.MOD_MAP.get(mod["class"], {})
-                used = set()
-                for field, attr in mapping.items():
-                    if attr and field in mod["props"]:
-                        v = mod["props"][field]
-                        if isinstance(v, float):
-                            ap(f"if hasattr({mv}, {attr!r}): {mv}.{attr} = {fnum(v)}")
-                        elif isinstance(v, int):
-                            ap(f"if hasattr({mv}, {attr!r}): {mv}.{attr} = {v}")
-                        elif isinstance(v, tuple):
-                            ap(f"if hasattr({mv}, {attr!r}): {mv}.{attr} = {vec_repr(v)}")
-                        used.add(field)
-                # Spezialfaelle
-                if mod["class"] == "BooleanModifierData":
-                    op = mod["props"].get("operation")
-                    opmap = {0: "DIFFERENCE", 1: "UNION", 2: "INTERSECT"}
-                    if op in opmap:
-                        ap(f"{mv}.operation = {opmap[op]!r}")
-                        used.add("operation")
-                    if "object" in mod.get("refs", {}):
-                        ref = mod["refs"]["object"]
-                        if ref in self._obj_vars:
-                            ap(f"{mv}.object = {self._obj_vars[ref]}")
-                if mod["class"] == "MirrorModifierData":
-                    if "mirror_object" in mod.get("refs", {}):
-                        ref = mod["refs"]["mirror_object"]
-                        if ref in self._obj_vars:
-                            ap(f"{mv}.mirror_object = {self._obj_vars[ref]}")
-                    _mf = int_val(mod["props"].get("flag"))
-                    _ax = (bool(_mf & 8), bool(_mf & 16), bool(_mf & 32))
-                    if _ax != (True, False, False):
-                        ap(f"{mv}.use_axis = {_ax!r}")
-                    _bx = (bool(_mf & 256), bool(_mf & 512), bool(_mf & 1024))
-                    if any(_bx):
-                        ap(f"{mv}.use_bisect_axis = {_bx!r}")
-                    _fx = (bool(_mf & 2048), bool(_mf & 4096), bool(_mf & 8192))
-                    if any(_fx):
-                        ap(f"{mv}.use_bisect_flip_axis = {_fx!r}")
-                    if _mf & 1:
-                        ap(f"{mv}.use_clip = True")
-                    if not (_mf & 64):
-                        ap(f"{mv}.use_mirror_vertex_groups = False")
-                    if _mf & 128:
-                        ap(f"{mv}.use_mirror_merge = False")
-                    if _mf & 6:
-                        ap(f"# Mirror-Flag: unbekannte Bits ({_mf & 6}) nicht uebernommen")
-                    used.add("flag")
-                    used.add("axis")
-                    _mtv = mod["props"].get("tolerance")
-                    if _mtv is not None and abs(float(_mtv) - 0.001) > 1e-9:
-                        ap(f"{mv}.merge_threshold = {fnum(float(_mtv))}")
-                        used.add("tolerance")
-                    _btv = mod["props"].get("bisect_threshold")
-                    if _btv is not None and abs(float(_btv) - 0.001) > 1e-9:
-                        ap(f"{mv}.bisect_threshold = {fnum(float(_btv))}")
-                        used.add("bisect_threshold")
-                if mod["class"] == "CastModifierData":
-                    ct = mod["props"].get("cast_type")
-                    cmap = {0: "SPHERE", 1: "CYLINDER", 2: "CUBOID"}
-                    if ct in cmap:
-                        ap(f"{mv}.cast_type = {cmap[ct]!r}")
-                        used.add("cast_type")
-                if mod["class"] == "SimpleDeformModifierData":
-                    dm = mod["props"].get("deform_method")
-                    dmap = {0: "BEND", 1: "TWIST", 2: "TAPER", 3: "STRETCH", 4: "LATTICE"}
-                    if dm in dmap:
-                        ap(f"{mv}.deform_method = {dmap[dm]!r}")
-                        used.add("deform_method")
+                what = f"Modifier '{mod['name']}'"
+                ap(f"{mv} = _new({ov}.modifiers, {mod['name']!r}, "
+                   f"{mod['bpy_type']!r})")
+                fields = list(mod["fields"])
                 if mod["class"] == "NodesModifierData":
-                    _ng = mod.get("refs", {}).get("node_group")
-                    _gv = getattr(self, "_gn_vars", {}).get(_ng or "")
-                    if _gv:
-                        ap(f"{mv}.node_group = {_gv}")
-                _ref_attrs = {
-                    "ArmatureModifierData": (("object", "object"),),
-                    "ArrayModifierData": (("object", "object"),
-                                          ("offset_ob", "offset_object"),
-                                          ("offset_object", "offset_object"),
-                                          ("start_cap", "start_cap"),
-                                          ("end_cap", "end_cap"),
-                                          ("curve_ob", "curve")),
-                    "CurveModifierData": (("object", "object"),),
-                    "LatticeModifierData": (("object", "object"),),
-                    "HookModifierData": (("object", "object"),),
-                    "ShrinkwrapModifierData": (("target", "target"),),
-                    "UVWarpModifierData": (("object", "object"),),
-                }
-                for _rf, _at in _ref_attrs.get(mod["class"], ()):
-                    if _rf in mod.get("refs", {}):
-                        _tgt = mod["refs"][_rf]
-                        if _tgt in self._obj_vars:
-                            ap(f"if hasattr({mv}, {_at!r}): "
-                               f"{mv}.{_at} = {self._obj_vars[_tgt]}")
-                if mod["class"] == "ArrayModifierData":
-                    # Blender >= 5.0 DNA: scale=relativ, offset=konstant,
-                    # offset_type-Bits 1=konstant, 2=relativ, 4=Objekt.
-                    # Blender <= 4.x DNA: offset_u=relativ, offset_v=konstant.
-                    _pr = mod["props"]
-                    _rel = _const = None
-                    _bc = _br = _bo = False
-                    if "scale" in _pr or "offset_type" in _pr:
-                        _rel = _pr.get("scale")
-                        _const = _pr.get("offset")
-                        _ot = int_val(_pr.get("offset_type"))
-                        _bc, _br, _bo = bool(_ot & 1), bool(_ot & 2), bool(_ot & 4)
-                    elif "offset_u" in _pr or "offset_v" in _pr:
-                        _rel = _pr.get("offset_u")
-                        _const = _pr.get("offset_v")
-                        _fl = int_val(_pr.get("flag"))
-                        _bc, _br, _bo = bool(_fl & 2), bool(_fl & 1), bool(_fl & 4)
-                    if isinstance(_rel, tuple) and _rel != (1.0, 0.0, 0.0):
-                        ap(f"if hasattr({mv}, 'relative_offset_displace'): {mv}.relative_offset_displace = {vec_repr(_rel, 3)}")
-                    if isinstance(_const, tuple) and _const != (0.0, 0.0, 0.0):
-                        ap(f"if hasattr({mv}, 'constant_offset_displace'): {mv}.constant_offset_displace = {vec_repr(_const, 3)}")
-                    if _bc:
-                        ap(f"if hasattr({mv}, 'use_constant_offset'): {mv}.use_constant_offset = True")
-                    if _bo:
-                        ap(f"if hasattr({mv}, 'use_object_offset'): {mv}.use_object_offset = True")
-                    if _br:
-                        ap(f"if hasattr({mv}, 'use_relative_offset'): {mv}.use_relative_offset = True")
-                    _ft = int_val(_pr.get("fit_type"))
-                    if _ft == 1:
-                        ap(f"if hasattr({mv}, 'fit_type'): {mv}.fit_type = 'FIT_LENGTH'")
-                        if isinstance(_pr.get("length"), (int, float)):
-                            ap(f"if hasattr({mv}, 'fit_length'): {mv}.fit_length = {fnum(float(_pr['length']))}")
-                    elif _ft == 2:
-                        ap(f"if hasattr({mv}, 'fit_type'): {mv}.fit_type = 'FIT_CURVE'")
-
-                # Physik-Einstellungen aus den Settings-Structs
+                    group = (mod.get("refs") or {}).get("node_group")
+                    if group:
+                        fields.append(("node_group", DataRef("NodeTree", group)))
+                self._emit_set(ap, mv, fields, what)
+                self._emit_gn_inputs(ap, mv, mod)
+                # Physics settings from the settings structs
                 _set = mod.get("settings") or {}
                 if _set and mod["class"] == "ClothModifierData":
                     _cmap = (
@@ -7348,82 +10515,116 @@ class BlendExporter:
                     if _rt:
                         ap(f"    if hasattr(_pss, 'render_type'): _pss.render_type = {_rt!r}")
                     ap("except Exception: pass")
-                rest = {k: v for k, v in mod["props"].items() if k not in used}
-                if rest:
-                    ap(f"# Modifier '{mod['name']}' ({mod['class']}) Rohwerte: "
-                       f"{_dict_comment(rest)}"
-                       f"{' Refs: ' + _dict_comment(mod['refs']) if mod.get('refs') else ''}")
+                if ("MOD/" + mod["bpy_type"]) not in FIELD_MAPS and \
+                        mod["class"] != "NodesModifierData":
+                    # settings not known: raw values as a hint
+                    ap(f"# {what} ({mod['class']}) raw values: "
+                       f"{_dict_comment(mod['props'])}")
             for con in info.get("constraints", []):
-                if not con.get("bpy_type"):
-                    ap(f"# Constraint '{con['name']}' ({con['class']}) "
-                       f"Rohwerte: {_dict_comment(con.get('props', {}))} "
-                       f"Refs: {_dict_comment(con.get('refs', {}))}")
-                    continue
-                cv = f"{ov}_con"
-                ap(f"{cv} = {ov}.constraints.new(type={con['bpy_type']!r})")
-                ap(f"{cv}.name = {con['name']!r}")
-                if con.get("enforce") is not None:
-                    ap(f"{cv}.influence = {fnum(con['enforce'])}")
-                p = con.get("props", {})
-                refs = con.get("refs", {})
-                if con["bpy_type"] == "LIMIT_LOCATION":
-                    ap(f"{cv}.min_x = {fnum(p.get('xmin', 0))}")
-                    ap(f"{cv}.max_x = {fnum(p.get('xmax', 0))}")
-                    ap(f"{cv}.min_y = {fnum(p.get('ymin', 0))}")
-                    ap(f"{cv}.max_y = {fnum(p.get('ymax', 0))}")
-                    ap(f"{cv}.min_z = {fnum(p.get('zmin', 0))}")
-                    ap(f"{cv}.max_z = {fnum(p.get('zmax', 0))}")
-                    fl = int(p.get("flag", 0))
-                    ap(f"{cv}.use_min_x = {bool(fl & 1)}")
-                    ap(f"{cv}.use_max_x = {bool(fl & 2)}")
-                    ap(f"{cv}.use_min_y = {bool(fl & 4)}")
-                    ap(f"{cv}.use_max_y = {bool(fl & 8)}")
-                    ap(f"{cv}.use_min_z = {bool(fl & 16)}")
-                    ap(f"{cv}.use_max_z = {bool(fl & 32)}")
-                elif con["bpy_type"] == "LIMIT_ROTATION":
-                    ap(f"# Limit-Rotation Rohwerte: {_dict_comment(p)}")
-                elif con["bpy_type"] in ("TRACK_TO", "DAMPED_TRACK",
-                                         "LOCKED_TRACK"):
-                    _ax = con.get("axes") or {}
-                    _tmap = ["TRACK_X", "TRACK_Y", "TRACK_Z",
-                             "TRACK_NEGATIVE_X", "TRACK_NEGATIVE_Y",
-                             "TRACK_NEGATIVE_Z"]
-                    _umap = ["UP_X", "UP_Y", "UP_Z"]
-                    _lmap = ["LOCK_X", "LOCK_Y", "LOCK_Z"]
-                    if (_ax.get("track_axis") is not None
-                            and 0 <= _ax["track_axis"] < 6):
-                        ap(f"{cv}.track_axis = {_tmap[_ax['track_axis']]!r}")
-                    if (_ax.get("up_axis") is not None
-                            and 0 <= _ax["up_axis"] < 3):
-                        ap(f"{cv}.up_axis = {_umap[_ax['up_axis']]!r}")
-                    if (_ax.get("lock_axis") is not None
-                            and 0 <= _ax["lock_axis"] < 3):
-                        ap(f"{cv}.lock_axis = {_lmap[_ax['lock_axis']]!r}")
-                elif con["bpy_type"] in ("COPY_LOCATION", "COPY_ROTATION", "COPY_SCALE"):
-                    _cfl = int(p.get("flag", 7))
-                    for _axl, _bit in (("x", 1), ("y", 2), ("z", 4)):
-                        ap(f"{cv}.use_{_axl} = {bool(_cfl & _bit)}")
-                    if con["bpy_type"] == "COPY_SCALE" and p.get("power") is not None:
-                        ap(f"{cv}.power = {fnum(p['power'])}")
-                else:
-                    ap(f"# Constraint '{con['name']}' Rohwerte: {_dict_comment(p)}")
-                _tref = refs.get("target") or refs.get("tar")
-                if _tref and _tref in self._obj_vars:
-                    ap(f"{cv}.target = {self._obj_vars[_tref]}")
-                    _sub = p.get("subtarget")
-                    if _sub:
-                        ap(f"{cv}.subtarget = {_sub!r}")
-                if refs and con["bpy_type"] != "LIMIT_LOCATION" and not _tref:
-                    ap(f"# Constraint-Refs '{con['name']}': {_dict_comment(refs)}")
+                self._emit_constraint(ap, ov, f"{ov}_con", con)
             ap("")
 
-    # -- Animation (Keyframes pro Wert) & Driver ------------------------------------
+    # -- Animation (keyframes per value) and drivers --------------------------
+    def _emit_action(self, ap, owner, name, action, slot=None):
+        """Create an action for `owner` with all its F-Curves."""
+        curves = action["fcurves"]
+        if slot and any(fc.get("slot") == slot for fc in curves):
+            # one action can animate several data-blocks (Blender 4.4+)
+            curves = [fc for fc in curves if fc.get("slot") == slot]
+        if not slot and any(fc.get("slot") for fc in curves):
+            # no slot chosen: the action has no effect on this owner
+            ap(f"# {owner}: Action '{name}' without a slot, not assigned")
+            return
+        done = self._actions_done.get(name)
+        if done:
+            av, users = done
+            ap(f"_use_action({owner}, {av}{', ' + users[slot] if slot in users else ''})")
+            if slot in users:
+                return
+        else:
+            av, users = f"action_{len(self._actions_done)}", {}
+            self._actions_done[name] = av, users
+            ap(f"{av} = bpy.data.actions.new(name={name!r})")
+            ap(f"_use_action({owner}, {av})")
+        users[slot] = owner
+        for fc in curves:
+            if not fc["keys"]:
+                continue
+            path, idx = fc["rna_path"], fc["array_index"]
+            if fc.get("other_modifiers"):
+                self.warn(f"Action '{name}', {path}[{idx}]: only Cycles "
+                          "modifiers of F-Curves are exported.")
+            ap(f"_keys({owner}, {av}, {path!r}, {idx}, [")
+            for k in fc["keys"]:
+                left, right = k.get("hl"), k.get("hr")
+                ap(f"    ({fnum(k['frame'])}, {fnum(k['value'])}, "
+                   f"{INTERP_MAP.get(k.get('ipo'), 'BEZIER')!r}, "
+                   f"{EASING_MAP.get(k.get('easing'), 'AUTO')!r}, "
+                   f"{vec_repr(left, 2) if left else None}, "
+                   f"{vec_repr(right, 2) if right else None}, "
+                   f"{HANDLE_MAP.get(k.get('h1'), 'FREE')!r}, "
+                   f"{HANDLE_MAP.get(k.get('h2'), 'FREE')!r}),")
+            tail = ", True" if fc.get("linear_extend") else ""
+            if fc.get("cycles"):
+                tail += f", cycles={fc['cycles']!r}"
+            ap("]" + tail + ")")
+
+    def _emit_driver(self, ap, owner, drv, path=None):
+        id_types = {"OB": "OBJECT", "MA": "MATERIAL", "SC": "SCENE",
+                    "ME": "MESH", "AR": "ARMATURE", "LA": "LIGHT",
+                    "CA": "CAMERA", "WO": "WORLD", "CU": "CURVE",
+                    "KE": "KEY", "NT": "NODETREE"}
+        path = drv["rna_path"] if path is None else path
+        variables = []
+        for var in drv.get("variables", []):
+            kind = DRIVER_VAR_TYPE_MAP.get(var["type_int"], "SINGLE_PROP")
+            targets = []
+            for t in var.get("targets", []):
+                props = []
+                code = int_val(t.get("idtype_int"))
+                id_type = id_types.get(chr(code & 255) + chr(code >> 8 & 255))
+                if kind == "SINGLE_PROP" and id_type and id_type != "OBJECT":
+                    props.append(("id_type", repr(id_type)))
+                ref = t.get("id")
+                if ref is not None:
+                    ref_code, _ready = self._ref_code(ref)
+                    if ref_code is None:
+                        self.warn(f"Driver {path}: target {ref.cls} "
+                                  f"'{ref.name}' is not exported.")
+                    else:
+                        props.append(("id", ref_code))
+                if t.get("data_path"):
+                    props.append(("data_path", repr(t["data_path"])))
+                if t.get("pchan_name"):
+                    props.append(("bone_target", repr(t["pchan_name"])))
+                if kind == "TRANSFORMS":
+                    chan = int_val(t.get("transChan"))
+                    if 0 <= chan < len(DRIVER_CHANNEL_MAP):
+                        props.append(("transform_type",
+                                      repr(DRIVER_CHANNEL_MAP[chan])))
+                    mode = int_val(t.get("rotation_mode"))
+                    if 0 < mode < len(DRIVER_ROTATION_MAP):
+                        props.append(("rotation_mode",
+                                      repr(DRIVER_ROTATION_MAP[mode])))
+                if kind in ("TRANSFORMS", "LOC_DIFF"):
+                    space = {4: "TRANSFORM_SPACE", 12: "LOCAL_SPACE"}.get(
+                        int_val(t.get("flag")) & 12)
+                    if space:
+                        props.append(("transform_space", repr(space)))
+                targets.append("{" + ", ".join(
+                    f"{k!r}: {v}" for k, v in props) + "}")
+            variables.append(f"({var['name']!r}, {kind!r}, [{', '.join(targets)}])")
+        ap(f"_driver({owner}, {path!r}, {drv['array_index']}, "
+           f"{DRIVER_TYPE_MAP.get(drv['type_int'], 'SCRIPTED')!r}, "
+           f"{drv.get('expression') or ''!r}, {bool(drv.get('flag', 0) & 16)}, "
+           f"[{', '.join(variables)}])")
+
     def _gen_animation(self, L):
         if not self.options.get("include_animation", True):
             return
         ap = L.append
-        ap("# --- Animation & Driver ---")
-        # Aktionen den Objekten zuweisen + Keyframes als Wert-Zuweisungen
+        ap("# --- Animation and drivers ---")
+        # Assign the actions to the objects, write keyframes as values
         for info in self.objects_info:
             ov = self._obj_vars.get(info["name"])
             if not ov:
@@ -7431,66 +10632,27 @@ class BlendExporter:
             act_name = info.get("action_name")
             act = self.actions.get(act_name) if act_name else None
             if act and act.get("fcurves"):
-                ap(f"# Animation von '{info['name']}': Action '{act_name}'")
-                ap(f"if not {ov}.animation_data: {ov}.animation_data_create()")
-                ap(f"_act = bpy.data.actions.new(name={act_name!r})")
-                ap(f"{ov}.animation_data.action = _act")
-                ap(f"_act.frame_range = ({fnum(act.get('frame_start') or 1)}, "
-                   f"{fnum(act.get('frame_end') or 250)})") if False else None
-                for fc in act["fcurves"]:
-                    path = fc["rna_path"]
-                    idx = fc["array_index"]
-                    for k in fc["keys"]:
-                        frame = k["frame"]
-                        val = k["value"]
-                        interp = INTERP_MAP.get(k.get("ipo"), "BEZIER")
-                        ap(f"# Key: {path}[{idx}] Frame {fnum(frame)} = "
-                           f"{fnum(val)} (Interpolation: {interp})")
-                        target = self._keyframe_target_code(ov, path, idx, val)
-                        if target:
-                            ap(target)
-                            ap(f"{ov}.keyframe_insert(data_path={path!r}, "
-                               f"index={idx}, frame={fnum(frame)})")
-                        else:
-                            ap(f"# (Pfad '{path}' wird hier nicht direkt gesetzt - "
-                               f"siehe Key-Kommentar oben)")
-                # Basiswerte wiederherstellen: keyframe_insert laesst die
-                # Property auf dem zuletzt gesetzten Key-Wert stehen.
-                ap(f"# Basiswerte des Objekts wiederherstellen "
-                   f"(keyframe_insert laesst Property auf letztem Key)")
-                for _restore_path, _rkey in (("location", "loc"),
-                                              ("rotation_euler", "rot"),
-                                              ("scale", "scale")):
-                    _rval = info.get(_rkey)
-                    if _rval is not None:
-                        ap(f"try: {ov}.{_restore_path} = {vec_repr(_rval, 3)}")
-                        ap("except Exception: pass")
+                ap(f"# Animation of '{info['name']}': Action '{act_name}'")
+                self._emit_action(ap, ov, act_name, act, info.get("action_slot"))
                 ap("")
-            # Driver des Objekts
+            # Drivers of the object
             for drv in info.get("drivers", []):
                 path = drv["rna_path"]
                 idx = drv["array_index"]
-                ap(f"# Driver von '{info['name']}': {path}[{idx}]")
-                ap(f"_drv = {ov}.driver_add({path!r}, {idx})")
-                ap(f"_drv.driver.type = {DRIVER_TYPE_MAP.get(drv['type_int'], 'SCRIPTED')!r}")
-                if drv.get("expression"):
-                    ap(f"_drv.driver.expression = {drv['expression']!r}")
-                for vi, var in enumerate(drv.get("variables", [])):
-                    ap(f"_var = _drv.driver.variables.new()")
-                    ap(f"_var.name = {var['name']!r}")
-                    ap(f"_var.type = {DRIVER_VAR_TYPE_MAP.get(var['type_int'], 'SINGLE_PROP')!r}")
-                    for ti, t in enumerate(var.get("targets", [])):
-                        if t.get("id_name") and t["id_name"] in self._obj_vars:
-                            ap(f"_var.targets[{ti}].id = {self._obj_vars[t['id_name']]}")
-                        elif t.get("id_name"):
-                            ap(f"# Driver-Ziel-ID '{t['id_name']}' "
-                               f"(Typ-Int {t.get('idtype_int')}) nicht als Objekt gefunden")
-                        if t.get("data_path"):
-                            ap(f"_var.targets[{ti}].data_path = {t['data_path']!r}")
-                        if t.get("pchan_name"):
-                            ap(f"# Driver-Ziel-Bone: {t['pchan_name']!r}")
+                ap(f"# Driver of '{info['name']}': {path}[{idx}]")
+                self._emit_driver(ap, ov, drv)
                 ap("")
-        # Shape-Key-Animationen & -Driver (Action/Driver haengen am Key-Block)
+        used = {i.get("action_name") for i in self.objects_info}
+        for var, anim in self._animated:
+            if not anim:
+                continue
+            used.add(anim["action"])
+            act = self.actions.get(anim["action"])
+            if act and act.get("fcurves"):
+                self._emit_action(ap, var, anim["action"], act, anim["slot"])
+            for drv in anim["drivers"]:
+                self._emit_driver(ap, var, drv)
+        # Shape key animation and drivers (stored at the key data-block)
         for _mname, _minfo in self.meshes.items():
             _kact_name = _minfo.get("key_action")
             _kdrvs = _minfo.get("key_drivers") or []
@@ -7507,143 +10669,107 @@ class BlendExporter:
             if not _ov:
                 continue
 
-            def _kb_parse(_p):
-                if _p.startswith('key_blocks["'):
-                    _eq = _p.find('"]', 12)
-                    if _eq > 12:
-                        return _p[12:_eq], _p[_eq + 2:].lstrip(".")
-                return None, None
-
             _act = self.actions.get(_kact_name) if _kact_name else None
             if _act and _act.get("fcurves"):
-                ap(f"# Shape-Key-Animation von '{_mname}': Action '{_kact_name}'")
-                for _fc in _act["fcurves"]:
-                    _kbname, _attr = _kb_parse(_fc["rna_path"])
-                    if _kbname is None or not _attr:
-                        ap(f"#   (Pfad '{_fc['rna_path']}' nicht als Shape-Key aufloesbar)")
-                        continue
-                    ap(f"_kb = {_ov}.data.shape_keys.key_blocks[{_kbname!r}]")
-                    _scalar = _attr in ("value", "mute", "slider_min", "slider_max")
-                    for _k in _fc["keys"]:
-                        if _scalar:
-                            ap(f"_kb.{_attr} = {fnum(_k['value'])}")
-                            ap(f"_kb.keyframe_insert(data_path={_attr!r}, "
-                               f"frame={fnum(_k['frame'])})")
-                        else:
-                            ap(f"_kb.{_attr}[{_fc['array_index']}] = {fnum(_k['value'])}")
-                            ap(f"_kb.keyframe_insert(data_path={_attr!r}, "
-                               f"index={_fc['array_index']}, frame={fnum(_k['frame'])})")
-                    ap("")
-            for _drv in _kdrvs:
-                _kbname, _attr = _kb_parse(_drv["rna_path"])
-                if _kbname is None or not _attr:
-                    continue
-                ap(f"# Shape-Key-Driver von '{_mname}': {_drv['rna_path']}")
-                ap(f"_kb = {_ov}.data.shape_keys.key_blocks[{_kbname!r}]")
-                _didx = (-1 if _attr in ("value", "mute", "slider_min",
-                                         "slider_max")
-                         else _drv["array_index"])
-                ap(f"_drv = _kb.driver_add({_attr!r}, {_didx})")
-                ap(f"_drv.driver.type = {DRIVER_TYPE_MAP.get(_drv['type_int'], 'SCRIPTED')!r}")
-                if _drv.get("expression"):
-                    ap(f"_drv.driver.expression = {_drv['expression']!r}")
-                for _var in _drv.get("variables", []):
-                    ap("_var = _drv.driver.variables.new()")
-                    ap(f"_var.name = {_var['name']!r}")
-                    ap(f"_var.type = {DRIVER_VAR_TYPE_MAP.get(_var['type_int'], 'SINGLE_PROP')!r}")
-                    for _ti, _t in enumerate(_var.get("targets", [])):
-                        if _t.get("id_name") and _t["id_name"] in self._obj_vars:
-                            ap(f"_var.targets[{_ti}].id = {self._obj_vars[_t['id_name']]}")
-                        if _t.get("data_path"):
-                            ap(f"_var.targets[{_ti}].data_path = {_t['data_path']!r}")
+                ap(f"# Shape key animation of '{_mname}': Action '{_kact_name}'")
+                self._emit_action(ap, f"{_ov}.data.shape_keys", _kact_name,
+                                  _act, _minfo.get("key_slot"))
                 ap("")
-        # Aktionen ohne Objekt-Zuweisung als Kommentar-Referenz
-        assigned = {i.get("action_name") for i in self.objects_info}
-        assigned |= {m.get("key_action") for m in self.meshes.values()}
+            for _drv in _kdrvs:
+                ap(f"# Shape key driver of '{_mname}': {_drv['rna_path']}")
+                self._emit_driver(ap, f"{_ov}.data.shape_keys", _drv)
+                ap("")
+        # Actions without an object, as a comment
+        assigned = used | {m.get("key_action") for m in self.meshes.values()}
         for aname, act in self.actions.items():
             if aname not in assigned and act.get("fcurves"):
-                ap(f"# Action '{aname}' (keinem Objekt zugeordnet):")
+                ap(f"# Action '{aname}' (not used by an object):")
                 for fc in act["fcurves"]:
                     ap(f"#   {fc['rna_path']}[{fc['array_index']}]: " +
                        ", ".join(f"F{fnum(k['frame'])}={fnum(k['value'])}"
                                  for k in fc["keys"][:20]) +
                        (" ..." if len(fc["keys"]) > 20 else ""))
 
-    def _keyframe_target_code(self, ov, path, idx, val):
-        # Einfache Pfade: location / rotation_euler / scale / delta_* / rotation_quaternion
-        simple = {"location", "rotation_euler", "rotation_quaternion",
-                  "rotation_axis_angle", "scale", "delta_location",
-                  "delta_rotation_euler", "delta_rotation_quaternion",
-                  "delta_scale"}
-        if path in simple:
-            return f"{ov}.{path}[{idx}] = {fnum(val)}"
-        if path.startswith('["') and path.endswith('"]'):
-            return f"{ov}{path} = {py_repr(val)}"
-        if path.startswith("pose.bones["):
-            # pose.bones["Name"].location etc.
-            return f"{ov}.{path}[{idx}] = {fnum(val)}"
-        return None
-
-    # -- Textbloecke -------------------------------------------------------------------
+    # -- Texts ----------------------------------------------------------------
     def _gen_texts(self, L):
         if not self.texts:
             return
         ap = L.append
-        ap("# --- Eingebettete Textbloecke / Skripte aus der .blend ---")
+        ap("# --- Text blocks ---")
         for ti, (name, info) in enumerate(self.texts.items()):
             content = info["content"]
-            ap(f"# Textblock: {name} ({len(content)} Zeichen)")
+            ap(f"# Text: {name} ({len(content)} characters)")
             ap(f"_text_{ti} = bpy.data.texts.new(name={name!r})")
-            if '"""' not in content and "\\" not in content[-3:]:
-                ap(f'_text_{ti}.write("""')
-                for line in content.split("\n"):
-                    ap(line)
-                ap('""")')
-            else:
-                ap(f"_text_{ti}.write({content!r})")
+            # one string literal per line, so nothing in the text can end the
+            # string or be mistaken for a comment
+            lines = content.split("\n")
+            ap(f"_text_{ti}.write(")
+            for i, line in enumerate(lines):
+                ap("    " + repr(line + ("\n" if i < len(lines) - 1 else "")))
+            ap(")")
             ap("")
 
-    # -- Szene / Welt ---------------------------------------------------------------------
+    # -- Scene / world --------------------------------------------------------
+    def _gen_scenes_create(self, L):
+        """The startup scene becomes the active scene of the file; others
+        are added. World, camera and settings follow at the end."""
+        if not self.scenes_info:
+            self.scenes_info = [dict(DEFAULT_SCENE, root=(
+                [o["name"] for o in self.objects_info], []))]
+        ap = L.append
+        ap("# --- Scenes ---")
+        for si, sc in enumerate(self.scenes_info):
+            if si == 0:
+                ap("scene_0 = bpy.context.scene")
+                if sc["name"]:
+                    ap(f"scene_0.name = {sc['name']!r}")
+            else:
+                ap(f"scene_{si} = bpy.data.scenes.new({sc['name']!r})")
+        ap("")
+
     def _gen_scene_world(self, L):
         ap = L.append
-        ap("# --- Szene / Welt ---")
-        for sc in self.scenes_info:
-            ap(f"# Szene '{sc['name']}': Engine={sc['engine']!r} "
-               f"Frames {sc['frame_start']}-{sc['frame_end']} "
-               f"Aufloesung {sc['res_x']}x{sc['res_y']} FPS {sc['fps']}")
-            ap(f"bpy.context.scene.frame_start = {sc['frame_start']}")
-            ap(f"bpy.context.scene.frame_end = {sc['frame_end']}")
-            ap(f"bpy.context.scene.frame_current = {sc['frame_current']}")
-            ap(f"bpy.context.scene.render.resolution_x = {sc['res_x']}")
-            ap(f"bpy.context.scene.render.resolution_y = {sc['res_y']}")
+        ap("# --- Worlds ---")
+        world_vars = {}
+        for wi, (name, info) in enumerate(self.worlds.items()):
+            wv = world_vars[name] = f"world_{wi}"
+            ap(f"{wv} = bpy.data.worlds.new(name={name!r})")
+            self._emit_set(ap, wv, info["fields"], f"World '{name}'")
+            self._emit_block(ap, wv, info)
+            if info["nodetree"].get("nodes"):
+                self._gen_node_tree(L, info["nodetree"], f"nt_w{wi}", f"w{wi}", wv)
+        ap("")
+        ap("# --- Scene settings ---")
+        for si, sc in enumerate(self.scenes_info):
+            fields = [
+                ("frame_start", sc["frame_start"]),
+                ("frame_end", sc["frame_end"]),
+                ("frame_current", sc["frame_current"]),
+                ("render.resolution_x", sc["res_x"]),
+                ("render.resolution_y", sc["res_y"])]
             if sc["fps"]:
-                ap(f"bpy.context.scene.render.fps = {sc['fps']}")
+                fields.append(("render.fps", sc["fps"]))
             if sc.get("fps_base") not in (None, 1.0):
-                ap(f"bpy.context.scene.render.fps_base = {fnum(sc['fps_base'])}")
-            if sc["engine"]:
-                ap("try:")
-                ap(f"    bpy.context.scene.render.engine = {sc['engine']!r}")
-                ap("except Exception:")
-                ap(f"    pass  # Render-Engine {sc['engine']!r} gibt es in dieser Blender-Version nicht")
-            if sc.get("camera") and sc["camera"] in getattr(self, "_obj_vars", {}):
-                ap(f"bpy.context.scene.camera = {self._obj_vars[sc['camera']]}")
-            ap("")
-        if self.world_info:
-            nodes = self.world_info["nodetree"].get("nodes", [])
-            ap(f"# Welt '{self.world_info['name']}'")
-            ap("_world = bpy.data.worlds.new(name="
-               f"{self.world_info['name']!r})")
-            ap("bpy.context.scene.world = _world")
-            if nodes:
-                self._gen_node_tree(L, self.world_info["nodetree"],
-                                    "_world", "world")
+                fields.append(("render.fps_base", sc["fps_base"]))
+            if sc["engine"] and sc["engine"] not in (
+                    "BLENDER_RENDER", "BLENDER_GAME"):  # removed in 2.80
+                eevee = ("BLENDER_EEVEE", "BLENDER_EEVEE_NEXT")
+                fields.append(("render.engine",
+                               eevee if sc["engine"] in eevee else sc["engine"]))
+            if sc.get("camera"):
+                fields.append(("camera", DataRef("Object", sc["camera"])))
+            self._animated.append((f"scene_{si}", sc.get("anim")))
+            self._emit_set(ap, f"scene_{si}", fields + sc["fields"],
+                           f"Scene '{sc['name']}'")
+            if sc.get("world") in world_vars:
+                ap(f"scene_{si}.world = {world_vars[sc['world']]}")
             ap("")
 
-    # -- Drahtmodell-Vorschau (SVG) -------------------------------------------------------
+    # -- Wireframe preview (SVG) ----------------------------------------------
 
     def preview_svg(self, max_polys=900, mesh_name=None):
-        """Schattierte isometrische Vorschau des groessten Meshes als SVG.
-        Liefert (svg|None, meshname, vertices, polys)."""
+        """Shaded isometric preview of the largest mesh as SVG.
+        Returns (svg|None, mesh name, vertices, polygons)."""
         if mesh_name is not None:
             mesh = self.meshes.get(mesh_name)
             if not mesh or not mesh.get("verts") or not mesh.get("polys"):
@@ -7718,8 +10844,8 @@ class BlendExporter:
             col = f"rgb({g - 6},{g + 2},{g + 14})"
             d = "M" + "L".join(sp(i) for i in idx) + "Z"
             faces.append((depth(idx), d, col))
-        # Painter-Sortierung: Kamera in (+x,+y,+z)-Richtung, ferne
-        # Flaechen haben die kleinere Summe -> aufsteigend zeichnen
+        # Painter's algorithm: camera in direction (+x,+y,+z), distant faces
+        # have the smaller sum -> draw in ascending order
         faces.sort(key=lambda t: t[0])
         paths = "".join(
             f'<path d="{d}" fill="{c}" stroke="rgba(0,0,0,0.28)" '
@@ -7733,11 +10859,11 @@ class BlendExporter:
 
 
     def _preview_mirror(self, verts, polys, pmats, modifiers):
-        """Lokaler Mirror-Modifier fuer die Vorschau (Achsen aus flag).
+        """Local Mirror modifier for the preview (axes from flag).
 
-        Spiegelt die Geometrie an den lokalen Ursprungsebenen;
-        Bisect/Clip/Merge werden ignoriert (Vorschau-Naeherung).
-        Mit Mirror-Objekt wird nicht gespiegelt."""
+        Mirrors the geometry at the local origin planes; bisect, clip and
+        merge are ignored (approximation). Nothing is mirrored with a mirror
+        object."""
         try:
             axes = None
             for mod in modifiers or []:
@@ -7769,9 +10895,9 @@ class BlendExporter:
         except Exception:
             return verts, polys, pmats
     def _preview_apply_modifiers(self, verts, polys, pmats, modifiers):
-        """Preview-relevante Modifier in Stack-Reihenfolge anwenden
-        (Mirror, Array, Subdivision - alles Naeherungen, nur fuer die
-        Vorschau; der generierte Code enthaelt die echten Modifier)."""
+        """Apply the modifiers that matter for the preview in stack order
+        (Mirror, Array, Subdivision; approximations for the preview only, the
+        generated code contains the real modifiers)."""
         try:
             for mod in modifiers or []:
                 if not isinstance(mod, dict):
@@ -7797,7 +10923,7 @@ class BlendExporter:
     def _preview_array(self, verts, polys, pmats, mod):
         try:
             if (mod.get("refs") or {}).get("object"):
-                return verts, polys, pmats  # Fit-to-Object: nicht in Preview
+                return verts, polys, pmats  # fit to object: not in the preview
             _pr = mod.get("props") or {}
             if int_val(_pr.get("fit_type"), int_val(_pr.get("fitType"), 0)):
                 return verts, polys, pmats
@@ -7841,7 +10967,7 @@ class BlendExporter:
             return verts, polys, pmats
 
     def _preview_subdivide(self, verts, polys, pmats, passes):
-        """Lineare Unterteilung (Mittelpunkte) fuer die Vorschau."""
+        """Linear subdivision (midpoints) for the preview."""
         try:
             passes = max(0, min(3, int(passes or 0)))
             verts = [tuple(v) for v in verts]
@@ -7916,14 +11042,13 @@ class BlendExporter:
             return verts, polys, pmats
 
     def _preview_downsample_inner(self, verts, polys, pmats, target_verts, max_faces=None):
-        """Voxel-Clustering fuer die Vorschau.
+        """Voxel clustering for the preview.
 
-        Statt jeden n-ten Face-Index zu nehmen (grosse Meshes wirken dann
-        wie eine Punktwolke, kleine Meshes verlieren fast alle Flaechen),
-        werden Vertices in Voxel-Zellen verschmolzen und die Polygone auf
-        die Cluster-Zentren neu aufgebaut - die Oberflaeche bleibt
-        geschlossen. Liefert (verts, polys, pmats); polys/pmats bleiben
-        gleich lang.
+        Taking every n-th face makes large meshes look like point clouds and
+        small meshes lose almost all faces. Instead, vertices are merged in
+        voxel cells and the polygons rebuilt on the cluster centers, so the
+        surface stays closed. Returns (verts, polys, pmats); polys and pmats
+        keep the same length.
         """
         try:
             target_verts = int(target_verts or 0)
@@ -7980,12 +11105,11 @@ class BlendExporter:
         new_verts = [[round(_sx[_j] / _ct[_j], 5),
                       round(_sy[_j] / _ct[_j], 5),
                       round(_sz[_j] / _ct[_j], 5)] for _j in range(len(_sx))]
-        # Dual-Flaechen: pro Voxel-Repraesentant eine Flaeche aus den
-        # Cluster-Zentren seiner Nachbar-Vertices (nach Winkel um die
-        # Vertex-Normale sortiert). Reine Remap-Flaechen wuerden bei
-        # dichten Quad-Grids (Terrain) fast alle zu Punkten/Linien
-        # degenerieren und Loecher hinterlassen; die Dual-Flaechen
-        # ueberdecken die Oberflaeche dagegen lueckenlos.
+        # Dual faces: for each voxel representative one face from the cluster
+        # centers of its neighbor vertices (sorted by angle around the vertex
+        # normal). Remapped faces alone would collapse to points and lines in
+        # dense quad grids (terrain) and leave holes; the dual faces cover the
+        # surface completely.
         _rep_set = set(_reps)
         _rep_neigh = {}
         _rep_faces = {}
@@ -8017,7 +11141,6 @@ class BlendExporter:
         for _r in _reps:
             _faces_r = _rep_faces.get(_r) or []
             _neigh = _rep_neigh.get(_r) or set()
-            _done = False
             if len(_neigh) >= 3 and _faces_r:
                 _rv = verts[_r]
                 _rx, _ry, _rz = float(_rv[0]), float(_rv[1]), float(_rv[2])
@@ -8061,10 +11184,11 @@ class BlendExporter:
                             _ids.append(_j)
                     if len(_ids) > 1 and _ids[0] == _ids[-1]:
                         _ids.pop()
-                    _done = _emit(_ids, _faces_r[0])
-            # nicht abgedeckte Reps faengt das Remap unten ab
-        # Remapped Original-Flaechen: dicht bei Dreiecks-Meshes (Kronen),
-        # duenn bei Quad-Grids - dort tragen die Dual-Flaechen oben.
+                    _emit(_ids, _faces_r[0])
+            # representatives that are not covered are handled by the remap
+            # below
+            # Remapped original faces: dense for triangle meshes, sparse for
+            # quad grids, where the dual faces above do the work.
         _remap = []
         _remap_m = [] if pmats is not None else None
         for _pi in range(len(polys)):
@@ -8177,11 +11301,11 @@ class BlendExporter:
         return out
 
     def _preview_geom(self, mesh_name=None, max_polys=900):
-        """Geometrie fuer den interaktiven Viewer (JSON).
+        """Geometry for the interactive viewer (JSON).
 
-        Liefert {'verts': [[x,y,z],...], 'polys': [[i,...],...], 'name': ...}
-        oder None. Reduktion per Voxel-Clustering (_preview_downsample),
-        damit das Mesh geschlossen bleibt statt als Punktwolke.
+        Returns {'verts': [[x,y,z],...], 'polys': [[i,...],...], 'name': ...}
+        or None. Reduced by voxel clustering (_preview_downsample), so that
+        the mesh stays closed.
         """
         if mesh_name is not None:
             mesh = self.meshes.get(mesh_name)
@@ -8250,11 +11374,10 @@ class BlendExporter:
         return M
 
     def _scene_geom(self, max_polys=30000, max_verts=16000):
-        # Whole-scene preview geometry: all mesh objects with world
-        # transforms. Budget wird pro Mesh nach Wurzel-Polygonzahl mit
-        # Mindestanteil verteilt und per Voxel-Clustering reduziert -
-        # kleine Meshes (Hauswaende, Fenster...) bleiben so sichtbar,
-        # statt bei einem globalen Face-Stride auf 1 Face zu schrumpfen.
+        # Whole-scene preview geometry: all mesh objects with world transforms.
+        # The budget is distributed by the square root of the polygon count
+        # with a minimum share, and meshes are reduced by voxel clustering.
+        # Small meshes (walls, windows ...) stay visible this way.
         try:
             by_name = {}
             for info in (self.objects_info or []):
@@ -8352,14 +11475,12 @@ class BlendExporter:
 
 
     def _scene_anim_geom(self, max_polys=30000, max_verts=16000):
-        # Animierte Teilszene fuer die Browser-Vorschau: lokale Geometrien
-        # der animierten Mesh-Objekte (inkl. ihrer Nachkommen, die von der
-        # Bewegung der Eltern mitgezogen werden) plus pro Frame
-        # abgetastete Weltmatrizen. Nicht-animierte Objekte liefert die
-        # statische scene_preview; die UI blendet die hier enthaltenen
-        # Objekte dort per face_obj aus. Shape Keys/Drivers bleiben
-        # unberuecksichtigt (Transformations-Animation genuegt fuer die
-        # Vorschau).
+        # Animated part of the scene for the preview in the browser: local
+        # geometry of the animated mesh objects (and of their children, which
+        # move along) and world matrices sampled per frame. Objects without
+        # animation come from the static scene_preview; the UI hides the
+        # objects listed here there (face_obj). Shape keys and drivers are not
+        # considered (object transforms are enough for the preview).
         try:
             _paths = ("location", "rotation_euler", "rotation_quaternion",
                       "scale")
@@ -8411,8 +11532,8 @@ class BlendExporter:
             f0 = int_val(_sc.get("frame_start"), 1)
             f1 = int_val(_sc.get("frame_end"), 250)
             if "frame_start" not in _sc:
-                # Keine Szenen-Info (Analyze-Pfad): Range aus den
-                # tatsaechlichen Keyframe-Zeiten der animierten Kanaele.
+                # No scene information (analysis only): take the range from the
+                # keyframe times of the animated channels.
                 _kf = []
                 for _ch in animated.values():
                     for _per in _ch.values():
@@ -8531,7 +11652,7 @@ class BlendExporter:
         except Exception:
             return None
 
-    # -- Statistik ----------------------------------------------------------------------
+    # -- Statistics -----------------------------------------------------------
     def stats(self):
         _pv, _pm, _pvv, _pvp = self.preview_svg()
         _cands = sorted(
@@ -8603,18 +11724,17 @@ def _dict_comment(d, max_len=500):
             s = str(d)
     if len(s) > max_len:
         s = s[:max_len] + " ... (gekuerzt)"
-    # Kommentar-sicher: keine Umbrueche
+    # safe for comments: no line breaks
     return s.replace("\n", " ")
 
 
-def analyze_blend(data, filename="datei.blend"):
-    """Leichte Inhalts-Erkennung einer .blend (ohne Geometrie-Dekodierung):
-    Version, Objekt-/Mesh-/Material-Zahlen, Vertex-/Polygon-Summen,
-    Bilder (inkl. eingebetteter/packed Groessen), Animation vorhanden?
-    Dient der UI, um Optionen sinnvoll vorzukonfigurieren."""
+def analyze_blend(data, filename="scene.blend"):
+    """Look into a .blend without decoding its geometry: version, number of
+    objects, meshes, materials, vertices and polygons, images (with the size
+    of packed files), animation. The UI uses it to preset the options."""
     exp = BlendExporter(data, filename=filename, options={})
-    exp.open()
     try:
+        exp.open()
         bf = exp.bf
         tn = bf.index.type_names
         structs = bf.index.structures
@@ -8624,6 +11744,7 @@ def analyze_blend(data, filename="datei.blend"):
         _mesh_cands = []
         images = []
         has_anim = False
+        unreadable = 0
         for h, _o in bf.blocks:
             t = tn[structs[h.sdna][0]]
             counts[t] = counts.get(t, 0) + 1
@@ -8635,29 +11756,23 @@ def analyze_blend(data, filename="datei.blend"):
                     totpoly += int_val(safe_get(m, "totpoly"))
                     _mesh_cands.append((_tv, h.addr))
                 except Exception:
-                    pass
+                    unreadable += 1
             elif t == "Image":
                 try:
-                    im = bf._from_address(h.addr)
-                    nm = cstr(safe_get(safe_get(im, "id"), "name"))
-                    pf = safe_get(im, "packedfile")
-                    psz = 0
-                    if pf is not None:
-                        try:
-                            psz = int_val(safe_get(pf, "size"))
-                        except Exception:
-                            psz = 0
-                    images.append({"name": nm, "packed": pf is not None,
-                                   "size": psz})
+                    im = exp.extract_image(bf._from_address(h.addr))
+                    packed = im.get("packed")
+                    images.append({"name": im["name"],
+                                   "packed": packed is not None,
+                                   "size": len(packed or b"")})
                 except Exception:
-                    pass
+                    unreadable += 1
             elif t == "Object" and not has_anim:
                 try:
                     adt = bf._from_address(h.addr)
                     if ptr_of(adt, "adt"):
                         has_anim = True
                 except Exception:
-                    pass
+                    unreadable += 1
         _pv_data = None
         _pv_all = {}
         _pv_names = []
@@ -8670,61 +11785,52 @@ def analyze_blend(data, filename="datei.blend"):
                     exp.extract_mesh(bf._from_address(_addr))
                     _cum_v += int(_tv2 or 0)
                 except Exception:
-                    pass
+                    unreadable += 1
                 if _cum_v >= _env_int("BLEND2CODE_ANALYZE_MAX_VERTS", 1500000):
                     break
-            # Materialien extrahieren (Farbinfo fuer die Vorschau)
-            try:
-                for _h2, _o2 in bf.blocks:
-                    if tn[structs[_h2.sdna][0]] != "Material":
-                        continue
-                    try:
-                        exp.extract_material(bf._from_address(_h2.addr))
-                    except Exception:
-                        pass
-            except Exception:
-                pass
-            # Actions lesen (Animations-Vorschau)
-            try:
-                for _h3, _o3 in bf.blocks:
-                    if tn[structs[_h3.sdna][0]] != "bAction":
-                        continue
-                    try:
-                        exp.extract_action(bf._from_address(_h3.addr))
-                    except Exception:
-                        pass
-            except Exception:
-                pass
+            # Read materials (colors for the preview)
+            for _h2, _o2 in bf.blocks:
+                if tn[structs[_h2.sdna][0]] != "Material":
+                    continue
+                try:
+                    exp.extract_material(bf._from_address(_h2.addr))
+                except Exception:
+                    unreadable += 1
+            # Read actions (animation preview)
+            for _h3, _o3 in bf.blocks:
+                if tn[structs[_h3.sdna][0]] != "bAction":
+                    continue
+                try:
+                    exp.extract_action(bf._from_address(_h3.addr))
+                except Exception:
+                    unreadable += 1
             # Minimal object infos first, so previews use world transforms
-            try:
-                for _h, _o in bf.blocks:
-                    if tn[structs[_h.sdna][0]] != "Object":
-                        continue
-                    try:
-                        _ob = bf._from_address(_h.addr)
-                        _ppar = ptr_of(_ob, "parent")
-                        exp.objects_info.append({
-                            "name": obj_name(safe_get(_ob, "id")),
-                            "bpy_type": OBJ_TYPE_MAP.get(int_val(safe_get(_ob, "type"))) or "EMPTY",
-                            "data_name": obj_name(safe_get(_ob, "data")) or None,
-                            "loc": tuple(safe_get(_ob, "loc") or (0, 0, 0)),
-                            "rot": tuple(safe_get(_ob, "rot") or (0, 0, 0)),
-                            "quat": tuple(safe_get(_ob, "quat") or (1, 0, 0, 0)),
-                            "rotmode": int_val(safe_get(_ob, "rotmode"), 1),
-                            "rot_axis": tuple(safe_get(_ob, "rotAxis") or (0, 0, 1)),
-                            "rot_angle": safe_get(_ob, "rotAngle") or 0.0,
-                            "dloc": tuple(safe_get(_ob, "dloc") or (0, 0, 0)),
-                            "drot": tuple(safe_get(_ob, "drot") or (0, 0, 0)),
-                            "dsize": tuple(safe_get(_ob, "dscale") or (1, 1, 1)),
-                            "scale": tuple(safe_get(_ob, "size") or (1, 1, 1)),
-                            "parent_name": (exp.reader.name_from_ptr(_ppar) if _ppar else None),
-                            "action_name": (lambda _adt2: (obj_name(exp.reader.obj_from_addr(ptr_of(_adt2, "action"))) if _adt2 is not None and ptr_of(_adt2, "action") else None))(safe_get(_ob, "adt")),
-                            "parentinv": tuple(safe_get(_ob, "parentinv") or ()),
-                        })
-                    except Exception:
-                        pass
-            except Exception:
-                pass
+            for _h, _o in bf.blocks:
+                if tn[structs[_h.sdna][0]] != "Object":
+                    continue
+                try:
+                    _ob = bf._from_address(_h.addr)
+                    _ppar = ptr_of(_ob, "parent")
+                    exp.objects_info.append({
+                        "name": obj_name(safe_get(_ob, "id")),
+                        "bpy_type": OBJ_TYPE_MAP.get(int_val(safe_get(_ob, "type"))) or "EMPTY",
+                        "data_name": obj_name(safe_get(_ob, "data")) or None,
+                        "loc": tuple(safe_get(_ob, "loc") or (0, 0, 0)),
+                        "rot": tuple(safe_get(_ob, "rot") or (0, 0, 0)),
+                        "quat": tuple(safe_get(_ob, "quat") or (1, 0, 0, 0)),
+                        "rotmode": int_val(safe_get(_ob, "rotmode"), 1),
+                        "rot_axis": tuple(safe_get(_ob, "rotAxis") or (0, 0, 1)),
+                        "rot_angle": safe_get(_ob, "rotAngle") or 0.0,
+                        "dloc": tuple(safe_get(_ob, "dloc") or (0, 0, 0)),
+                        "drot": tuple(safe_get(_ob, "drot") or (0, 0, 0)),
+                        "dsize": tuple(safe_get(_ob, "dscale") or (1, 1, 1)),
+                        "scale": tuple(safe_get(_ob, "size") or (1, 1, 1)),
+                        "parent_name": (exp.reader.name_from_ptr(_ppar) if _ppar else None),
+                        "action_name": (lambda _adt2: (obj_name(exp.reader.obj_from_addr(ptr_of(_adt2, "action"))) if _adt2 is not None and ptr_of(_adt2, "action") else None))(safe_get(_ob, "adt")),
+                        "parentinv": tuple(safe_get(_ob, "parentinv") or ()),
+                    })
+                except Exception:
+                    unreadable += 1
             _cands2 = sorted(
                 [m for m in exp.meshes.values()
                  if m.get("verts") and m.get("polys")],
@@ -8741,13 +11847,13 @@ def analyze_blend(data, filename="datei.blend"):
             try:
                 _scene = exp._scene_geom()
             except Exception:
-                _scene = None
+                unreadable += 1
             try:
                 _scene_anim = exp._scene_anim_geom()
             except Exception:
-                _scene_anim = None
+                unreadable += 1
         except Exception:
-            pass
+            unreadable += 1  # the numbers above are still right
         _result = {
             "version": exp.version_str,
             "file_size": len(data),
@@ -8764,6 +11870,8 @@ def analyze_blend(data, filename="datei.blend"):
             "actions": counts.get("bAction", 0),
             "curves": counts.get("Curve", 0),
             "texts": counts.get("Text", 0),
+            # parts missing in the preview because they could not be read
+            "unreadable": unreadable,
         }
         if _scene:
             _pv_data = _scene
@@ -8778,7 +11886,7 @@ def analyze_blend(data, filename="datei.blend"):
         exp.close()
 
 
-def export_blend_to_code(data, filename="datei.blend", options=None, progress=None):
+def export_blend_to_code(data, filename="scene.blend", options=None, progress=None):
     """Main entry: bytes -> (code, stats)"""
     _opts = dict(options or {})
     try:
@@ -8786,64 +11894,49 @@ def export_blend_to_code(data, filename="datei.blend", options=None, progress=No
     except Exception:
         _mb = 25
     _limit_bytes = int(_mb * 1000000 * 0.98) if _mb > 0 else None
-    _attempts = [0]
+    _attempts = [1]  # number of times the code was written
 
     def _emit(pct, label):
         if progress is not None:
-            try:
-                if pct >= 100:
-                    progress(100, label)
-                elif _attempts[0] > 1:
-                    progress(60 + int(pct) * 35 // 100, label)
-                else:
-                    progress(pct, label)
-            except Exception:
-                pass
+            if pct < 100 and _attempts[0] > 1:
+                pct = 60 + pct * 35 // 100
+            progress(pct, label)
 
-    code = ""
-    exp = None
-    _nbytes = 0
+    exp = BlendExporter(data, filename=filename, options=_opts)
+    exp._progress_cb = _emit
+    _emit(3, "Reading file")
+    exp.extract_all()
+    code = exp.generate_code()
+    _nbytes = len(code.encode("utf-8", "surrogatepass"))
     _dropped = []
-    _prev_nbytes = 0
-    while True:
+    _target = 0
+    _droppable = [("embed_images", "embedded images"),
+                  ("include_animation", "animation"),
+                  ("include_nodes", "shader nodes"),
+                  ("include_texts", "text blocks")]
+    while _limit_bytes and _nbytes > _limit_bytes and _attempts[0] < 8:
+        # Everything is in memory: reduce the meshes or leave something out,
+        # then only write the code again.
+        _mesh, _verts = exp.mesh_code_size, exp.total_verts
+        _room = _limit_bytes - (_nbytes - _mesh)
+        _goal = int(_verts * 0.96 * _room / _mesh) if _mesh else 0
+        if _verts and _goal >= max(1000, _verts // 50):
+            _target = _goal
+            exp.reduce_meshes(_target)
+        else:
+            _key = next((k for k in _droppable if _opts.get(k[0], True)), None)
+            if _key is not None:
+                exp.drop(_key[0])
+                _opts[_key[0]] = False
+                _dropped.append(_key[1])
+            elif _verts > 1000:
+                _target = max(1000, min(_goal, _verts // 2))
+                exp.reduce_meshes(_target)
+            else:
+                break
         _attempts[0] += 1
-        exp = BlendExporter(data, filename=filename, options=dict(_opts))
-        if progress is not None:
-            exp._progress_cb = _emit
-        _emit(3, "Reading file")
-        exp.extract_all()
         code = exp.generate_code()
         _nbytes = len(code.encode("utf-8", "surrogatepass"))
-        if _limit_bytes and _nbytes > _limit_bytes and _attempts[0] < 8:
-            _acted = False
-            _cur_t = int(_opts.get("target_verts", 0) or 0)
-            _geo_weak = False
-            if _cur_t and _prev_nbytes > _limit_bytes:
-                _prev_over = _prev_nbytes - _limit_bytes
-                _geo_weak = (_prev_nbytes - _nbytes) < 0.35 * _prev_over
-            if exp.total_verts > 0 and not _geo_weak:
-                _new_target = int(_limit_bytes * 0.99 * exp.total_verts / _nbytes)
-                _new_target = max(1000, _new_target)
-                if _cur_t and _new_target >= _cur_t:
-                    _new_target = max(1000, _cur_t // 2)
-                if not _cur_t or _new_target < _cur_t:
-                    _opts["target_verts"] = _new_target
-                    _acted = True
-            if not _acted:
-                for _key, _lbl in (("embed_images", "embedded images"),
-                                   ("include_animation", "animation"),
-                                   ("include_nodes", "shader nodes"),
-                                   ("include_texts", "text blocks")):
-                    if _opts.get(_key, True):
-                        _opts[_key] = False
-                        _dropped.append(_lbl)
-                        _opts.pop("target_verts", None)
-                        _acted = True
-                        break
-            if _acted:
-                _prev_nbytes = _nbytes
-                continue
-        break
     _emit(90, "Preparing preview")
     st = exp.stats()
     st["code_chars"] = len(code)
@@ -8854,13 +11947,14 @@ def export_blend_to_code(data, filename="datei.blend", options=None, progress=No
     st["output_attempts"] = _attempts[0]
     st["output_dropped"] = list(_dropped)
     if _attempts[0] > 1:
-        _wtxt = (f"Output limited to {_mb} MB: re-exported with target "
-                 f"{int(_opts.get('target_verts', 0) or 0)} vertices")
+        _wtxt = f"Output limited to {_mb} MB"
+        if _target:
+            _wtxt += f": meshes reduced to {exp.total_verts} vertices"
         if _dropped:
             _wtxt += f"; dropped to fit: {', '.join(_dropped)}"
         _wtxt += f" (final size {_nbytes} bytes)."
         if _limit_bytes and _nbytes > _limit_bytes:
-            _wtxt += " NOTE: output still above the limit - try mode 'Kompakt' or a smaller target."
+            _wtxt += " NOTE: the output is still above the limit. Try the scope 'Compact'."
         st["warnings"] = [_wtxt] + st["warnings"]
     _emit(100, "Done")
     return code, st
@@ -8870,94 +11964,100 @@ def export_blend_to_code(data, filename="datei.blend", options=None, progress=No
 # CLI
 # ----------------------------------------------------------------------
 
-def _main(argv):
-    args = argv[1:]
-    out_path = None
-    kompakt = False
-    rekonstruktiv = False
-    ohne_uvs = False
-    ohne_bilder = False
-    ohne_kommentare = False
-    ohne_auto_reduce = False
-    save_blend = False
-    target_verts = 0
-    weld = False
-    info_only = False
-    max_output_mb = 25
-    jobs = None
-    files = []
-    i = 0
-    while i < len(args):
-        a = args[i]
-        if a in ("-o", "--out") and i + 1 < len(args):
-            out_path = args[i + 1]
-            i += 2
-        elif a == "--kompakt":
-            kompakt = True
-            i += 1
-        elif a == "--rekonstruktiv":
-            rekonstruktiv = True
-            i += 1
-        elif a == "--ohne-uvs":
-            ohne_uvs = True
-            i += 1
-        elif a == "--ohne-bilder":
-            ohne_bilder = True
-            i += 1
-        elif a == "--ohne-kommentare":
-            ohne_kommentare = True
-            i += 1
-        elif a == "--ohne-auto-reduce":
-            ohne_auto_reduce = True
-            i += 1
-        elif a == "--save-blend":
-            save_blend = True
-            i += 1
-        elif a == "--weld":
-            weld = True
-            i += 1
-        elif a == "--target-verts" and i + 1 < len(args):
-            try:
-                target_verts = int(args[i + 1])
-            except ValueError:
-                target_verts = 0
-            i += 2
-        elif a == "--max-output-mb" and i + 1 < len(args):
-            try:
-                max_output_mb = int(args[i + 1])
-            except ValueError:
-                max_output_mb = 25
-            i += 2
-        elif a == "--jobs" and i + 1 < len(args):
-            try:
-                jobs = int(args[i + 1])
-            except ValueError:
-                jobs = 0
-            i += 2
-        elif a == "--info":
-            info_only = True
-            i += 1
-        elif a in ("-v", "--version"):
-            print("Blend -> Code 22.12.2026 (v1.6.0, with Blender 5.3 support)")
-            return 0
-        elif a in ("-h", "--help"):
-            print(__doc__)
-            return 0
-        else:
-            files.append(a)
-            i += 1
-    if not files:
-        print("Usage: python3 main.py FILE.blend [-o out.py] "
-              "[--kompakt] [--rekonstruktiv] [--ohne-kommentare] "
-              "[--ohne-auto-reduce] [--save-blend] [--max-output-mb N]", file=sys.stderr)
-        return 2
-    path = files[0]
+def _arguments():
+    def count(text):
+        value = int(text)
+        if value < 0:
+            raise ValueError
+        return value
+    count.__name__ = "number"
+
+    p = argparse.ArgumentParser(
+        prog="main.py",
+        description="Convert a .blend file into Blender Python code. "
+                    "Without a file, start the web interface.")
+    p.add_argument("target", nargs="?", metavar="FILE.blend | PORT",
+                   help="file to convert, or the port of the web interface "
+                        "(default: $PORT or 8000)")
+    p.add_argument("-v", "--version", action="version",
+                   version=f"Blend -> Code {__version__}")
+    g = p.add_argument_group("conversion")
+    g.add_argument("-o", "--out", metavar="FILE",
+                   help="write to this file instead of the standard output")
+    g.add_argument("--info", action="store_true",
+                   help="print an analysis of the file as JSON, no code")
+    g.add_argument("--compact", "--kompakt", action="store_true",
+                   help="about 6,000 vertices, geometry packed: shortest code")
+    g.add_argument("--reconstruct", "--rekonstruktiv", action="store_true",
+                   help="write cubes, spheres ... as primitives")
+    g.add_argument("--target-verts", type=count, default=0, metavar="N",
+                   help="vertex budget of the whole file (0 = no budget)")
+    g.add_argument("--weld", action="store_true",
+                   help="merge duplicate vertices")
+    g.add_argument("--no-auto-reduce", "--ohne-auto-reduce",
+                   action="store_true",
+                   help="cut meshes off at the budget instead of reducing all")
+    g.add_argument("--no-uvs", "--ohne-uvs", action="store_true",
+                   help="leave out UV maps")
+    g.add_argument("--no-images", "--ohne-bilder", action="store_true",
+                   help="do not embed packed images")
+    g.add_argument("--no-comments", "--ohne-kommentare", action="store_true",
+                   help="leave out comments")
+    g.add_argument("--save-blend", action="store_true",
+                   help="the generated code also saves NAME_rebuilt.blend")
+    g.add_argument("--max-output-mb", type=count, default=25, metavar="N",
+                   help="reduce the scene until the code fits "
+                        "(default: 25, 0 = no limit)")
+    g.add_argument("--jobs", type=count, metavar="N",
+                   help="worker processes (0 = none, default: all cores)")
+    g = p.add_argument_group("web interface")
+    g.add_argument("--host", default="127.0.0.1",
+                   help="address to listen on (default: 127.0.0.1, this "
+                        "computer only; 0.0.0.0 = reachable from the network)")
+    g.add_argument("--no-browser", "--no-open", action="store_true",
+                   help="do not open the browser")
+    g.add_argument("--browser", "--open", action="store_true",
+                   help=argparse.SUPPRESS)  # the default
+    g.add_argument("--install-zstandard", action="store_true",
+                   help="install the optional package 'zstandard' with pip "
+                        "(reads compressed files faster)")
+    g = p.add_argument_group("system check")
+    g.add_argument("--benchmark", nargs="?", const="", metavar="REPORT.txt",
+                   help="measure the speed of this computer")
+    return p
+
+
+def _main(args):
+    path, out_path = args.target, args.out
+    if out_path and os.path.exists(out_path) and os.path.exists(path) and \
+            os.path.samefile(path, out_path):
+        print("ERROR: the output would overwrite the input file",
+              file=sys.stderr)
+        return 1
+    # Code and JSON are always UTF-8, also with a different locale
+    if hasattr(sys.stdout, "reconfigure"):
+        sys.stdout.reconfigure(encoding="utf-8", errors="backslashreplace")
     try:
-        data = open(path, "rb").read()
+        with open(path, "rb") as _fh:
+            data = _fh.read()
     except OSError as e:
         print(f"ERROR: cannot read '{path}': {e.strerror or e}", file=sys.stderr)
         return 1
-    if info_only:
+    try:
+        return _convert_file(args, path, out_path, data)
+    except BlendExportError as e:
+        print(f"ERROR: {e}", file=sys.stderr)
+    except BrokenPipeError:  # e.g. "| head"
+        sys.stdout = open(os.devnull, "w")
+        return 1
+    except OSError as e:
+        print(f"ERROR: cannot write '{out_path}': {e.strerror or e}",
+              file=sys.stderr)
+    return 1
+
+
+def _convert_file(args, path, out_path, data):
+    if args.info:
         _a = analyze_blend(data, filename=path)
         _pv = _a.pop("preview_data", None)
         if isinstance(_pv, dict):
@@ -8985,34 +12085,20 @@ def _main(argv):
         else:
             print(_txt)
         return 0
-    opts = {"max_verts": 6000, "kompakt": True} if kompakt else {}
-    if rekonstruktiv:
-        opts["rekonstruktiv"] = True
-    if ohne_uvs:
-        opts["include_uvs"] = False
-    if ohne_bilder:
-        opts["embed_images"] = False
-    if ohne_kommentare:
-        opts["comments"] = False
-    if ohne_auto_reduce:
-        opts["auto_reduce"] = False
-    if save_blend:
-        opts["save_blend"] = True
-    if target_verts >= 1000:
-        opts["target_verts"] = target_verts
-    if weld:
-        opts["weld"] = True
-    opts["max_output_mb"] = max_output_mb
-    if jobs is not None:
-        opts["jobs"] = jobs if jobs > 0 else "off"
-    try:
-        code, st = export_blend_to_code(data, filename=os.path.basename(path),
-                                        options=opts)
-    except BlendExportError as e:
-        print(f"ERROR: {e}", file=sys.stderr)
-        return 1
+    opts = {"max_verts": 6000, "kompakt": True} if args.compact else {}
+    opts.update(rekonstruktiv=args.reconstruct, include_uvs=not args.no_uvs,
+                embed_images=not args.no_images,
+                comments=not args.no_comments,
+                auto_reduce=not args.no_auto_reduce,
+                save_blend=args.save_blend, target_verts=args.target_verts,
+                weld=args.weld, max_output_mb=args.max_output_mb)
+    if args.jobs is not None:
+        opts["jobs"] = args.jobs or "off"
+    code, st = export_blend_to_code(data, filename=os.path.basename(path),
+                                    options=opts)
     if out_path:
-        open(out_path, "w", encoding="utf-8").write(code)
+        with open(out_path, "w", encoding="utf-8") as _fh:
+            _fh.write(code)
         print(f"Code written to {out_path} "
               f"({st['code_chars']} chars, {st['objects']} objects)",
               file=sys.stderr)
@@ -9028,7 +12114,7 @@ def _main(argv):
 
 # ======================================================================
 
-# Eingebettete Web-Oberflaeche (index.html)
+# Embedded web interface (index.html)
 
 # ======================================================================
 
@@ -9037,7 +12123,7 @@ INDEX_HTML = r'''<!DOCTYPE html>
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
-<title>Blend → Code — convert .blend to bpy code (build 22.12.2026, with Blender 5.3 support)</title>
+<title>Blend → Code — convert .blend to bpy code</title>
 <style>
   * { box-sizing: border-box; }
   html { color-scheme: dark; }
@@ -9287,6 +12373,7 @@ INDEX_HTML = r'''<!DOCTYPE html>
     chips.push(chip(fmtSize(a.file_size || 0)));
     document.getElementById('analysis').innerHTML = chips.join('');
     var notes = [];
+    if (a.unreadable) notes.push(a.unreadable + ' parts of the file could not be read and are missing in the preview.');
     if (!a.images_count){
       setOpt('optImages', false, false);
       notes.push('“Embed images” is disabled because the file contains no images (that would not lengthen the .py anyway).');
@@ -9559,7 +12646,7 @@ INDEX_HTML = r'''<!DOCTYPE html>
     svgEl.innerHTML = svg || '<div class="small">No preview available for this mesh.</div>';
     updateAnimUI();
   }
-  // ---- Animations-Vorschau (Whole scene mit animierten Objekten) ----
+  // ---- Animation preview (whole scene with animated objects) ----
   function animObjSet(){
     var s = {};
     if (sceneAnim && sceneAnim.objects) sceneAnim.objects.forEach(function(o){ s[o.name] = true; });
@@ -9656,8 +12743,8 @@ INDEX_HTML = r'''<!DOCTYPE html>
       setAnimFrame(animPos);
     });
   }
-  // ---- Interaktiver 3D-Viewer (Canvas: drehen / zoomen / schwenken) ----
-  var VIEW0_EL = 0.61548;  // ~35.26 Grad (isometrische Startansicht wie im SVG)
+  // ---- Interactive 3D viewer (canvas: orbit / zoom / pan) ----
+  var VIEW0_EL = 0.61548;  // ~35.26 degrees (isometric start view as in the SVG)
   function resetView(){
     curView = { az: Math.PI/4, el: VIEW0_EL, dist: 1, tx: 0, ty: 0, fit: true };
   }
@@ -9794,7 +12881,7 @@ INDEX_HTML = r'''<!DOCTYPE html>
       }
       faces.push({ idx: idx, dep: dep/idx.length, inten: inten, fi: f });
     }
-    faces.sort(function(a,b){ return b.dep - a.dep; });  // ferne Flaechen zuerst
+    faces.sort(function(a,b){ return b.dep - a.dep; });  // distant faces first
     var _doStroke = faces.length <= 9000;
     ctx.lineJoin = 'round';
     for (var f2=0;f2<faces.length;f2++){
@@ -10136,10 +13223,10 @@ def _sys_gpu():
 
 
 def _run_benchmark():
-    """System-Check: Hardware-Info + Converter-Timings (CPU-lastig).
+    """System check: hardware and timings of the converter (mostly CPU).
 
-    Liefert (textreport, timings-dict). Die GPU wird vom Converter
-    nicht genutzt (reines CPU/Python); sie wird nur gemeldet.
+    Returns (text report, timings dict). The converter does not use the
+    GPU; it is only reported.
     """
     import platform as _pf
     import time as _time
@@ -10257,26 +13344,18 @@ def _run_benchmark():
     return "\n".join(_L) + "\n", _data
 
 
-# Webserver (Teil der All-in-one-Datei)
+# Web server (part of the all-in-one file)
 # ======================================================================
 import webbrowser as _webbrowser
-import threading
 import urllib.parse as _urlparse
 from http.server import BaseHTTPRequestHandler as _BaseHTTPRequestHandler
-from http.server import ThreadingHTTPServer as _ThreadingHTTPServer
-
-def _env_int(name, default):
-    try:
-        return int(os.environ.get(name, "") or default)
-    except Exception:
-        return default
-
+from http.server import ThreadingHTTPServer
 
 _SINGLE_MAX_UPLOAD = max(1024 * 1024, _env_int("BLEND2CODE_MAX_INPUT_MB", 1024) * 1024 * 1024)
 _SINGLE_LOCK = threading.Lock()
 _JOBS = {}
 _JOBS_LOCK = threading.Lock()
-_JOB_SEQ = [0]
+_LOCAL_NAMES = ("127.0.0.1", "localhost", "::1")
 
 
 def _job_update(job_id, **kw):
@@ -10305,14 +13384,79 @@ def _convert_worker(job_id, data, filename, options):
     except BlendExportError as e:
         _job_update(job_id, state="error", error=str(e))
     except Exception as e:
+        import traceback
+        traceback.print_exc()
         _job_update(job_id, state="error",
                     error=f"Unexpected error while reading the file: {e}")
+
+
 _SINGLE_MODES = {"alles": 100000000, "mittel": 25000, "kompakt": 6000, "rekonstruktiv": 100000000}
 
 
+class _ThreadingHTTPServer(ThreadingHTTPServer):
+    # On Windows this option lets two servers share a port, and requests
+    # reach only one of them
+    allow_reuse_address = os.name != "nt"
+
+
 class _SingleHandler(_BaseHTTPRequestHandler):
-    server_version = "BlendToCode/1.0"
+    server_version = "BlendToCode"
     protocol_version = "HTTP/1.1"
+    timeout = 60  # seconds without any data
+
+    def _allowed(self):
+        """Refuse requests that other web sites make through the browser."""
+        host = self.headers.get("Host") or ""
+        name = (_urlparse.urlsplit("//" + host).hostname or "").lower()
+        origin = self.headers.get("Origin")
+        if (getattr(self.server, "local_only", True)
+                and name not in _LOCAL_NAMES) or (
+                origin and _urlparse.urlsplit(origin).netloc != host):
+            self._refuse(403, "Not allowed from this address.")
+            return False
+        return True
+
+    def _refuse(self, status, message, unread=0):
+        """Error reply. Reads the rest of the upload first, otherwise the
+        browser shows a connection error instead of the message."""
+        try:
+            while unread > 0:
+                chunk = self.rfile.read(min(1024 * 1024, unread))
+                if not chunk:
+                    break
+                unread -= len(chunk)
+        except OSError:
+            pass
+        self.close_connection = True
+        self._send_json(status, {"error": message})
+
+    def _body(self, empty):
+        """The uploaded data; None if an error was sent."""
+        try:
+            length = int(self.headers.get("Content-Length") or 0)
+        except ValueError:
+            length = -1
+        if length <= 0:
+            self._refuse(400, empty)
+            return None
+        if length > _SINGLE_MAX_UPLOAD:
+            self._refuse(413, "File too large (max. "
+                         f"{_SINGLE_MAX_UPLOAD // (1024 * 1024)} MB).", length)
+            return None
+        try:
+            data = self.rfile.read(length)
+        except OSError:
+            data = b""
+        if len(data) < length:
+            self._refuse(400, "The upload is incomplete.")
+            return None
+        return data
+
+    def _filename(self):
+        name = _urlparse.unquote(self.headers.get("X-Filename") or "")
+        name = name.replace("\\", "/").rsplit("/", 1)[-1]
+        name = "".join(c for c in name if c.isprintable())[:200]
+        return name or "scene.blend"
 
     def _send(self, status, body, ctype="application/json; charset=utf-8"):
         if isinstance(body, str):
@@ -10334,6 +13478,8 @@ class _SingleHandler(_BaseHTTPRequestHandler):
             self.send_header("Content-Encoding", _enc)
         self.send_header("Cache-Control", "no-store")
         self.send_header("X-Content-Type-Options", "nosniff")
+        if self.close_connection:
+            self.send_header("Connection", "close")
         self.end_headers()
         if self.command != "HEAD":
             try:
@@ -10348,6 +13494,8 @@ class _SingleHandler(_BaseHTTPRequestHandler):
         sys.stderr.write("[server] %s\n" % (fmt % args))
 
     def do_GET(self):
+        if not self._allowed():
+            return
         parsed = _urlparse.urlparse(self.path)
         path = parsed.path.rstrip("/") or "/"
         if path in ("/", "/index.html"):
@@ -10364,9 +13512,10 @@ class _SingleHandler(_BaseHTTPRequestHandler):
             else:
                 self._send_json(200, _res)
             return
-        if path == "/api/benchmark":
+        if path == "/api/benchmark" and self.command == "GET":
             try:
-                _txt, _data = _run_benchmark()
+                with _SINGLE_LOCK:
+                    _txt, _data = _run_benchmark()
                 self._send_json(200, {"text": _txt, "timings": _data})
             except Exception as _e:
                 self._send_json(500, {"error": "Benchmark failed: %s" % _e})
@@ -10382,58 +13531,45 @@ class _SingleHandler(_BaseHTTPRequestHandler):
     do_HEAD = do_GET
 
     def do_POST(self):
+        if not self._allowed():
+            return
         parsed = _urlparse.urlparse(self.path)
-        if parsed.path.rstrip("/") == "/api/check":
+        path = parsed.path.rstrip("/")
+        if path not in ("/api/check", "/api/analyze", "/api/convert",
+                        "/api/parse"):
             try:
-                _ln = int(self.headers.get("Content-Length") or 0)
+                unread = int(self.headers.get("Content-Length") or 0)
             except ValueError:
-                _ln = 0
-            _raw = self.rfile.read(_ln) if _ln > 0 else b""
+                unread = 0
+            self._refuse(404, "Unknown endpoint.",
+                         unread)
+            return
+        if path == "/api/check":
+            data = self._body("No code received.")
+            if data is None:
+                return
             try:
-                _code = _raw.decode("utf-8")
-                compile(_code, "<code>", "exec")
+                compile(data.decode("utf-8"), "<code>", "exec")
                 self._send_json(200, {"ok": True})
             except SyntaxError as e:
-                self._send_json(200, {"ok": False,
-                                       "error": f"Syntax error in line {e.lineno}: {e.msg}"})
+                self._send_json(200, {"ok": False, "error":
+                                      f"Syntax error in line {e.lineno}: {e.msg}"})
             except Exception as e:
                 self._send_json(200, {"ok": False, "error": str(e)})
             return
-        if parsed.path.rstrip("/") == "/api/analyze":
-            try:
-                length = int(self.headers.get("Content-Length") or 0)
-            except ValueError:
-                length = 0
-            if length > _SINGLE_MAX_UPLOAD:
-                self._send_json(413, {"error": f"File too large (max. {_SINGLE_MAX_UPLOAD // (1024 * 1024)} MB)."})
-                return
-            if length <= 0:
-                self._send_json(400, {"error": "No file received. Please select a .blend file."})
-                return
-            _ba = bytearray()
-            _rest = length
-            while _rest > 0:
-                _chunk = self.rfile.read(min(1024 * 1024, _rest))
-                if not _chunk:
-                    break
-                _ba += _chunk
-                _rest -= len(_chunk)
-            _fname_raw = self.headers.get("X-Filename") or "datei.blend"
-            try:
-                _fname = _urlparse.unquote(_fname_raw)
-            except Exception:
-                _fname = "datei.blend"
+        data = self._body("No file received. Please select a .blend file.")
+        if data is None:
+            return
+        filename = self._filename()
+        if path == "/api/analyze":
             try:
                 with _SINGLE_LOCK:
-                    _res = analyze_blend(bytes(_ba), filename=_fname)
+                    _res = analyze_blend(data, filename=filename)
                 self._send_json(200, _res)
             except BlendExportError as e:
                 self._send_json(400, {"error": str(e)})
             except Exception as e:
                 self._send_json(400, {"error": f"Analysis failed: {e}"})
-            return
-        if parsed.path.rstrip("/") not in ("/api/parse", "/api/convert"):
-            self._send_json(404, {"error": "Unknown endpoint."})
             return
         qs = _urlparse.parse_qs(parsed.query)
 
@@ -10462,43 +13598,16 @@ class _SingleHandler(_BaseHTTPRequestHandler):
             "weld": q("weld", "0") == "1",
             "jobs": int(q("jobs", "0")) if str(q("jobs", "0")).isdigit() and int(q("jobs", "0")) > 0 else 0,
         }
-        try:
-            length = int(self.headers.get("Content-Length") or 0)
-        except ValueError:
-            length = 0
-        if length > _SINGLE_MAX_UPLOAD:
-            self._send_json(413, {"error": f"File too large (max. {_SINGLE_MAX_UPLOAD // (1024 * 1024)} MB)."})
-            return
-        if length <= 0:
-            self._send_json(400, {"error": "No file received. Please select a .blend file."})
-            return
-        _ba = bytearray()
-        _rest = length
-        while _rest > 0:
-            _chunk = self.rfile.read(min(1024 * 1024, _rest))
-            if not _chunk:
-                break
-            _ba += _chunk
-            _rest -= len(_chunk)
-        data = bytes(_ba)
-        fname_raw = self.headers.get("X-Filename") or "datei.blend"
-        try:
-            filename = _urlparse.unquote(fname_raw)
-        except Exception:
-            filename = "datei.blend"
-        if not filename.lower().endswith(".blend"):
-            filename += ".blend"
-        if parsed.path.rstrip("/") == "/api/convert":
+        if path == "/api/convert":
+            _jid = secrets.token_urlsafe(16)
             with _JOBS_LOCK:
-                _JOB_SEQ[0] += 1
-                _jid = "job%d" % _JOB_SEQ[0]
-                if len(_JOBS) > 24:
-                    _done_ids = [_k for _k, _v in list(_JOBS.items())
-                                 if _v.get("state") != "running"]
-                    for _k in _done_ids[:len(_JOBS) - 24]:
-                        _JOBS.pop(_k, None)
+                # Results stay in memory: keep the latest ones only
+                _finished = [k for k, v in _JOBS.items()
+                             if v.get("state") != "running"]
+                for _k in _finished[:-7]:
+                    del _JOBS[_k]
                 _JOBS[_jid] = {"state": "running", "progress": 1,
-                                "stage": "Uploading"}
+                               "stage": "Waiting"}
             _t = threading.Thread(target=_convert_worker,
                                   args=(_jid, data, filename, options),
                                   daemon=True)
@@ -10518,112 +13627,81 @@ class _SingleHandler(_BaseHTTPRequestHandler):
             self._send_json(500, {"error": f"Unexpected error while reading the file: {e}"})
 
 
-def _ensure_zstandard():
-    """Optional-Paket 'zstandard' bei Bedarf automatisch installieren.
-
-    Der Converter laeuft auch ohne (Pure-Python-Decoder); das Modul
-    beschleunigt nur die Dekompression moderner .blend-Dateien.
-    Abschaltbar mit BLEND2CODE_NO_AUTOINSTALL=1. Rueckgabe True, wenn
-    das Modul (nach evtl. Installation) importierbar ist."""
-    try:
-        import zstandard  # noqa: F401
-        return True
-    except Exception:
-        pass
-    if os.environ.get("BLEND2CODE_NO_AUTOINSTALL", "").lower() in ("1", "true", "yes"):
-        print("zstandard: not installed (auto-install disabled) - using built-in decoder.", flush=True)
-        return False
-    print("zstandard not found - installing automatically (one-time, ~1 MB)...", flush=True)
-    _r = None
-    try:
-        import subprocess as _sp
-        _r = _sp.run([sys.executable, "-m", "pip", "install", "--quiet", "zstandard"],
-                     timeout=180, capture_output=True, text=True)
-    except Exception as e:
-        print("zstandard auto-install failed (%s) - continuing with built-in decoder." % e, flush=True)
-        return False
-    try:
-        import zstandard
-        print("zstandard installed (%s)." % getattr(zstandard, "__version__", "?"), flush=True)
-        return True
-    except Exception:
-        print("zstandard auto-install did not take effect - continuing with built-in decoder.", flush=True)
-        if _r is not None and _r.returncode != 0 and _r.stderr:
-            _tail = _r.stderr.strip().splitlines()
-            if _tail:
-                print("pip: " + _tail[-1][:200], flush=True)
-        return False
+def _install_zstandard():
+    """Install the optional package 'zstandard' into this Python."""
+    import subprocess
+    result = subprocess.run(
+        [sys.executable, "-m", "pip", "install", "--quiet", "zstandard"],
+        capture_output=True, text=True)
+    if result.returncode:
+        reason = (result.stderr.strip().splitlines() or ["unknown error"])[-1]
+        print(f"zstandard could not be installed: {reason}\n"
+              "Continuing with the built-in decoder.", file=sys.stderr)
 
 
-def _single_serve(port=8000, open_browser=True):
-    _ensure_zstandard()
+def _single_serve(host="127.0.0.1", port=8000, open_browser=True):
     srv = None
-    last_err = None
-    chosen = port
-    for cand in range(port, port + 21):
+    for cand in range(port, min(port + 21, 65536)):
         try:
-            srv = _ThreadingHTTPServer(("0.0.0.0", cand), _SingleHandler)
-            chosen = cand
+            srv = _ThreadingHTTPServer((host, cand), _SingleHandler)
             break
         except OSError as e:
-            last_err = e
-            continue
+            error = e
+            # Windows reports a port in exclusive use as "no access"
+            busy = (errno.EADDRINUSE, errno.EACCES) if os.name == "nt" \
+                else (errno.EADDRINUSE,)
+            if e.errno not in busy:
+                break
     if srv is None:
-        raise last_err
-    url = f"http://127.0.0.1:{chosen}/"
-    print("Blend -> Code is running: " + url, flush=True)
-    print("Blend -> Code 22.12.2026 (v1.6.0, with Blender 5.3 support)", flush=True)
+        print(f"ERROR: cannot listen on {host}:{port}: "
+              f"{error.strerror or error}", file=sys.stderr)
+        return 1
+    srv.local_only = host in _LOCAL_NAMES
+    shown = "127.0.0.1" if host == "0.0.0.0" else host
+    url = f"http://{shown}:{srv.server_port}/"
+    print(f"Blend -> Code {__version__} is running: {url}", flush=True)
+    if not srv.local_only:
+        print("Everyone who can reach this computer can use it (--host).")
     print("Upload a .blend in the browser, copy the code, paste it into a chat.")
-    print("(Press Ctrl+C to stop)")
+    print("(Press Ctrl+C to stop)", flush=True)
     if open_browser:
-        def _open():
-            try:
-                _webbrowser.open(url)
-            except Exception:
-                pass
-        threading.Timer(1.0, _open).start()
+        timer = threading.Timer(1.0, _webbrowser.open, (url,))
+        timer.daemon = True
+        timer.start()
     try:
         srv.serve_forever()
     except KeyboardInterrupt:
-        print("\nGestoppt.")
+        print("\nStopped.")
+    finally:
+        srv.server_close()
     return 0
 
 
 def _standalone_main(argv):
-    args = list(argv[1:])
-    # CLI-Modus: erste Datei ist eine .blend (oder -h/--help)
-    if args and (args[0].lower().endswith(".blend") or args[0] in ("-h", "--help", "-v", "--version")
-                 or any(a.lower().endswith(".blend") for a in args)):
-        return _main(argv)
-    if "--benchmark" in args:
-        _txt, _data = _run_benchmark()
-        _bi = args.index("--benchmark")
-        _out = args[_bi + 1] if _bi + 1 < len(args) and not args[_bi + 1].startswith("-") else None
-        if _out:
-            with open(_out, "w", encoding="utf-8") as _fh:
-                _fh.write(_txt)
-            print(f"Benchmark report written to {_out}")
+    parser = _arguments()
+    args = parser.parse_args(argv[1:])
+    if args.install_zstandard:
+        _install_zstandard()
+    if args.benchmark is not None:
+        if args.benchmark.lower().endswith((".blend", ".blend1")):
+            parser.error("--benchmark takes the name of a report file and "
+                         "would overwrite this .blend file")
+        text, _data = _run_benchmark()
+        if args.benchmark:
+            with open(args.benchmark, "w", encoding="utf-8") as fh:
+                fh.write(text)
+            print(f"Benchmark report written to {args.benchmark}")
         else:
-            print(_txt, end="" if _txt.endswith("\n") else "\n")
+            print(text.rstrip())
         return 0
-    port = 8000
-    open_browser = True
-    for a in args:
-        if a in ("--no-browser", "--no-open"):
-            open_browser = False
-        elif a in ("--browser", "--open"):
-            open_browser = True
-        else:
-            try:
-                port = int(a)
-            except ValueError:
-                pass
-    if os.environ.get("PORT"):
-        try:
-            port = int(os.environ["PORT"])
-        except ValueError:
-            pass
-    return _single_serve(port=port, open_browser=open_browser)
+    if args.target and not args.target.isdecimal():
+        return _main(args)
+    if args.info or args.out:
+        parser.error("no .blend file given")
+    port = int(args.target) if args.target else _env_int("PORT", 8000)
+    if not 0 < port < 65536:
+        parser.error(f"invalid port: {port}")
+    return _single_serve(args.host, port, not args.no_browser)
 
 
 if __name__ == "__main__":
