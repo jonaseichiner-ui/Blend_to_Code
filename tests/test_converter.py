@@ -113,6 +113,15 @@ def test_size_limit(big, monkeypatch):
     assert len(bpy.data.materials["Mat"].node_tree.nodes) == 2
 
 
+def test_size_limit_packs_before_it_reduces(big):
+    size = len(convert(big, max_output_mb=0)[0])
+    code, stats = convert(big, max_output_mb=size // 1000000)
+    assert stats["output_compressed"] and not stats["reduced"]
+    assert "nothing is lost" in stats["warnings"][0]
+    run(code)
+    assert counts() == {f"Grid{i}": 101 * 101 for i in range(GRIDS)}
+
+
 def test_size_limit_drops_images_before_geometry(tmp_path):
     scenes.new_scene()
     image = bpy.data.images.new("Noise", 700, 700)

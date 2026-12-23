@@ -3,6 +3,41 @@
 All notable changes to this project are documented here.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
+## [1.13.0] - 2026-12-23
+
+Blender 5.2 and 5.3:
+
+- Files from both versions are read and their scripts run there. New are, among
+  others, the nodes Raycast, Light Evaluation, Rasterize Points and those for
+  lists, inputs of Geometry Nodes modifiers in their new form, attributes with
+  one value for the whole mesh, and lights without nodes.
+- Scripts no longer print warnings about settings that Blender 6.0 removes.
+- A script that runs in an older version names what is missing there in one
+  line instead of one line per setting.
+
+The page:
+
+- New look: a clear start, then the viewer at the left and the options at the
+  right. Options have simple names, "Convert now" stays in view, the script is
+  shown in color, and everything fits on a phone.
+- Messages for wrong files say what the file is (ZIP, FBX, picture, ...).
+  Warnings of all files are shown when several are converted.
+- Textures that Blender makes itself no longer count as missing.
+
+Smaller and faster:
+
+- Above the size limit, the script is stored compressed before anything is left
+  out. A mesh with 800,000 points now stays complete; it was cut to 150,000.
+- "Smaller file" is about 2.5 times as fast and the result 7 % smaller for a
+  character with textures.
+- Compressed files are read twice as fast without the package `zstandard`.
+
+Fixed:
+
+- A damaged file could make the program run on without an end and fill the
+  memory.
+- An empty mesh was marked as cut off.
+
 ## [1.12.0] - 2026-12-23
 
 - Tutorial: a button at the top opens eight steps with pictures, from packing

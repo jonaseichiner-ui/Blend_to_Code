@@ -47,6 +47,21 @@ def test_unreadable_files(option, tmp_path):
         assert "Traceback" not in result.stderr
 
 
+@pytest.mark.parametrize("size", [-20, 2 ** 30])
+def test_wrong_block_size_ends(size):
+    """A negative size led back to the same block, without an end."""
+    data = b"BLENDER-v405" + struct.pack("<4siQii", b"DATA", size, 1, 0, 1)
+    with pytest.raises(b2c.BlendExportError, match="damaged"):
+        b2c.export_blend_to_code(data + bytes(64))
+
+
+@pytest.mark.parametrize("data, hint", [
+    (b"Kaydara FBX Binary", "FBX"), (b"PK\x03\x04", "ZIP"), (b"hello", "not a")])
+def test_other_files_are_named(data, hint):
+    with pytest.raises(b2c.BlendExportError, match=hint):
+        b2c.analyze_blend(data + bytes(64))
+
+
 def test_output_must_not_replace_the_input(tmp_path):
     path = tmp_path / "scene.blend"
     path.write_bytes(b"data")

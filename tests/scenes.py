@@ -24,6 +24,18 @@ def add(name, data=None, location=(0, 0, 0), collection=None):
     return obj
 
 
+def node_input(modifier, identifier, value=None):
+    """Read or set an input of a Geometry Nodes modifier."""
+    new = getattr(modifier, "properties", None)  # Blender 5.2+
+    if value is None:
+        return getattr(new.inputs, identifier).value if new \
+            else modifier[identifier]
+    if new:
+        getattr(new.inputs, identifier).value = value
+    else:
+        modifier[identifier] = value
+
+
 def cube_mesh(name="CubeMesh"):
     s = [-1.0, 1.0]
     verts = [(x, y, z) for x in s for y in s for z in s]
@@ -261,8 +273,8 @@ def build_geometry_nodes():
     m = obj.modifiers.new("GN", "NODES")
     m.node_group = ng
     ids = [s.identifier for s in ng.interface.items_tree if s.in_out == "INPUT"]
-    m[ids[1]], m[ids[2]] = 1.0, 7
-    m[ids[3]], m[ids[4]] = target, mat
+    for i, value in enumerate((1.0, 7, target, mat), 1):
+        node_input(m, ids[i], value)
 
 
 def build_lights_cameras():
@@ -616,9 +628,11 @@ def describe():
             props(m, out, f"{p}.mod[{m.name}]")
             if m.type == "NODES" and m.node_group:
                 # identifiers differ in the rebuilt group, so go by position
+                items = m.node_group.interface.items_tree
                 out[f"{p}.mod[{m.name}].inputs"] = [
-                    plain(m[i.identifier]) for i in m.node_group.interface.items_tree
-                    if i.in_out == "INPUT" and i.identifier in m]
+                    plain(node_input(m, i.identifier)) for i in items
+                    if i.in_out == "INPUT"
+                    and i.socket_type != "NodeSocketGeometry"]
         for c in obj.constraints:
             props(c, out, f"{p}.con[{c.name}]")
         for b in obj.pose.bones if obj.pose else []:

@@ -826,8 +826,14 @@ class BlenderFile(object):
         file_block_heads = []
         while end != handle.seek(0, 1) and not end_found:
             buf = handle.read(header_block_size)
-            file_block_head = _unpack_head(buf)
-            
+            file_block_head = _unpack_head(buf) \
+                if len(buf) == header_block_size else None
+            # a wrong size could also lead back, again and again
+            if file_block_head is None or \
+                    not 0 <= file_block_head.size <= end - handle.tell():
+                raise BlenderFileImportException(
+                    'a block does not fit into the file')
+
             # DNA1 indicates the index block of the blend file
             # ENDB indicates the end of the blend file
             if file_block_head.code == b'DNA1':
@@ -1039,7 +1045,7 @@ try:
 except ImportError:  # left out of some builds of Python
     lzma = None
 
-__version__ = "1.12.0"
+__version__ = "1.13.0"
 
 warnings.filterwarnings("ignore")
 
@@ -2047,9 +2053,13 @@ def _packed_text(data, plain=False):
     kind, out = "0", data
     if not plain:
         if lzma is not None:
+            # A short search: for pictures several times as fast as the
+            # preset, and the result is even smaller.
+            quick = {"mf": lzma.MF_HC4, "nice_len": 32, "depth": 8} \
+                if len(data) > 1000000 else {}
             kind, out = "2", lzma.compress(
                 data, lzma.FORMAT_ALONE, filters=[{
-                    "id": lzma.FILTER_LZMA1, "preset": 6, "pb": 0}])
+                    "id": lzma.FILTER_LZMA1, "preset": 6, "pb": 0, **quick}])
         else:
             kind, out = "1", zlib.compress(data, 9)
         if len(out) >= len(data):
@@ -2216,7 +2226,7 @@ class _PzRevBits:
 
 
 def _pz_fse_read_ncount(fwd, max_sym, max_acc_log):
-    """Normalisierte Haeufigkeiten lesen (RFC 8478, Abschnitt 4.1.1)."""
+    """Read the normalized frequencies (RFC 8478, section 4.1.1)."""
     acc_log = fwd.read(4) + 5
     if acc_log > max_acc_log or acc_log > 24:
         raise _PzError("invalid accuracy log")
@@ -2336,7 +2346,7 @@ def _pz_fse_decode_two_state(rev, table, acc_log):
 
 
 def _pz_huff_read_weights(data):
-    """Huffman-Baum: Gewichte lesen + letztes Gewicht deduzieren."""
+    """Huffman tree: read the weights, the last one follows from them."""
     if not data:
         raise _PzError("empty Huffman description")
     hb = data[0]
@@ -2450,6 +2460,7 @@ _PZ_ML_BASE = [c + 3 for c in range(32)] + [35, 37, 39, 41, 43, 47, 51, 59,
                                          65539]
 _PZ_ML_EXTRA = [0] * 32 + [1, 1, 1, 1, 2, 2, 3, 3, 4, 4, 5, 7, 8, 9, 10, 11,
                         12, 13, 14, 15, 16]
+_PZ_OF_BASE, _PZ_OF_EXTRA = [1 << c for c in range(32)], list(range(32))
 _PZ_LL_DEFAULT = [4, 3, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 1, 1, 1,
                2, 2, 2, 2, 2, 2, 2, 2, 2, 3, 2, 1, 1, 1, 1, 1,
                -1, -1, -1, -1]
@@ -2498,7 +2509,7 @@ def _pz_read_fse_table(data, pos, kind, max_sym, max_acc, prev):
 
 
 def _pz_decode_literals(block, prev_huff):
-    """Gibt (literals, consumed_bytes, huff_state) zurueck."""
+    """Returns (literals, consumed_bytes, huff_state)."""
     b0 = block[0]
     lit_type = b0 & 3
     sf = (b0 >> 2) & 3
@@ -2594,38 +2605,69 @@ def _pz_decode_block(block, out, frame_start, rep, state):
     kinds = (("ll", (modes >> 6) & 3, 35, 9, state.get("ll")),
              ("of", (modes >> 4) & 3, 31, 8, state.get("of")),
              ("ml", (modes >> 2) & 3, 52, 9, state.get("ml")))
-    tables = {}
+    tables, bits = [], []
     for kind_name, mode, max_sym, max_acc, prev in kinds:
-        table, acc, pos2, tobj = _pz_read_fse_table(
+        table, acc, pos, tobj = _pz_read_fse_table(
             seq, pos, (kind_name, mode), max_sym, max_acc, prev)
-        tables[kind_name] = (table, acc, tobj)
         state[kind_name] = tobj
-        pos = pos2
-    rev = _PzRevBits(seq[pos:])
-
-    def init_state(name):
-        table, acc, tobj = tables[name]
+        # One row per state: extra bits and base of the length or offset,
+        # then number of bits and base for the next state
+        base, extra = {"ll": (_PZ_LL_BASE, _PZ_LL_EXTRA),
+                       "ml": (_PZ_ML_BASE, _PZ_ML_EXTRA),
+                       "of": (_PZ_OF_BASE, _PZ_OF_EXTRA)}[kind_name]
         if tobj[0] == "rle":
-            return 0
-        return rev.read(acc)
-
-    st_ll = init_state("ll")
-    st_of = init_state("of")
-    st_ml = init_state("ml")
+            tables.append([(extra[tobj[1]], base[tobj[1]], 0, 0)])
+        else:
+            tables.append([(extra[y], base[y], n, x)
+                           for y, n, x in zip(*table)])
+        bits.append(acc)
+    t_ll, t_of, t_ml = tables
+    # The bits are read backwards. 16 empty bytes in front, so that there is
+    # always enough to read at once.
+    first = 128
+    at = _PzRevBits(seq[pos:]).pos + first
+    data = bytes(16) + seq[pos:] + bytes(12)
+    word = struct.Struct("<Q").unpack_from
+    start = []
+    for acc in bits:
+        at -= acc
+        if at < first:
+            raise _PzError("the sequences end early")
+        start.append(word(data, at >> 3)[0] >> (at & 7)
+                     & ((1 << acc) - 1))
+    st_ll, st_of, st_ml = start
     lit_pos = 0
     rep = list(rep)
-    for i in range(nb_seq):
-        # Symbols of the current state
-        t_ll, _, tobj_ll = tables["ll"]
-        t_ml, _, tobj_ml = tables["ml"]
-        t_of, _, tobj_of = tables["of"]
-        ll_sym = tobj_ll[1] if tobj_ll[0] == "rle" else t_ll[0][st_ll]
-        ml_sym = tobj_ml[1] if tobj_ml[0] == "rle" else t_ml[0][st_ml]
-        of_sym = tobj_of[1] if tobj_of[0] == "rle" else t_of[0][st_of]
-        # Extra-Bits in Reihenfolge Offset, Match, Literal
-        of_val = (1 << of_sym) + rev.read(of_sym)
-        ml_len = _PZ_ML_BASE[ml_sym] + rev.read(_PZ_ML_EXTRA[ml_sym])
-        ll_len = _PZ_LL_BASE[ll_sym] + rev.read(_PZ_LL_EXTRA[ll_sym])
+    for i in range(nb_seq, 0, -1):
+        of_bits, of_val, of_n, of_next = t_of[st_of]
+        ml_bits, ml_len, ml_n, ml_next = t_ml[st_ml]
+        ll_bits, ll_len, ll_n, ll_next = t_ll[st_ll]
+        # All bits of a sequence at once: offset, match and literal length,
+        # then the states (not after the last one)
+        if i == 1:
+            of_n = ml_n = ll_n = 0
+        left = of_bits + ml_bits + ll_bits + ll_n + ml_n + of_n
+        at -= left
+        if at < first:
+            raise _PzError("the sequences end early")
+        if left <= 56:
+            x = word(data, at >> 3)[0] >> (at & 7)
+        else:
+            x = int.from_bytes(data[at >> 3:(at >> 3) + 12], "little") \
+                >> (at & 7)
+        left -= of_bits
+        of_val += x >> left & ((1 << of_bits) - 1)
+        if ml_bits:
+            left -= ml_bits
+            ml_len += x >> left & ((1 << ml_bits) - 1)
+        if ll_bits:
+            left -= ll_bits
+            ll_len += x >> left & ((1 << ll_bits) - 1)
+        left -= ll_n
+        st_ll = ll_next + (x >> left & ((1 << ll_n) - 1))
+        left -= ml_n
+        st_ml = ml_next + (x >> left & ((1 << ml_n) - 1))
+        st_of = of_next + (x & ((1 << of_n) - 1))
         # Execute
         out += literals[lit_pos:lit_pos + ll_len]
         lit_pos += ll_len
@@ -2676,15 +2718,6 @@ def _pz_decode_block(block, out, frame_start, rep, state):
                 rep[1] = rep[0]
                 rep[0] = offset
             # of_val == 1: RO1 chosen -> unchanged
-            # Update the states (LL, ML, OF), not needed after the last
-            # sequence
-        if i < nb_seq - 1:
-            if tobj_ll[0] == "fse":
-                st_ll = t_ll[2][st_ll] + rev.read(t_ll[1][st_ll])
-            if tobj_ml[0] == "fse":
-                st_ml = t_ml[2][st_ml] + rev.read(t_ml[1][st_ml])
-            if tobj_of[0] == "fse":
-                st_of = t_of[2][st_of] + rev.read(t_of[1][st_of])
     out += literals[lit_pos:]
     return rep
 
@@ -2825,20 +2858,19 @@ def _zstd_decompress_any(data):
 
 
 def _magic_hint(data):
-    """Recognize the file format by its first bytes (for error messages)."""
-    if data[:4] == b"\x28\xb5\x2f\xfd":
-        return "zstd"
-    if data[:3] == b"\x1f\x8b\x08":
-        return "gzip"
-    if data[:6] == b"\xfd7zXZ\x00":
-        return "xz/LZMA"
-    if data[:4] == b"PK\x03\x04":
-        return "ZIP"
-    if data[:7] == b"BLENDER" and len(data) > 9 and 48 <= data[7] <= 57:
-        return "BLENDER (format since Blender 5.0)"
-    if data[:7] == b"BLENDER":
-        return "BLENDER header with invalid architecture or byte order"
-    return "unknown"
+    """What a file is that is not a .blend, by its first bytes."""
+    for start, name in (
+            (b"PK\x03\x04", "a ZIP archive: unpack it first"),
+            (b"Rar!", "a RAR archive: unpack it first"),
+            (b"7z\xbc\xaf", "a 7-Zip archive: unpack it first"),
+            (b"Kaydara FBX", "an FBX file: import it in Blender and save it"),
+            (b"glTF", "a GLB file: import it in Blender and save it"),
+            (b"\x89PNG", "a picture"), (b"\xff\xd8\xff", "a picture"),
+            (b"\x1f\x8b", "a compressed file of another program"),
+            (b"import bpy", "a script that was already converted")):
+        if data.startswith(start):
+            return name
+    return ""
 
 
 _DECOMPRESS_CACHE = {}
@@ -2920,10 +2952,10 @@ def _decompress_blend_uncached(data):
             if _is_xz:
                 raise BlendExportError(
                     f"The LZMA data could not be decompressed: {e}")
+    kind = _magic_hint(data)
     raise BlendExportError(
-        "This is not a .blend file (no BLENDER header). "
-        f"Detected format: {_magic_hint(data)}; first bytes: {data[:16]!r}. "
-        "Please use the original file as saved by Blender.")
+        "This is not a .blend file" + (f", it looks like {kind}" if kind else "")
+        + ". Please use the original file as saved by Blender.")
 
 
 # ----------------------------------------------------------------------
@@ -3037,7 +3069,7 @@ CONSTRAINT_TYPE_MAP = {
 # ----------------------------------------------------------------------
 
 # BEGIN GENERATED FIELD MAPS
-# Measured with tools/generate_field_maps.py on Blender 5.0.1, 4.5.18 LTS, 4.2.23 LTS. Do not edit by hand.
+# Measured with tools/generate_field_maps.py on Blender 5.3.1, 5.2.6 LTS, 5.0.1, 4.5.18 LTS, 4.2.23 LTS. Do not edit by hand.
 DNA_CLASS_TYPES = {
     'ArmatureGpencilModifierData': 'GPMOD/GP_ARMATURE',
     'ArmatureModifierData': 'MOD/ARMATURE',
@@ -3182,13 +3214,13 @@ DNA_CLASS_TYPES = {
 }
 KNOWN_NODE_TYPES = set("""
 CompositorNodeAlphaOver CompositorNodeAntiAliasing CompositorNodeBilateralblur
-CompositorNodeBlur CompositorNodeBokehBlur CompositorNodeBokehImage
-CompositorNodeBoxMask CompositorNodeBrightContrast CompositorNodeChannelMatte
-CompositorNodeChromaMatte CompositorNodeColorBalance
-CompositorNodeColorCorrection CompositorNodeColorMatte
-CompositorNodeColorSpill CompositorNodeCombHSVA CompositorNodeCombRGBA
-CompositorNodeCombYCCA CompositorNodeCombYUVA CompositorNodeCombineColor
-CompositorNodeCombineXYZ CompositorNodeComposite
+CompositorNodeBlankImage CompositorNodeBlur CompositorNodeBokehBlur
+CompositorNodeBokehImage CompositorNodeBoxMask CompositorNodeBrightContrast
+CompositorNodeChannelMatte CompositorNodeChromaMatte
+CompositorNodeColorBalance CompositorNodeColorCorrection
+CompositorNodeColorMatte CompositorNodeColorSpill CompositorNodeCombHSVA
+CompositorNodeCombRGBA CompositorNodeCombYCCA CompositorNodeCombYUVA
+CompositorNodeCombineColor CompositorNodeCombineXYZ CompositorNodeComposite
 CompositorNodeConvertColorSpace CompositorNodeConvertToDisplay
 CompositorNodeConvolve CompositorNodeCornerPin CompositorNodeCrop
 CompositorNodeCryptomatte CompositorNodeCryptomatteV2 CompositorNodeCurveRGB
@@ -3203,16 +3235,17 @@ CompositorNodeImageCoordinates CompositorNodeImageInfo CompositorNodeInpaint
 CompositorNodeInvert CompositorNodeKeying CompositorNodeKeyingScreen
 CompositorNodeKuwahara CompositorNodeLensdist CompositorNodeLevels
 CompositorNodeLumaMatte CompositorNodeMapRange CompositorNodeMapUV
-CompositorNodeMapValue CompositorNodeMask CompositorNodeMath
-CompositorNodeMixRGB CompositorNodeMovieClip CompositorNodeMovieDistortion
-CompositorNodeNormal CompositorNodeNormalize CompositorNodeOutputFile
-CompositorNodePixelate CompositorNodePlaneTrackDeform CompositorNodePosterize
-CompositorNodePremulKey CompositorNodeRGB CompositorNodeRGBToBW
-CompositorNodeRLayers CompositorNodeRelativeToPixel CompositorNodeRotate
-CompositorNodeScale CompositorNodeSceneTime CompositorNodeSepHSVA
-CompositorNodeSepRGBA CompositorNodeSepYCCA CompositorNodeSepYUVA
-CompositorNodeSeparateColor CompositorNodeSeparateXYZ CompositorNodeSetAlpha
-CompositorNodeSplit CompositorNodeStabilize CompositorNodeSunBeams
+CompositorNodeMapValue CompositorNodeMask CompositorNodeMaskToSDF
+CompositorNodeMath CompositorNodeMixRGB CompositorNodeMovieClip
+CompositorNodeMovieDistortion CompositorNodeNormal CompositorNodeNormalize
+CompositorNodeOutputFile CompositorNodePixelate CompositorNodePlaneTrackDeform
+CompositorNodePosterize CompositorNodePremulKey CompositorNodeRGB
+CompositorNodeRGBToBW CompositorNodeRLayers CompositorNodeRelativeToPixel
+CompositorNodeRotate CompositorNodeScale CompositorNodeSceneTime
+CompositorNodeSepHSVA CompositorNodeSepRGBA CompositorNodeSepYCCA
+CompositorNodeSepYUVA CompositorNodeSeparateColor CompositorNodeSeparateXYZ
+CompositorNodeSequencerStripInfo CompositorNodeSetAlpha CompositorNodeSplit
+CompositorNodeStabilize CompositorNodeStringToImage CompositorNodeSunBeams
 CompositorNodeSwitch CompositorNodeSwitchView CompositorNodeTexture
 CompositorNodeTime CompositorNodeTonemap CompositorNodeTrackPos
 CompositorNodeTransform CompositorNodeTranslate CompositorNodeValToRGB
@@ -3223,27 +3256,33 @@ FunctionNodeAxisAngleToRotation FunctionNodeBitMath FunctionNodeBooleanMath
 FunctionNodeCombineColor FunctionNodeCombineMatrix
 FunctionNodeCombineTransform FunctionNodeCompare FunctionNodeEulerToRotation
 FunctionNodeFindInString FunctionNodeFloatToInt FunctionNodeFormatString
-FunctionNodeHashValue FunctionNodeInputBool FunctionNodeInputColor
-FunctionNodeInputInt FunctionNodeInputRotation
+FunctionNodeGetVectorComponent FunctionNodeHashValue FunctionNodeInputBool
+FunctionNodeInputColor FunctionNodeInputInt FunctionNodeInputIntVector
+FunctionNodeInputMenu FunctionNodeInputRotation
 FunctionNodeInputSpecialCharacters FunctionNodeInputString
 FunctionNodeInputVector FunctionNodeIntegerMath FunctionNodeInvertMatrix
 FunctionNodeInvertRotation FunctionNodeMatchString
-FunctionNodeMatrixDeterminant FunctionNodeMatrixMultiply
+FunctionNodeMatrixDeterminant FunctionNodeMatrixMultiply FunctionNodeMatrixSVD
 FunctionNodeProjectPoint FunctionNodeQuaternionToRotation
-FunctionNodeRandomValue FunctionNodeReplaceString FunctionNodeRotateEuler
-FunctionNodeRotateRotation FunctionNodeRotateVector
+FunctionNodeRandomValue FunctionNodeReplaceString FunctionNodeReverseString
+FunctionNodeRotateEuler FunctionNodeRotateRotation FunctionNodeRotateVector
 FunctionNodeRotationToAxisAngle FunctionNodeRotationToEuler
 FunctionNodeRotationToQuaternion FunctionNodeSeparateColor
 FunctionNodeSeparateMatrix FunctionNodeSeparateTransform
-FunctionNodeSliceString FunctionNodeStringLength FunctionNodeStringToValue
+FunctionNodeSetStringCase FunctionNodeSliceString FunctionNodeSplitString
+FunctionNodeStringLength FunctionNodeStringToValue
 FunctionNodeTransformDirection FunctionNodeTransformPoint
-FunctionNodeTransposeMatrix FunctionNodeValueToString
+FunctionNodeTransposeMatrix FunctionNodeTrimString FunctionNodeValueToString
 GeometryNodeAccumulateField GeometryNodeAttributeDomainSize
 GeometryNodeAttributeStatistic GeometryNodeBake GeometryNodeBlurAttribute
-GeometryNodeBoundBox GeometryNodeCameraInfo GeometryNodeCaptureAttribute
-GeometryNodeClosureInput GeometryNodeClosureOutput GeometryNodeCollectionInfo
-GeometryNodeCombineBundle GeometryNodeConvexHull GeometryNodeCornersOfEdge
-GeometryNodeCornersOfFace GeometryNodeCornersOfVertex GeometryNodeCurveArc
+GeometryNodeBoneInfo GeometryNodeBoundBox GeometryNodeCameraInfo
+GeometryNodeCaptureAttribute GeometryNodeClosureInput
+GeometryNodeClosureOutput GeometryNodeClosureToList
+GeometryNodeClusterByConnected GeometryNodeClusterByDistance
+GeometryNodeCollectionChildren GeometryNodeCollectionInfo
+GeometryNodeCombineBundle GeometryNodeCombineList GeometryNodeConstructCurves
+GeometryNodeConvexHull GeometryNodeCornersOfEdge GeometryNodeCornersOfFace
+GeometryNodeCornersOfVertex GeometryNodeCubeGridTopology GeometryNodeCurveArc
 GeometryNodeCurveEndpointSelection GeometryNodeCurveHandleTypeSelection
 GeometryNodeCurveLength GeometryNodeCurveOfPoint
 GeometryNodeCurvePrimitiveBezierSegment GeometryNodeCurvePrimitiveCircle
@@ -3260,23 +3299,33 @@ GeometryNodeEdgesOfCorner GeometryNodeEdgesOfVertex
 GeometryNodeEdgesToFaceGroups GeometryNodeEvaluateClosure
 GeometryNodeExtrudeMesh GeometryNodeFaceOfCorner GeometryNodeFieldAtIndex
 GeometryNodeFieldAverage GeometryNodeFieldMinAndMax GeometryNodeFieldOnDomain
-GeometryNodeFieldToGrid GeometryNodeFieldVariance GeometryNodeFillCurve
-GeometryNodeFilletCurve GeometryNodeFlipFaces
-GeometryNodeForeachGeometryElementInput
-GeometryNodeForeachGeometryElementOutput GeometryNodeGeometryToInstance
-GeometryNodeGetNamedGrid GeometryNodeGizmoDial GeometryNodeGizmoLinear
-GeometryNodeGizmoTransform GeometryNodeGreasePencilToCurves
-GeometryNodeGridAdvect GeometryNodeGridCurl GeometryNodeGridDivergence
-GeometryNodeGridGradient GeometryNodeGridInfo GeometryNodeGridLaplacian
-GeometryNodeGridPrune GeometryNodeGridToMesh GeometryNodeGridVoxelize
-GeometryNodeGroup GeometryNodeImageInfo GeometryNodeImageTexture
-GeometryNodeImportCSV GeometryNodeImportOBJ GeometryNodeImportPLY
-GeometryNodeImportSTL GeometryNodeImportText GeometryNodeImportVDB
-GeometryNodeIndexOfNearest GeometryNodeIndexSwitch
-GeometryNodeInputActiveCamera GeometryNodeInputCollection
-GeometryNodeInputCurveHandlePositions GeometryNodeInputCurveTilt
-GeometryNodeInputEdgeSmooth GeometryNodeInputID GeometryNodeInputImage
-GeometryNodeInputIndex GeometryNodeInputInstanceBounds
+GeometryNodeFieldToGrid GeometryNodeFieldToList GeometryNodeFieldVariance
+GeometryNodeFillCurve GeometryNodeFilletCurve GeometryNodeFilterList
+GeometryNodeFlipFaces GeometryNodeForeachGeometryElementInput
+GeometryNodeForeachGeometryElementOutput GeometryNodeGeometryMaterials
+GeometryNodeGeometryToInstance GeometryNodeGetAttributeNames
+GeometryNodeGetGeometryBundle GeometryNodeGetGeometryComponent
+GeometryNodeGetGridNames GeometryNodeGetNamedGrid GeometryNodeGizmoDial
+GeometryNodeGizmoLinear GeometryNodeGizmoTransform
+GeometryNodeGreasePencilColor GeometryNodeGreasePencilDrawTime
+GeometryNodeGreasePencilFillID GeometryNodeGreasePencilOpacity
+GeometryNodeGreasePencilStrokeSoftness
+GeometryNodeGreasePencilStrokeVisibility GeometryNodeGreasePencilToCurves
+GeometryNodeGridAdvect GeometryNodeGridClip GeometryNodeGridCurl
+GeometryNodeGridDeactivateVoxels GeometryNodeGridDilateAndErode
+GeometryNodeGridDivergence GeometryNodeGridGradient GeometryNodeGridInfo
+GeometryNodeGridLaplacian GeometryNodeGridMean GeometryNodeGridMedian
+GeometryNodeGridPrune GeometryNodeGridSolvePoisson GeometryNodeGridToMesh
+GeometryNodeGridToPoints GeometryNodeGridTopologyBoolean
+GeometryNodeGridVoxelize GeometryNodeGroup GeometryNodeImageInfo
+GeometryNodeImageTexture GeometryNodeImportCSV GeometryNodeImportOBJ
+GeometryNodeImportPLY GeometryNodeImportSPZ GeometryNodeImportSTL
+GeometryNodeImportText GeometryNodeImportVDB GeometryNodeIndexOfNearest
+GeometryNodeIndexSwitch GeometryNodeInputActiveCamera
+GeometryNodeInputCollection GeometryNodeInputCurveHandlePositions
+GeometryNodeInputCurveTilt GeometryNodeInputEdgeSmooth GeometryNodeInputFont
+GeometryNodeInputID GeometryNodeInputImage GeometryNodeInputIndex
+GeometryNodeInputInstanceBounds GeometryNodeInputInstanceReference
 GeometryNodeInputInstanceRotation GeometryNodeInputInstanceScale
 GeometryNodeInputMaterial GeometryNodeInputMaterialIndex
 GeometryNodeInputMeshEdgeAngle GeometryNodeInputMeshEdgeNeighbors
@@ -3294,17 +3343,19 @@ GeometryNodeInstancesToPoints GeometryNodeInterpolateCurves
 GeometryNodeIsViewport GeometryNodeJoinGeometry GeometryNodeList
 GeometryNodeListGetItem GeometryNodeListLength GeometryNodeMaterialSelection
 GeometryNodeMenuSwitch GeometryNodeMergeByDistance GeometryNodeMergeLayers
-GeometryNodeMeshBoolean GeometryNodeMeshCircle GeometryNodeMeshCone
-GeometryNodeMeshCube GeometryNodeMeshCylinder
-GeometryNodeMeshFaceSetBoundaries GeometryNodeMeshGrid
-GeometryNodeMeshIcoSphere GeometryNodeMeshLine GeometryNodeMeshToCurve
-GeometryNodeMeshToDensityGrid GeometryNodeMeshToPoints
+GeometryNodeMergePoints GeometryNodeMeshBevel GeometryNodeMeshBoolean
+GeometryNodeMeshCircle GeometryNodeMeshCone GeometryNodeMeshCube
+GeometryNodeMeshCylinder GeometryNodeMeshFaceSetBoundaries
+GeometryNodeMeshGrid GeometryNodeMeshIcoSphere GeometryNodeMeshLine
+GeometryNodeMeshToCurve GeometryNodeMeshToDensityGrid GeometryNodeMeshToPoints
 GeometryNodeMeshToSDFGrid GeometryNodeMeshToVolume GeometryNodeMeshUVSphere
-GeometryNodeObjectInfo GeometryNodeOffsetCornerInFace
-GeometryNodeOffsetPointInCurve GeometryNodePoints GeometryNodePointsOfCurve
+GeometryNodeNURBSOrder GeometryNodeNURBSWeight GeometryNodeObjectInfo
+GeometryNodeOffsetCornerInFace GeometryNodeOffsetPointInCurve
+GeometryNodePoints GeometryNodePointsOfCurve GeometryNodePointsSetType
 GeometryNodePointsToCurves GeometryNodePointsToSDFGrid
 GeometryNodePointsToVertices GeometryNodePointsToVolume GeometryNodeProximity
-GeometryNodeRaycast GeometryNodeRealizeInstances GeometryNodeRemoveAttribute
+GeometryNodeRasterizePoints GeometryNodeRaycast GeometryNodeRealizeInstances
+GeometryNodeRemoveAttribute GeometryNodeRenameAttribute
 GeometryNodeRepeatInput GeometryNodeRepeatOutput GeometryNodeReplaceMaterial
 GeometryNodeResampleCurve GeometryNodeReverseCurve GeometryNodeRotateInstances
 GeometryNodeSDFGridBoolean GeometryNodeSDFGridFillet
@@ -3312,33 +3363,38 @@ GeometryNodeSDFGridLaplacian GeometryNodeSDFGridMean
 GeometryNodeSDFGridMeanCurvature GeometryNodeSDFGridMedian
 GeometryNodeSDFGridOffset GeometryNodeSampleCurve GeometryNodeSampleGrid
 GeometryNodeSampleGridIndex GeometryNodeSampleIndex GeometryNodeSampleNearest
-GeometryNodeSampleNearestSurface GeometryNodeSampleUVSurface
-GeometryNodeScaleElements GeometryNodeScaleInstances GeometryNodeSelfObject
-GeometryNodeSeparateBundle GeometryNodeSeparateComponents
-GeometryNodeSeparateGeometry GeometryNodeSetCurveHandlePositions
-GeometryNodeSetCurveNormal GeometryNodeSetCurveRadius GeometryNodeSetCurveTilt
-GeometryNodeSetGeometryName GeometryNodeSetGreasePencilColor
-GeometryNodeSetGreasePencilDepth GeometryNodeSetGreasePencilSoftness
-GeometryNodeSetGridBackground GeometryNodeSetGridTransform GeometryNodeSetID
+GeometryNodeSampleNearestSurface GeometryNodeSampleSoundFrequencies
+GeometryNodeSampleUVSurface GeometryNodeScaleElements
+GeometryNodeScaleInstances GeometryNodeSelfObject GeometryNodeSeparateBundle
+GeometryNodeSeparateComponents GeometryNodeSeparateGeometry
+GeometryNodeSetCurveHandlePositions GeometryNodeSetCurveNormal
+GeometryNodeSetCurveRadius GeometryNodeSetCurveTilt
+GeometryNodeSetGeometryBundle GeometryNodeSetGeometryName
+GeometryNodeSetGreasePencilColor GeometryNodeSetGreasePencilDepth
+GeometryNodeSetGreasePencilSoftness GeometryNodeSetGridBackground
+GeometryNodeSetGridTransform GeometryNodeSetID
 GeometryNodeSetInstanceTransform GeometryNodeSetMaterial
 GeometryNodeSetMaterialIndex GeometryNodeSetMeshNormal
+GeometryNodeSetNURBSOrder GeometryNodeSetNURBSWeight
 GeometryNodeSetPointRadius GeometryNodeSetPosition GeometryNodeSetShadeSmooth
 GeometryNodeSetSplineCyclic GeometryNodeSetSplineResolution
 GeometryNodeSimulationInput GeometryNodeSimulationOutput
-GeometryNodeSortElements GeometryNodeSplineLength GeometryNodeSplineParameter
-GeometryNodeSplitEdges GeometryNodeSplitToInstances
-GeometryNodeStoreNamedAttribute GeometryNodeStoreNamedGrid
-GeometryNodeStringJoin GeometryNodeStringToCurves GeometryNodeSubdivideCurve
-GeometryNodeSubdivideMesh GeometryNodeSubdivisionSurface GeometryNodeSwitch
+GeometryNodeSortElements GeometryNodeSortList GeometryNodeSplineLength
+GeometryNodeSplineParameter GeometryNodeSplitEdges
+GeometryNodeSplitToInstances GeometryNodeStoreNamedAttribute
+GeometryNodeStoreNamedGrid GeometryNodeStringJoin GeometryNodeStringToCurves
+GeometryNodeSubdivideCurve GeometryNodeSubdivideMesh
+GeometryNodeSubdivisionSurface GeometryNodeSwitch GeometryNodeTagFilter
 GeometryNodeTool3DCursor GeometryNodeToolActiveElement GeometryNodeToolFaceSet
 GeometryNodeToolMousePosition GeometryNodeToolSelection
-GeometryNodeToolSetFaceSet GeometryNodeToolSetSelection GeometryNodeTransform
+GeometryNodeToolSetFaceSet GeometryNodeToolSetSelection
+GeometryNodeTransferAttributes GeometryNodeTransform
 GeometryNodeTranslateInstances GeometryNodeTriangulate GeometryNodeTrimCurve
 GeometryNodeUVPackIslands GeometryNodeUVTangent GeometryNodeUVUnwrap
 GeometryNodeVertexOfCorner GeometryNodeViewer GeometryNodeViewportTransform
 GeometryNodeVolumeCube GeometryNodeVolumeToMesh GeometryNodeWarning
-ShaderNodeAddShader ShaderNodeAmbientOcclusion ShaderNodeAttribute
-ShaderNodeBackground ShaderNodeBevel ShaderNodeBlackbody
+GeometryNodeXPBDSolver ShaderNodeAddShader ShaderNodeAmbientOcclusion
+ShaderNodeAttribute ShaderNodeBackground ShaderNodeBevel ShaderNodeBlackbody
 ShaderNodeBrightContrast ShaderNodeBsdfAnisotropic ShaderNodeBsdfDiffuse
 ShaderNodeBsdfGlass ShaderNodeBsdfHair ShaderNodeBsdfHairPrincipled
 ShaderNodeBsdfMetallic ShaderNodeBsdfPrincipled ShaderNodeBsdfRayPortal
@@ -3349,22 +3405,24 @@ ShaderNodeCombineHSV ShaderNodeCombineRGB ShaderNodeCombineXYZ
 ShaderNodeDisplacement ShaderNodeEeveeSpecular ShaderNodeEmission
 ShaderNodeFloatCurve ShaderNodeFresnel ShaderNodeGamma ShaderNodeGroup
 ShaderNodeHairInfo ShaderNodeHoldout ShaderNodeHueSaturation ShaderNodeInvert
-ShaderNodeLayerWeight ShaderNodeLightFalloff ShaderNodeLightPath
-ShaderNodeMapRange ShaderNodeMapping ShaderNodeMath ShaderNodeMix
-ShaderNodeMixRGB ShaderNodeMixShader ShaderNodeNewGeometry ShaderNodeNormal
-ShaderNodeNormalMap ShaderNodeObjectInfo ShaderNodeOutputAOV
-ShaderNodeOutputLight ShaderNodeOutputLineStyle ShaderNodeOutputMaterial
-ShaderNodeOutputWorld ShaderNodeParticleInfo ShaderNodePointInfo ShaderNodeRGB
-ShaderNodeRGBCurve ShaderNodeRGBToBW ShaderNodeRadialTiling ShaderNodeScript
+ShaderNodeLayerWeight ShaderNodeLightAccumulation ShaderNodeLightEvaluation
+ShaderNodeLightFalloff ShaderNodeLightInfo ShaderNodeLightIterInternalInput
+ShaderNodeLightIterInternalOutput ShaderNodeLightPath ShaderNodeMapRange
+ShaderNodeMapping ShaderNodeMath ShaderNodeMix ShaderNodeMixRGB
+ShaderNodeMixShader ShaderNodeNewGeometry ShaderNodeNormal ShaderNodeNormalMap
+ShaderNodeObjectInfo ShaderNodeOutputAOV ShaderNodeOutputLight
+ShaderNodeOutputLineStyle ShaderNodeOutputMaterial ShaderNodeOutputWorld
+ShaderNodeParticleInfo ShaderNodePointInfo ShaderNodeRGB ShaderNodeRGBCurve
+ShaderNodeRGBToBW ShaderNodeRadialTiling ShaderNodeRaycast ShaderNodeScript
 ShaderNodeSeparateColor ShaderNodeSeparateHSV ShaderNodeSeparateRGB
-ShaderNodeSeparateXYZ ShaderNodeShaderToRGB ShaderNodeSqueeze
-ShaderNodeSubsurfaceScattering ShaderNodeTangent ShaderNodeTexBrick
-ShaderNodeTexChecker ShaderNodeTexCoord ShaderNodeTexEnvironment
-ShaderNodeTexGabor ShaderNodeTexGradient ShaderNodeTexIES ShaderNodeTexImage
-ShaderNodeTexMagic ShaderNodeTexNoise ShaderNodeTexPointDensity
-ShaderNodeTexSky ShaderNodeTexVoronoi ShaderNodeTexWave
-ShaderNodeTexWhiteNoise ShaderNodeUVAlongStroke ShaderNodeUVMap
-ShaderNodeValToRGB ShaderNodeValue ShaderNodeVectorCurve
+ShaderNodeSeparateXYZ ShaderNodeShaderToRGB ShaderNodeShadowRaycast
+ShaderNodeSqueeze ShaderNodeSubsurfaceScattering ShaderNodeTangent
+ShaderNodeTexBrick ShaderNodeTexChecker ShaderNodeTexCoord
+ShaderNodeTexEnvironment ShaderNodeTexGabor ShaderNodeTexGradient
+ShaderNodeTexIES ShaderNodeTexImage ShaderNodeTexMagic ShaderNodeTexNoise
+ShaderNodeTexPointDensity ShaderNodeTexSky ShaderNodeTexVoronoi
+ShaderNodeTexWave ShaderNodeTexWhiteNoise ShaderNodeUVAlongStroke
+ShaderNodeUVMap ShaderNodeValToRGB ShaderNodeValue ShaderNodeVectorCurve
 ShaderNodeVectorDisplacement ShaderNodeVectorMath ShaderNodeVectorRotate
 ShaderNodeVectorTransform ShaderNodeVertexColor ShaderNodeVolumeAbsorption
 ShaderNodeVolumeCoefficients ShaderNodeVolumeInfo ShaderNodeVolumePrincipled
@@ -3493,6 +3551,10 @@ MENU_INPUTS = {
         'Extension X': {0: 'Clip', 1: 'Extend', 2: 'Repeat'},
         'Extension Y': {0: 'Clip', 1: 'Extend', 2: 'Repeat'},
     },
+    'CompositorNodeStringToImage': {
+        'Horizontal Alignment': {0: 'Left', 1: 'Center', 2: 'Right'},
+        'Vertical Alignment': {0: 'Top', 1: 'Top Baseline', 2: 'Middle', 3: 'Bottom Baseline', 4: 'Bottom'},
+    },
     'CompositorNodeTonemap': {
         'Type': {1: 'R/D Photoreceptor', 0: 'Rh Simple'},
     },
@@ -3509,33 +3571,74 @@ MENU_INPUTS = {
         'Extension X': {0: 'Clip', 1: 'Extend', 2: 'Repeat'},
         'Extension Y': {0: 'Clip', 1: 'Extend', 2: 'Repeat'},
     },
+    'FunctionNodeFindInString': {
+        'Mode': {0: 'From Start', 1: 'From End'},
+    },
     'FunctionNodeMatchString': {
         'Operation': {0: 'Starts With', 1: 'Ends With', 2: 'Contains'},
+    },
+    'FunctionNodeSetStringCase': {
+        'Case': {0: 'Uppercase', 1: 'Lowercase'},
     },
     'GeometryNodeDistributePointsInVolume': {
         'Mode': {0: 'Random', 1: 'Grid'},
     },
     'GeometryNodeFillCurve': {
         'Mode': {0: 'Triangles', 1: 'N-gons'},
+        'Fill Rule': {0: 'Even-Odd', 1: 'Non-Zero'},
     },
     'GeometryNodeFilletCurve': {
         'Mode': {0: 'Bézier', 1: 'Poly'},
+    },
+    'GeometryNodeGeometryMaterials': {
+        'Component Type': {0: 'Mesh', 1: 'Point Cloud', 4: 'Curve', 6: 'Grease Pencil'},
+    },
+    'GeometryNodeGetAttributeNames': {
+        'Data Type': {5: 'Float', 3: 'Integer', 0: 'Boolean', 7: 'Vector', 10: 'Color', 11: 'Quaternion', 8: '4x4 Matrix', 12: 'String', 1: '8-Bit Integer', 2: '2D 16-Bit Integer Vecto', 4: '2D Integer Vector', 6: '2D Vector', 13: '4D Vector', 9: 'Byte Color'},
+        'Domain': {0: 'Point', 1: 'Edge', 2: 'Face', 3: 'Face Corner', 4: 'Spline', 5: 'Instance', 6: 'Layer'},
+    },
+    'GeometryNodeGetGeometryComponent': {
+        'Type': {0: 'Mesh', 1: 'Point Cloud', 4: 'Curve', 2: 'Instances', 6: 'Grease Pencil', 3: 'Volume'},
     },
     'GeometryNodeGridAdvect': {
         'Integration Scheme': {0: 'Semi-Lagrangian', 1: 'Midpoint', 2: 'Runge-Kutta 3', 3: 'Runge-Kutta 4', 4: 'MacCormack', 5: 'BFECC'},
         'Limiter': {0: 'None', 1: 'Clamp', 2: 'Revert'},
     },
+    'GeometryNodeGridDilateAndErode': {
+        'Connectivity': {0: 'Face', 1: 'Edge', 2: 'Vertex'},
+        'Tiles': {0: 'Ignore', 1: 'Expand', 2: 'Preserve'},
+    },
     'GeometryNodeGridPrune': {
         'Mode': {0: 'Inactive', 1: 'Threshold', 2: 'SDF'},
+    },
+    'GeometryNodeGridSolvePoisson': {
+        'Threshold Mode': {0: 'Relative', 1: 'Absolute'},
+        'Boundary': {0: 'Fixed', 1: 'Gradient', 2: 'Mixed'},
+    },
+    'GeometryNodeGridTopologyBoolean': {
+        'Operation': {0: 'Intersect', 1: 'Union', 2: 'Difference'},
     },
     'GeometryNodeMergeByDistance': {
         'Mode': {0: 'All', 1: 'Connected'},
     },
+    'GeometryNodeMergeLayers': {
+        'Mode': {0: 'By Name', 1: 'By Group ID'},
+    },
+    'GeometryNodeMeshBevel': {
+        'Affect Kind': {0: 'Vertices', 1: 'Edges'},
+    },
     'GeometryNodeMeshToVolume': {
         'Resolution Mode': {0: 'Amount', 1: 'Size'},
     },
+    'GeometryNodePointsSetType': {
+        'Type': {0: 'Points', 1: '3D Gaussian Splat'},
+    },
     'GeometryNodePointsToVolume': {
         'Resolution Mode': {0: 'Amount', 1: 'Size'},
+    },
+    'GeometryNodeRasterizePoints': {
+        'Grid Transform Mode': {0: 'Voxel Size', 1: 'Matrix'},
+        'Kernel Type': {0: 'Constant', 1: 'Linear', 2: 'Quadratic B-Spline', 3: 'Cubic B-Spline'},
     },
     'GeometryNodeRaycast': {
         'Interpolation': {0: 'Interpolated', 1: 'Nearest'},
@@ -3543,11 +3646,18 @@ MENU_INPUTS = {
     'GeometryNodeRemoveAttribute': {
         'Pattern Mode': {0: 'Exact', 1: 'Wildcard'},
     },
+    'GeometryNodeRenameAttribute': {
+        'Mode': {0: 'Single', 1: 'Prefix'},
+    },
     'GeometryNodeResampleCurve': {
         'Mode': {2: 'Evaluated', 0: 'Count', 1: 'Length'},
     },
     'GeometryNodeSampleGrid': {
-        'Interpolation': {0: 'Nearest Neighbor', 1: 'Trilinear', 2: 'Triquadratic'},
+        'Interpolation': {0: 'Nearest Neighbor', 1: 'Trilinear', 2: 'Triquadratic', 3: 'Tricubic'},
+    },
+    'GeometryNodeSampleSoundFrequencies': {
+        'FFT Size': {128: '128', 256: '256', 512: '512', 1024: '1024', 2048: '2048', 4096: '4096', 8192: '8192', 16384: '16384', 32768: '32768'},
+        'Window Function': {0: 'Hann', 1: 'Hamming', 2: 'Blackman', 3: 'Rectangular'},
     },
     'GeometryNodeScaleElements': {
         'Scale Mode': {0: 'Uniform', 1: 'Single Axis'},
@@ -3555,9 +3665,24 @@ MENU_INPUTS = {
     'GeometryNodeSetCurveNormal': {
         'Mode': {0: 'Minimum Twist', 1: 'Z Up', 2: 'Free'},
     },
+    'GeometryNodeSetGreasePencilColor': {
+        'Mode': {0: 'Stroke', 1: 'Fill', 2: 'Both'},
+    },
+    'GeometryNodeSetGreasePencilDepth': {
+        'Depth Order': {0: '2D Layers', 4: '3D Location'},
+    },
+    'GeometryNodeStringToCurves': {
+        'Align X': {0: 'Left', 1: 'Center', 2: 'Right', 3: 'Justify', 4: 'Flush'},
+        'Align Y': {1: 'Top', 0: 'Top Baseline', 2: 'Middle', 3: 'Bottom Baseline', 4: 'Bottom'},
+        'Pivot Point': {0: 'Midpoint', 1: 'Top Left', 2: 'Top Center', 3: 'Top Right', 4: 'Bottom Left', 5: 'Bottom Center', 6: 'Bottom Right'},
+        'Overflow': {0: 'Overflow', 1: 'Scale To Fit', 2: 'Truncate'},
+    },
     'GeometryNodeSubdivisionSurface': {
         'UV Smooth': {0: 'None', 1: 'Keep Corners', 2: 'Keep Corners, Junction', 3: 'Keep Corners, Junction', 4: 'Keep Boundaries', 5: 'All'},
         'Boundary Smooth': {1: 'Keep Corners', 0: 'All'},
+    },
+    'GeometryNodeTransferAttributes': {
+        'Pattern Mode': {0: 'Exact', 1: 'Wildcard'},
     },
     'GeometryNodeTransform': {
         'Mode': {0: 'Components', 1: 'Matrix'},
@@ -3573,7 +3698,7 @@ MENU_INPUTS = {
         'Method': {0: 'Exact', 1: 'Fast'},
     },
     'GeometryNodeUVUnwrap': {
-        'Method': {0: 'Angle Based', 1: 'Conformal'},
+        'Method': {0: 'Angle Based', 1: 'Conformal', 2: 'Minimum Stretch'},
     },
     'GeometryNodeVolumeToMesh': {
         'Resolution Mode': {0: 'Grid', 1: 'Amount', 2: 'Size'},
@@ -3972,6 +4097,12 @@ SETTING_INPUTS = {
     'GeometryNodeSetCurveNormal': {
         'mode': (('Mode', {'MINIMUM_TWIST': 'Minimum Twist', 'Z_UP': 'Z Up', 'FREE': 'Free'}),),
     },
+    'GeometryNodeStringToCurves': {
+        'overflow': (('Overflow', {'OVERFLOW': 'Overflow', 'SCALE_TO_FIT': 'Scale To Fit', 'TRUNCATE': 'Truncate'}),),
+        'align_x': (('Align X', {'LEFT': 'Left', 'CENTER': 'Center', 'RIGHT': 'Right', 'JUSTIFY': 'Justify', 'FLUSH': 'Flush'}),),
+        'align_y': (('Align Y', {'TOP': 'Top', 'TOP_BASELINE': 'Top Baseline', 'MIDDLE': 'Middle', 'BOTTOM_BASELINE': 'Bottom Baseline', 'BOTTOM': 'Bottom'}),),
+        'pivot_mode': (('Pivot Point', {'MIDPOINT': 'Midpoint', 'TOP_LEFT': 'Top Left', 'TOP_CENTER': 'Top Center', 'TOP_RIGHT': 'Top Right', 'BOTTOM_LEFT': 'Bottom Left', 'BOTTOM_CENTER': 'Bottom Center', 'BOTTOM_RIGHT': 'Bottom Right'}),),
+    },
     'GeometryNodeSubdivisionSurface': {
         'uv_smooth': (('UV Smooth', {'NONE': 'None', 'PRESERVE_CORNERS': 'Keep Corners', 'PRESERVE_CORNERS_AND_JUNCTIONS': 'Keep Corners, Junctions', 'PRESERVE_CORNERS_JUNCTIONS_AND_CONCAVE': 'Keep Corners, Junctions, Concave', 'PRESERVE_BOUNDARIES': 'Keep Boundaries', 'SMOOTH_ALL': 'All'}),),
         'boundary_smooth': (('Boundary Smooth', {'PRESERVE_CORNERS': 'Keep Corners', 'ALL': 'All'}),),
@@ -3996,6 +4127,10 @@ SETTING_INPUTS = {
         'frame_start': (),
         'frame_end': (),
     },
+}
+# Those of them that became inputs later
+SETTINGS_UNTIL = {
+    'GeometryNodeStringToCurves': 502,
 }
 FIELD_MAPS = {
     'ARMATURE': (
@@ -4115,6 +4250,7 @@ FIELD_MAPS = {
         ('stereo.pole_merge_angle_from', 'stereo.pole_merge_angle_from', 'v', None, 1.047198),
         ('stereo.pole_merge_angle_to', 'stereo.pole_merge_angle_to', 'v', None, 1.308997),
         ('lens_unit', 'flag', 'e', (32, {0: 'MILLIMETERS', 32: 'FOV'}), 'MILLIMETERS'),
+        ('custom_filepath', 'custom_filepath', 's', None, ''),
     ),
     'COLLECTION': (
         ('instance_offset', 'dupli_ofs', 'v', None, (0.0, 0.0, 0.0)),
@@ -4146,8 +4282,8 @@ FIELD_MAPS = {
         ('use', 'pd.deflect', 'v', None, 1),
     ),
     'CON/*': (
-        ('owner_space', 'ownspace', 'e', (0, {0: 'WORLD', 1: 'LOCAL', 2: 'POSE', 3: 'LOCAL_WITH_PARENT', 6: 'LOCAL_OWNER_ORIENT', 5: 'CUSTOM'}), 'WORLD'),
-        ('target_space', 'tarspace', 'e', (0, {0: 'WORLD', 1: 'LOCAL', 2: 'POSE', 3: 'LOCAL_WITH_PARENT', 6: 'LOCAL_OWNER_ORIENT', 5: 'CUSTOM'}), 'WORLD'),
+        ('owner_space', 'ownspace', 'e', (0, {0: 'WORLD', 1: 'LOCAL', 2: 'POSE', 3: 'LOCAL_WITH_PARENT', 5: 'CUSTOM', 6: 'LOCAL_OWNER_ORIENT'}), 'WORLD'),
+        ('target_space', 'tarspace', 'e', (0, {0: 'WORLD', 1: 'LOCAL', 2: 'POSE', 3: 'LOCAL_WITH_PARENT', 5: 'CUSTOM', 6: 'LOCAL_OWNER_ORIENT'}), 'WORLD'),
         ('space_object', 'space_object', 'r', None, None),
         ('space_subtarget', 'space_subtarget', 's', None, ''),
         ('mute', 'flag', 'b', (512, False), False),
@@ -4395,7 +4531,7 @@ FIELD_MAPS = {
         ('wrap_mode', 'data.shrinkMode', 'e', (0, {0: 'ON_SURFACE', 1: 'INSIDE', 2: 'OUTSIDE', 3: 'OUTSIDE_SURFACE', 4: 'ABOVE_SURFACE'}), 'ON_SURFACE'),
         ('distance', 'data.dist', 'v', None, 0.0),
         ('project_axis', 'data.projAxis', 'e', (0, {0: 'POS_X', 1: 'POS_Y', 2: 'POS_Z', 3: 'NEG_X', 4: 'NEG_Y', 5: 'NEG_Z'}), 'POS_Z'),
-        ('project_axis_space', 'data.projAxisSpace', 'e', (0, {0: 'WORLD', 1: 'LOCAL', 2: 'POSE', 3: 'LOCAL_WITH_PARENT', 6: 'LOCAL_OWNER_ORIENT', 5: 'CUSTOM'}), 'LOCAL'),
+        ('project_axis_space', 'data.projAxisSpace', 'e', (0, {0: 'WORLD', 1: 'LOCAL', 2: 'POSE', 3: 'LOCAL_WITH_PARENT', 5: 'CUSTOM', 6: 'LOCAL_OWNER_ORIENT'}), 'LOCAL'),
         ('project_limit', 'data.projLimit', 'v', None, 0.0),
         ('use_project_opposite', 'data.flag', 'b', (1, False), False),
         ('cull_face', 'data.flag', 'e', (24, {0: 'OFF', 8: 'FRONT', 16: 'BACK'}), 'OFF'),
@@ -4531,6 +4667,8 @@ FIELD_MAPS = {
         ('resolution_v', 'resolv', 'v', None, 12),
         ('dimensions', 'flag', 'e', (1, {0: '2D', 1: '3D'}), '2D'),
         ('fill_mode', 'flag', 'e', (6, {0: 'NONE', 2: 'FRONT', 4: 'BACK', 6: 'BOTH'}), 'NONE'),
+        ('fill_solver', 'fill_solver', 'e', (0, {0: 'SWEEP_LINE', 1: 'CDT'}), 'SWEEP_LINE'),
+        ('fill_rule', 'fill_rule', 'e', (0, {0: 'EVEN_ODD', 1: 'NONZERO'}), 'EVEN_ODD'),
     ),
     'CURVE/FONT': (
         ('resolution_u', 'resolu', 'v', None, 12),
@@ -4554,12 +4692,16 @@ FIELD_MAPS = {
         ('family', 'family', 's', None, ''),
         ('follow_curve', 'textoncurve', 'r', None, None),
         ('use_fast_edit', 'flag', 'b', (512, False), False),
+        ('fill_solver', 'fill_solver', 'e', (0, {0: 'SWEEP_LINE', 1: 'CDT'}), 'CDT'),
+        ('fill_rule', 'fill_rule', 'e', (0, {0: 'EVEN_ODD', 1: 'NONZERO'}), 'NONZERO'),
     ),
     'CURVE/SURFACE': (
         ('resolution_u', 'resolu', 'v', None, 4),
         ('resolution_v', 'resolv', 'v', None, 4),
         ('dimensions', 'flag', 'e', (1, {0: '2D', 1: '3D'}), '3D'),
         ('fill_mode', 'flag', 'e', (6, {0: 'FULL', 2: 'FRONT', 4: 'BACK', 6: 'HALF'}), 'FULL'),
+        ('fill_solver', 'fill_solver', 'e', (0, {0: 'SWEEP_LINE', 1: 'CDT'}), 'SWEEP_LINE'),
+        ('fill_rule', 'fill_rule', 'e', (0, {0: 'EVEN_ODD', 1: 'NONZERO'}), 'EVEN_ODD'),
     ),
     'FIELD': (
         ('type', 'pd.forcefield', 'e', (0, {0: 'NONE', 1: 'FORCE', 2: 'VORTEX', 3: 'MAGNET', 4: 'WIND', 5: 'GUIDE', 6: 'TEXTURE', 7: 'HARMONIC', 8: 'CHARGE', 9: 'LENNARDJ', 10: 'BOID', 11: 'TURBULENCE', 12: 'DRAG', 13: 'FLUID_FLOW'}), 'FORCE'),
@@ -5494,6 +5636,18 @@ FIELD_MAPS = {
         ('fill_style', 'fill_style', 'e', (0, {0: 'SOLID', 1: 'GRADIENT', 3: 'TEXTURE'}), 'SOLID'),
         ('gradient_type', 'gradient_type', 'e', (0, {0: 'LINEAR', 1: 'RADIAL'}), 'LINEAR'),
         ('fill_image', 'ima', 'r', None, None),
+        ('placement_mode', 'placement_mode', 'e', (0, {0: 'COUNT', 1: 'RADIUS', 2: 'DENSITY'}), 'RADIUS'),
+        ('placement_count', 'placement_count', 'v', None, 1),
+        ('placement_radius_spacing', 'placement_radius_spacing', 'v', None, 100.0),
+        ('placement_density', 'placement_density', 'v', None, 10.0),
+        ('use_randomization', 'flag', 'b', (-32768, False), False),
+        ('random_size_factor', 'random_size_factor', 'v', None, 0.0),
+        ('random_strength_factor', 'random_strength_factor', 'v', None, 0.0),
+        ('random_rotation_factor', 'random_rotation_factor', 'v', None, 0.0),
+        ('random_hue_factor', 'random_hue_factor', 'v', None, 0.0),
+        ('random_saturation_factor', 'random_saturation_factor', 'v', None, 0.0),
+        ('random_value_factor', 'random_value_factor', 'v', None, 0.0),
+        ('random_noise_scale', 'random_noise_scale', 'v', None, 1.0),
     ),
     'LATTICE': (
         ('interpolation_type_u', 'typeu', 'e', (0, {0: 'KEY_LINEAR', 1: 'KEY_CARDINAL', 2: 'KEY_BSPLINE', 3: 'KEY_CATMULL_ROM'}), 'KEY_BSPLINE'),
@@ -6529,6 +6683,7 @@ FIELD_MAPS = {
         ('use_invert_silhouette', 'flags', 'b', (128, False), False),
         ('source_collection', 'source_collection', 'r', None, None),
         ('target_material', 'target_material', 'r', None, None),
+        ('fill_strokes', 'fill_strokes', 'b', (1, False), False),
     ),
     'MOD/MASK': (
         ('mode', 'mode', 'e', (0, {0: 'VERTEX_GROUP', 1: 'ARMATURE'}), 'VERTEX_GROUP'),
@@ -7132,6 +7287,8 @@ FIELD_MAPS = {
     'NODE/CompositorNodeConvertColorSpace': (
         ('from_color_space', 'storage.from_color_space', 's', None, None),
         ('to_color_space', 'storage.to_color_space', 's', None, None),
+        ('from_interop_id', 'storage.from_interop_id', 's', None, 'lin_rec709_scene'),
+        ('to_interop_id', 'storage.to_interop_id', 's', None, 'lin_rec709_scene'),
     ),
     'NODE/CompositorNodeConvertToDisplay': (
         ('view_settings.look', 'storage.view_settings.look', 's', None, 'None'),
@@ -7370,7 +7527,7 @@ FIELD_MAPS = {
     'NODE/CompositorNodeOutputFile': (
         ('active_item_index', 'storage.active_input', 'v', None, 0),
         ('directory', 'storage.base_path', 's', None, '/tmp/'),
-        ('file_name', 'storage.file_name', 's', None, 'file_name'),
+        ('file_name', 'storage.file_name', 's', None, None),
         ('save_as_render', 'storage.save_as_render', 'b', (1, False), True),
         ('format.media_type', 'storage.format.imtype', 'e', (0, {0: 'IMAGE', 1: 'IMAGE', 4: 'IMAGE', 14: 'IMAGE', 17: 'IMAGE', 20: 'IMAGE', 21: 'IMAGE', 22: 'IMAGE', 23: 'IMAGE', 24: 'VIDEO', 26: 'IMAGE', 27: 'IMAGE', 28: 'MULTI_LAYER_IMAGE', 30: 'IMAGE', 35: 'IMAGE'}), None),
         ('format.color_mode', 'storage.format.planes', 'e', (0, {8: 'BW', 24: 'RGB', 32: 'RGBA'}), 'RGBA'),
@@ -7378,7 +7535,7 @@ FIELD_MAPS = {
         ('format.quality', 'storage.format.quality', 'v', None, 90),
         ('format.compression', 'storage.format.compress', 'v', None, 15),
         ('format.use_preview', 'storage.format.flag', 'b', (2, False), False),
-        ('format.exr_codec', 'storage.format.exr_codec', 'e', (0, {0: 'NONE', 1: 'PXR24', 2: 'ZIP', 3: 'PIZ', 4: 'RLE', 5: 'ZIPS', 8: 'DWAA', 9: 'DWAB'}), None),
+        ('format.exr_codec', 'storage.format.exr_codec', 'e', (0, {0: 'NONE', 1: 'PXR24', 2: 'ZIP', 3: 'PIZ', 4: 'RLE', 5: 'ZIPS', 8: 'DWAA', 9: 'DWAB', 10: 'HTJ2K'}), None),
         ('format.use_exr_interleave', 'storage.format.exr_flag', 'b', (1, True), False),
         ('format.use_jpeg2k_ycc', 'storage.format.jp2_flag', 'b', (1, False), False),
         ('format.use_jpeg2k_cinema_preset', 'storage.format.jp2_flag', 'b', (2, False), False),
@@ -7392,6 +7549,7 @@ FIELD_MAPS = {
         ('format.views_format', 'storage.format.views_format', 'e', (0, {0: 'INDIVIDUAL', 1: 'STEREO_3D', 2: 'MULTIVIEW'}), 'INDIVIDUAL'),
         ('format.color_management', 'storage.format.color_management', 'e', (0, {0: 'FOLLOW_SCENE', 1: 'OVERRIDE'}), 'FOLLOW_SCENE'),
         ('format.file_format', 'storage.format.imtype', 'e', (0, {0: 'TARGA', 1: 'IRIS', 4: 'JPEG', 14: 'TARGA_RAW', 17: 'PNG', 20: 'BMP', 21: 'HDR', 22: 'TIFF', 23: 'OPEN_EXR', 26: 'CINEON', 27: 'DPX', 28: 'OPEN_EXR_MULTILAYER', 30: 'JPEG2000', 35: 'WEBP'}), None),
+        ('use_file_extension', 'storage.use_file_extension', 'b', (1, False), True),
     ),
     'NODE/CompositorNodeOutputFile@4': (
         ('save_as_render', 'storage.save_as_render', 'b', (1, False), True),
@@ -7559,7 +7717,7 @@ FIELD_MAPS = {
     ),
     'NODE/FunctionNodeCompare': (
         ('operation', 'storage.operation', 'e', (0, {0: 'LESS_THAN', 1: 'LESS_EQUAL', 2: 'GREATER_THAN', 3: 'GREATER_EQUAL', 4: 'EQUAL', 5: 'NOT_EQUAL'}), 'GREATER_THAN'),
-        ('data_type', 'storage.data_type', 'e', (0, {0: 'FLOAT', 1: 'VECTOR', 2: 'RGBA', 6: 'INT', 7: 'STRING'}), 'FLOAT'),
+        ('data_type', 'storage.data_type', 'e', (0, {0: 'FLOAT', 1: 'VECTOR', 2: 'RGBA', 6: 'INT', 7: 'STRING', 8: 'OBJECT', 9: 'IMAGE', 11: 'COLLECTION', 13: 'MATERIAL', 19: 'FONT', 23: 'SOUND'}), 'FLOAT'),
         ('mode', 'storage.mode', 'e', (0, {0: 'ELEMENT', 1: 'LENGTH', 2: 'AVERAGE', 3: 'DOT_PRODUCT', 4: 'DIRECTION'}), 'ELEMENT'),
     ),
     'NODE/FunctionNodeFloatToInt': (
@@ -7580,6 +7738,10 @@ FIELD_MAPS = {
     'NODE/FunctionNodeInputInt': (
         ('integer', 'storage.integer', 'v', None, 0),
     ),
+    'NODE/FunctionNodeInputIntVector': (
+        ('vector', 'storage.vector', 'v', None, (0, 0, 0)),
+        ('vector_dimensions', 'storage.dimensions', 'v', None, 3),
+    ),
     'NODE/FunctionNodeInputRotation': (
         ('rotation_euler', 'storage.rotation_euler', 'v', None, (0.0, 0.0, 0.0)),
     ),
@@ -7588,6 +7750,7 @@ FIELD_MAPS = {
     ),
     'NODE/FunctionNodeInputVector': (
         ('vector', 'storage.vector', 'v', None, (0.0, 0.0, 0.0)),
+        ('vector_dimensions', 'storage.dimensions', 'v', None, 3),
     ),
     'NODE/FunctionNodeIntegerMath': (
         ('operation', 'custom1', 'e', (0, {0: 'ADD', 1: 'SUBTRACT', 2: 'MULTIPLY', 3: 'DIVIDE', 4: 'MULTIPLY_ADD', 5: 'POWER', 6: 'FLOORED_MODULO', 7: 'ABSOLUTE', 8: 'MINIMUM', 9: 'MAXIMUM', 10: 'GCD', 11: 'LCM', 12: 'NEGATE', 13: 'SIGN', 14: 'DIVIDE_FLOOR', 15: 'DIVIDE_CEIL', 16: 'DIVIDE_ROUND', 17: 'MODULO'}), 'ADD'),
@@ -7631,6 +7794,9 @@ FIELD_MAPS = {
     'NODE/GeometryNodeBlurAttribute': (
         ('data_type', 'custom1', 'e', (0, {10: 'FLOAT', 11: 'INT', 47: 'FLOAT_COLOR', 48: 'FLOAT_VECTOR'}), 'FLOAT'),
     ),
+    'NODE/GeometryNodeBoneInfo': (
+        ('transform_space', 'custom1', 'e', (0, {0: 'ORIGINAL', 1: 'RELATIVE'}), 'ORIGINAL'),
+    ),
     'NODE/GeometryNodeCaptureAttribute': (
         ('active_index', 'storage.active_index', 'v', None, 0),
         ('domain', 'storage.domain', 'e', (0, {0: 'POINT', 1: 'EDGE', 2: 'FACE', 3: 'CORNER', 4: 'CURVE', 5: 'INSTANCE', 6: 'LAYER'}), 'POINT'),
@@ -7639,11 +7805,17 @@ FIELD_MAPS = {
         ('active_input_index', 'storage.input_items.active_index', 'v', None, 0),
         ('active_output_index', 'storage.output_items.active_index', 'v', None, 0),
     ),
+    'NODE/GeometryNodeClosureToList': (
+        ('active_index', 'storage.active_index', 'v', None, 0),
+    ),
     'NODE/GeometryNodeCollectionInfo': (
         ('transform_space', 'storage.transform_space', 'e', (0, {0: 'ORIGINAL', 1: 'RELATIVE'}), 'ORIGINAL'),
     ),
     'NODE/GeometryNodeCombineBundle': (
         ('active_index', 'storage.active_index', 'v', None, 0),
+    ),
+    'NODE/GeometryNodeCombineList': (
+        ('data_type', 'storage.data_type', 'e', (0, {0: 'FLOAT', 1: 'VECTOR', 2: 'RGBA', 4: 'BOOLEAN', 6: 'INT', 7: 'STRING', 8: 'OBJECT', 9: 'IMAGE', 10: 'GEOMETRY', 11: 'COLLECTION', 13: 'MATERIAL', 14: 'ROTATION', 15: 'MENU', 16: 'MATRIX', 17: 'BUNDLE', 18: 'CLOSURE', 19: 'FONT', 23: 'SOUND'}), 'FLOAT'),
     ),
     'NODE/GeometryNodeCurveArc': (
         ('mode', 'storage.mode', 'e', (0, {0: 'POINTS', 1: 'RADIUS'}), 'RADIUS'),
@@ -7718,6 +7890,9 @@ FIELD_MAPS = {
         ('active_index', 'storage.active_index', 'v', None, 0),
         ('data_type', 'storage.data_type', 'e', (0, {0: 'FLOAT', 1: 'VECTOR', 4: 'BOOLEAN', 6: 'INT'}), 'FLOAT'),
     ),
+    'NODE/GeometryNodeFieldToList': (
+        ('active_index', 'storage.active_index', 'v', None, 0),
+    ),
     'NODE/GeometryNodeFieldVariance': (
         ('data_type', 'custom1', 'e', (0, {10: 'FLOAT', 48: 'FLOAT_VECTOR'}), 'FLOAT'),
         ('domain', 'custom2', 'e', (0, {0: 'POINT', 1: 'EDGE', 2: 'FACE', 3: 'CORNER', 4: 'CURVE', 5: 'INSTANCE', 6: 'LAYER'}), 'POINT'),
@@ -7727,6 +7902,9 @@ FIELD_MAPS = {
     ),
     'NODE/GeometryNodeFilletCurve@4': (
         ('mode', 'storage.mode', 'e', (0, {0: 'BEZIER', 1: 'POLY'}), 'BEZIER'),
+    ),
+    'NODE/GeometryNodeFilterList': (
+        ('socket_type', 'custom1', 'e', (0, {0: 'FLOAT', 1: 'VECTOR', 2: 'RGBA', 4: 'BOOLEAN', 6: 'INT', 7: 'STRING', 8: 'OBJECT', 9: 'IMAGE', 10: 'GEOMETRY', 11: 'COLLECTION', 13: 'MATERIAL', 14: 'ROTATION', 15: 'MENU', 16: 'MATRIX', 17: 'BUNDLE', 18: 'CLOSURE', 19: 'FONT', 23: 'SOUND'}), 'FLOAT'),
     ),
     'NODE/GeometryNodeForeachGeometryElementOutput': (
         ('active_input_index', 'storage.input_items.active_index', 'v', None, 0),
@@ -7766,10 +7944,31 @@ FIELD_MAPS = {
     'NODE/GeometryNodeGridAdvect': (
         ('data_type', 'custom1', 'e', (0, {0: 'FLOAT', 1: 'VECTOR', 6: 'INT'}), 'FLOAT'),
     ),
+    'NODE/GeometryNodeGridClip': (
+        ('data_type', 'custom1', 'e', (0, {0: 'FLOAT', 1: 'VECTOR', 4: 'BOOLEAN', 6: 'INT'}), 'FLOAT'),
+    ),
+    'NODE/GeometryNodeGridDeactivateVoxels': (
+        ('data_type', 'custom1', 'e', (0, {0: 'FLOAT', 1: 'VECTOR', 4: 'BOOLEAN', 6: 'INT'}), 'FLOAT'),
+    ),
+    'NODE/GeometryNodeGridDilateAndErode': (
+        ('data_type', 'custom1', 'e', (0, {0: 'FLOAT', 1: 'VECTOR', 4: 'BOOLEAN', 6: 'INT'}), 'FLOAT'),
+    ),
     'NODE/GeometryNodeGridInfo': (
         ('data_type', 'custom1', 'e', (0, {0: 'FLOAT', 1: 'VECTOR', 4: 'BOOLEAN', 6: 'INT'}), 'FLOAT'),
     ),
+    'NODE/GeometryNodeGridMean': (
+        ('data_type', 'custom1', 'e', (0, {0: 'FLOAT', 1: 'VECTOR', 6: 'INT'}), 'FLOAT'),
+    ),
+    'NODE/GeometryNodeGridMedian': (
+        ('data_type', 'custom1', 'e', (0, {0: 'FLOAT', 1: 'VECTOR', 6: 'INT'}), 'FLOAT'),
+    ),
     'NODE/GeometryNodeGridPrune': (
+        ('data_type', 'custom1', 'e', (0, {0: 'FLOAT', 1: 'VECTOR', 4: 'BOOLEAN', 6: 'INT'}), 'FLOAT'),
+    ),
+    'NODE/GeometryNodeGridToPoints': (
+        ('data_type', 'custom1', 'e', (0, {0: 'FLOAT', 1: 'VECTOR', 4: 'BOOLEAN', 6: 'INT'}), 'FLOAT'),
+    ),
+    'NODE/GeometryNodeGridTopologyBoolean': (
         ('data_type', 'custom1', 'e', (0, {0: 'FLOAT', 1: 'VECTOR', 4: 'BOOLEAN', 6: 'INT'}), 'FLOAT'),
     ),
     'NODE/GeometryNodeGridVoxelize': (
@@ -7783,7 +7982,7 @@ FIELD_MAPS = {
         ('extension', 'storage.extension', 'e', (0, {0: 'REPEAT', 1: 'EXTEND', 2: 'CLIP', 3: 'MIRROR'}), 'REPEAT'),
     ),
     'NODE/GeometryNodeIndexSwitch': (
-        ('data_type', 'storage.data_type', 'e', (0, {0: 'FLOAT', 1: 'VECTOR', 2: 'RGBA', 4: 'BOOLEAN', 6: 'INT', 7: 'STRING', 8: 'OBJECT', 9: 'IMAGE', 10: 'GEOMETRY', 11: 'COLLECTION', 13: 'MATERIAL', 14: 'ROTATION', 15: 'MENU', 16: 'MATRIX', 17: 'BUNDLE', 18: 'CLOSURE'}), 'GEOMETRY'),
+        ('data_type', 'storage.data_type', 'e', (0, {0: 'FLOAT', 1: 'VECTOR', 2: 'RGBA', 4: 'BOOLEAN', 6: 'INT', 7: 'STRING', 8: 'OBJECT', 9: 'IMAGE', 10: 'GEOMETRY', 11: 'COLLECTION', 13: 'MATERIAL', 14: 'ROTATION', 15: 'MENU', 16: 'MATRIX', 17: 'BUNDLE', 18: 'CLOSURE', 19: 'FONT', 23: 'SOUND'}), None),
     ),
     'NODE/GeometryNodeInputImage': (
         ('image', 'id', 'r', None, None),
@@ -7804,14 +8003,16 @@ FIELD_MAPS = {
         ('data_type', 'custom1', 'e', (0, {0: 'FLOAT', 1: 'VECTOR', 2: 'RGBA', 4: 'BOOLEAN', 6: 'INT', 14: 'ROTATION', 15: 'MENU', 16: 'MATRIX'}), 'FLOAT'),
     ),
     'NODE/GeometryNodeListGetItem': (
-        ('data_type', 'custom1', 'e', (0, {0: 'FLOAT', 1: 'VECTOR', 2: 'RGBA', 4: 'BOOLEAN', 6: 'INT', 14: 'ROTATION', 15: 'MENU', 16: 'MATRIX'}), 'FLOAT'),
+        ('socket_type|data_type', 'custom1', 'e', (0, {0: 'FLOAT', 1: 'VECTOR', 2: 'RGBA', 4: 'BOOLEAN', 6: 'INT', 14: 'ROTATION', 15: 'MENU', 16: 'MATRIX'}), 'FLOAT'),
+        ('structure_type', 'storage.structure_type', 'e', (0, {0: 'AUTO', 1: 'SINGLE', 2: 'DYNAMIC', 3: 'FIELD', 4: 'GRID', 5: 'LIST'}), 'AUTO'),
+        ('socket_type', 'storage.socket_type', 'e', (0, {0: 'FLOAT', 1: 'VECTOR', 2: 'RGBA', 4: 'BOOLEAN', 6: 'INT', 7: 'STRING', 8: 'OBJECT', 9: 'IMAGE', 10: 'GEOMETRY', 11: 'COLLECTION', 13: 'MATERIAL', 14: 'ROTATION', 15: 'MENU', 16: 'MATRIX', 17: 'BUNDLE', 18: 'CLOSURE', 19: 'FONT', 23: 'SOUND'}), 'FLOAT'),
     ),
     'NODE/GeometryNodeListLength': (
-        ('data_type', 'custom1', 'e', (0, {0: 'FLOAT', 1: 'VECTOR', 2: 'RGBA', 4: 'BOOLEAN', 6: 'INT', 14: 'ROTATION', 15: 'MENU', 16: 'MATRIX'}), 'FLOAT'),
+        ('data_type', 'custom1', 'e', (0, {0: 'FLOAT', 1: 'VECTOR', 2: 'RGBA', 4: 'BOOLEAN', 6: 'INT', 7: 'STRING', 8: 'OBJECT', 9: 'IMAGE', 10: 'GEOMETRY', 11: 'COLLECTION', 13: 'MATERIAL', 14: 'ROTATION', 15: 'MENU', 16: 'MATRIX', 17: 'BUNDLE', 18: 'CLOSURE', 19: 'FONT', 23: 'SOUND'}), 'FLOAT'),
     ),
     'NODE/GeometryNodeMenuSwitch': (
         ('active_index', 'storage.enum_definition.active_index', 'v', None, 1),
-        ('data_type', 'storage.data_type', 'e', (0, {0: 'FLOAT', 1: 'VECTOR', 2: 'RGBA', 4: 'BOOLEAN', 6: 'INT', 7: 'STRING', 8: 'OBJECT', 9: 'IMAGE', 10: 'GEOMETRY', 11: 'COLLECTION', 13: 'MATERIAL', 14: 'ROTATION', 15: 'MENU', 16: 'MATRIX', 17: 'BUNDLE', 18: 'CLOSURE'}), 'GEOMETRY'),
+        ('data_type', 'storage.data_type', 'e', (0, {0: 'FLOAT', 1: 'VECTOR', 2: 'RGBA', 4: 'BOOLEAN', 6: 'INT', 7: 'STRING', 8: 'OBJECT', 9: 'IMAGE', 10: 'GEOMETRY', 11: 'COLLECTION', 13: 'MATERIAL', 14: 'ROTATION', 15: 'MENU', 16: 'MATRIX', 17: 'BUNDLE', 18: 'CLOSURE', 19: 'FONT', 23: 'SOUND'}), 'GEOMETRY'),
     ),
     'NODE/GeometryNodeMergeByDistance@4': (
         ('mode', 'storage.mode', 'e', (0, {0: 'ALL', 1: 'CONNECTED'}), 'ALL'),
@@ -7854,12 +8055,18 @@ FIELD_MAPS = {
     'NODE/GeometryNodeProximity': (
         ('target_element', 'storage.target_element', 'e', (0, {0: 'POINTS', 1: 'EDGES', 2: 'FACES'}), 'FACES'),
     ),
+    'NODE/GeometryNodeRasterizePoints': (
+        ('active_index', 'storage.active_index', 'v', None, 0),
+    ),
     'NODE/GeometryNodeRaycast': (
         ('data_type', 'storage.data_type', 'e', (0, {10: 'FLOAT', 11: 'INT', 20: 'FLOAT4X4', 47: 'FLOAT_COLOR', 48: 'FLOAT_VECTOR', 50: 'BOOLEAN', 52: 'QUATERNION'}), 'FLOAT'),
     ),
     'NODE/GeometryNodeRaycast@4': (
         ('data_type', 'storage.data_type', 'e', (0, {10: 'FLOAT', 11: 'INT', 20: 'FLOAT4X4', 47: 'FLOAT_COLOR', 48: 'FLOAT_VECTOR', 50: 'BOOLEAN', 52: 'QUATERNION'}), 'FLOAT'),
         ('mapping', 'storage.mapping', 'e', (0, {0: 'INTERPOLATED', 1: 'NEAREST'}), 'INTERPOLATED'),
+    ),
+    'NODE/GeometryNodeRealizeInstances': (
+        ('realize_to_point_domain', 'custom1', 'b', (1, False), False),
     ),
     'NODE/GeometryNodeRemoveAttribute@4': (
         ('pattern_mode', 'custom1', 'e', (0, {0: 'EXACT', 1: 'WILDCARD'}), 'EXACT'),
@@ -7958,28 +8165,31 @@ FIELD_MAPS = {
     'NODE/GeometryNodeSortElements': (
         ('domain', 'custom1', 'e', (0, {0: 'POINT', 1: 'EDGE', 2: 'FACE', 4: 'CURVE', 5: 'INSTANCE'}), 'POINT'),
     ),
+    'NODE/GeometryNodeSortList': (
+        ('socket_type', 'custom1', 'e', (0, {0: 'FLOAT', 1: 'VECTOR', 2: 'RGBA', 4: 'BOOLEAN', 6: 'INT', 7: 'STRING', 8: 'OBJECT', 9: 'IMAGE', 10: 'GEOMETRY', 11: 'COLLECTION', 13: 'MATERIAL', 14: 'ROTATION', 15: 'MENU', 16: 'MATRIX', 17: 'BUNDLE', 18: 'CLOSURE', 19: 'FONT', 23: 'SOUND'}), 'FLOAT'),
+    ),
     'NODE/GeometryNodeSplitToInstances': (
         ('domain', 'custom1', 'e', (0, {0: 'POINT', 1: 'EDGE', 2: 'FACE', 4: 'CURVE', 5: 'INSTANCE', 6: 'LAYER'}), 'POINT'),
     ),
     'NODE/GeometryNodeStoreNamedAttribute': (
-        ('data_type', 'storage.data_type', 'e', (0, {10: 'FLOAT', 11: 'INT', 17: 'BYTE_COLOR', 20: 'FLOAT4X4', 45: 'INT8', 47: 'FLOAT_COLOR', 48: 'FLOAT_VECTOR', 49: 'FLOAT2', 50: 'BOOLEAN', 52: 'QUATERNION'}), 'FLOAT'),
+        ('data_type', 'storage.data_type', 'e', (0, {10: 'FLOAT', 11: 'INT', 17: 'BYTE_COLOR', 20: 'FLOAT4X4', 24: 'FLOAT4', 45: 'INT8', 47: 'FLOAT_COLOR', 48: 'FLOAT_VECTOR', 49: 'FLOAT2', 50: 'BOOLEAN', 52: 'QUATERNION'}), 'FLOAT'),
         ('domain', 'storage.domain', 'e', (0, {0: 'POINT', 1: 'EDGE', 2: 'FACE', 3: 'CORNER', 4: 'CURVE', 5: 'INSTANCE', 6: 'LAYER'}), 'POINT'),
     ),
     'NODE/GeometryNodeStoreNamedGrid': (
         ('data_type', 'custom1', 'e', (0, {1: 'BOOLEAN', 2: 'FLOAT', 4: 'INT', 7: 'VECTOR_FLOAT', 10: 'FLOAT', 48: 'FLOAT_VECTOR', 49: 'FLOAT2'}), 'FLOAT'),
     ),
     'NODE/GeometryNodeStringToCurves': (
-        ('overflow', 'storage.overflow', 'e', (0, {0: 'OVERFLOW', 1: 'SCALE_TO_FIT', 2: 'TRUNCATE'}), 'OVERFLOW'),
-        ('align_x', 'storage.align_x', 'e', (0, {0: 'LEFT', 1: 'CENTER', 2: 'RIGHT', 3: 'JUSTIFY', 4: 'FLUSH'}), 'LEFT'),
-        ('align_y', 'storage.align_y', 'e', (0, {0: 'TOP_BASELINE', 1: 'TOP', 2: 'MIDDLE', 3: 'BOTTOM_BASELINE', 4: 'BOTTOM'}), 'TOP_BASELINE'),
-        ('pivot_mode', 'storage.pivot_mode', 'e', (0, {0: 'MIDPOINT', 1: 'TOP_LEFT', 2: 'TOP_CENTER', 3: 'TOP_RIGHT', 4: 'BOTTOM_LEFT', 5: 'BOTTOM_CENTER', 6: 'BOTTOM_RIGHT'}), 'BOTTOM_LEFT'),
+        ('overflow', 'storage.overflow', 'e', (0, {0: 'OVERFLOW', 1: 'SCALE_TO_FIT', 2: 'TRUNCATE'}), None),
+        ('align_x', 'storage.align_x', 'e', (0, {0: 'LEFT', 1: 'CENTER', 2: 'RIGHT', 3: 'JUSTIFY', 4: 'FLUSH'}), None),
+        ('align_y', 'storage.align_y', 'e', (0, {0: 'TOP_BASELINE', 1: 'TOP', 2: 'MIDDLE', 3: 'BOTTOM_BASELINE', 4: 'BOTTOM'}), None),
+        ('pivot_mode', 'storage.pivot_mode', 'e', (0, {0: 'MIDPOINT', 1: 'TOP_LEFT', 2: 'TOP_CENTER', 3: 'TOP_RIGHT', 4: 'BOTTOM_LEFT', 5: 'BOTTOM_CENTER', 6: 'BOTTOM_RIGHT'}), None),
     ),
     'NODE/GeometryNodeSubdivisionSurface@4': (
         ('uv_smooth', 'storage.uv_smooth', 'e', (0, {0: 'NONE', 1: 'PRESERVE_CORNERS', 2: 'PRESERVE_CORNERS_AND_JUNCTIONS', 3: 'PRESERVE_CORNERS_JUNCTIONS_AND_CONCAVE', 4: 'PRESERVE_BOUNDARIES', 5: 'SMOOTH_ALL'}), 'PRESERVE_BOUNDARIES'),
         ('boundary_smooth', 'storage.boundary_smooth', 'e', (0, {0: 'ALL', 1: 'PRESERVE_CORNERS'}), 'ALL'),
     ),
     'NODE/GeometryNodeSwitch': (
-        ('input_type', 'storage.input_type', 'e', (0, {0: 'FLOAT', 1: 'VECTOR', 2: 'RGBA', 4: 'BOOLEAN', 6: 'INT', 7: 'STRING', 8: 'OBJECT', 9: 'IMAGE', 10: 'GEOMETRY', 11: 'COLLECTION', 13: 'MATERIAL', 14: 'ROTATION', 15: 'MENU', 16: 'MATRIX', 17: 'BUNDLE', 18: 'CLOSURE'}), 'GEOMETRY'),
+        ('input_type', 'storage.input_type', 'e', (0, {0: 'FLOAT', 1: 'VECTOR', 2: 'RGBA', 4: 'BOOLEAN', 6: 'INT', 7: 'STRING', 8: 'OBJECT', 9: 'IMAGE', 10: 'GEOMETRY', 11: 'COLLECTION', 13: 'MATERIAL', 14: 'ROTATION', 15: 'MENU', 16: 'MATRIX', 17: 'BUNDLE', 18: 'CLOSURE', 19: 'FONT', 23: 'SOUND'}), None),
     ),
     'NODE/GeometryNodeToolActiveElement': (
         ('domain', 'custom1', 'e', (0, {0: 'POINT', 1: 'EDGE', 2: 'FACE', 6: 'LAYER'}), 'POINT'),
@@ -8027,7 +8237,7 @@ FIELD_MAPS = {
         ('only_local', 'custom2', 'b', (2, False), False),
     ),
     'NODE/ShaderNodeAttribute': (
-        ('attribute_type', 'storage.type', 'e', (0, {0: 'GEOMETRY', 1: 'OBJECT', 2: 'INSTANCER', 3: 'VIEW_LAYER'}), 'GEOMETRY'),
+        ('attribute_type', 'storage.type', 'e', (0, {0: 'GEOMETRY', 1: 'OBJECT', 2: 'INSTANCER', 3: 'VIEW_LAYER', 4: 'LIGHT'}), 'GEOMETRY'),
         ('attribute_name', 'storage.name', 's', None, ''),
     ),
     'NODE/ShaderNodeBevel': (
@@ -8052,7 +8262,7 @@ FIELD_MAPS = {
     ),
     'NODE/ShaderNodeBsdfPrincipled': (
         ('distribution', 'custom1', 'e', (0, {2: 'GGX', 4: 'MULTI_GGX'}), 'MULTI_GGX'),
-        ('subsurface_method', 'custom2', 'e', (0, {3: 'BURLEY', 4: 'RANDOM_WALK', 5: 'RANDOM_WALK_SKIN'}), 'RANDOM_WALK'),
+        ('subsurface_method', 'custom2', 'e', (0, {3: 'BURLEY', 4: ('RANDOM_WALK_LEGACY', 'RANDOM_WALK'), 5: 'RANDOM_WALK_SKIN', 6: 'RANDOM_WALK'}), 'RANDOM_WALK'),
     ),
     'NODE/ShaderNodeBsdfRefraction': (
         ('distribution', 'custom1', 'e', (0, {0: 'BECKMANN', 2: 'GGX'}), 'BECKMANN'),
@@ -8077,6 +8287,9 @@ FIELD_MAPS = {
     ),
     'NODE/ShaderNodeGroup': (
         ('node_tree', 'id', 'r', None, None),
+    ),
+    'NODE/ShaderNodeLightEvaluation': (
+        ('mode', 'custom1', 'e', (0, {0: 'DIFFUSE', 1: 'GLOSSY'}), 'DIFFUSE'),
     ),
     'NODE/ShaderNodeMapRange': (
         ('clamp', 'storage.clamp', 'b', (1, False), True),
@@ -8105,6 +8318,8 @@ FIELD_MAPS = {
     'NODE/ShaderNodeNormalMap': (
         ('space', 'storage.space', 'e', (0, {0: 'TANGENT', 1: 'OBJECT', 2: 'WORLD', 3: 'BLENDER_OBJECT', 4: 'BLENDER_WORLD'}), 'TANGENT'),
         ('uv_map', 'storage.uv_map', 's', None, ''),
+        ('convention', 'storage.convention', 'e', (0, {0: 'OPENGL', 1: 'DIRECTX'}), 'OPENGL'),
+        ('base', 'storage.base', 'e', (0, {0: 'ORIGINAL', 1: 'DISPLACED'}), 'DISPLACED'),
     ),
     'NODE/ShaderNodeOutputAOV': (
         ('aov_name', 'storage.name', 's', None, ''),
@@ -8152,6 +8367,10 @@ FIELD_MAPS = {
     'NODE/ShaderNodeRadialTiling': (
         ('normalize', 'storage.normalize', 'b', (1, False), False),
     ),
+    'NODE/ShaderNodeRaycast': (
+        ('only_local', 'custom1', 'b', (1, False), False),
+        ('active_index', 'storage.active_index', 'v', None, 0),
+    ),
     'NODE/ShaderNodeScript': (
         ('script', 'id', 'r', None, None),
         ('mode', 'storage.mode', 'e', (0, {0: 'INTERNAL', 1: 'EXTERNAL'}), 'INTERNAL'),
@@ -8163,7 +8382,7 @@ FIELD_MAPS = {
         ('mode', 'storage.mode', 'e', (0, {0: 'RGB', 1: 'HSV', 2: 'HSL'}), 'RGB'),
     ),
     'NODE/ShaderNodeSubsurfaceScattering': (
-        ('falloff', 'custom1', 'e', (0, {3: 'BURLEY', 4: 'RANDOM_WALK', 5: 'RANDOM_WALK_SKIN'}), 'RANDOM_WALK'),
+        ('falloff', 'custom1', 'e', (0, {3: 'BURLEY', 4: ('RANDOM_WALK_LEGACY', 'RANDOM_WALK'), 5: 'RANDOM_WALK_SKIN', 6: 'RANDOM_WALK'}), 'RANDOM_WALK'),
     ),
     'NODE/ShaderNodeTangent': (
         ('direction_type', 'storage.direction_type', 'e', (0, {0: 'RADIAL', 1: 'UV_MAP'}), 'RADIAL'),
@@ -8519,7 +8738,7 @@ FIELD_MAPS = {
         ('space', 'custom1', 'e', (0, {0: 'TANGENT', 1: 'OBJECT', 2: 'WORLD'}), 'TANGENT'),
     ),
     'NODE/ShaderNodeVectorMath': (
-        ('operation', 'custom1', 'e', (0, {0: 'ADD', 1: 'SUBTRACT', 2: 'MULTIPLY', 3: 'DIVIDE', 4: 'CROSS_PRODUCT', 5: 'PROJECT', 6: 'REFLECT', 7: 'DOT_PRODUCT', 8: 'DISTANCE', 9: 'LENGTH', 10: 'SCALE', 11: 'NORMALIZE', 12: 'SNAP', 13: 'FLOOR', 14: 'CEIL', 15: 'MODULO', 16: 'FRACTION', 17: 'ABSOLUTE', 18: 'MINIMUM', 19: 'MAXIMUM', 20: 'WRAP', 21: 'SINE', 22: 'COSINE', 23: 'TANGENT', 24: 'REFRACT', 25: 'FACEFORWARD', 26: 'MULTIPLY_ADD', 27: 'POWER', 28: 'SIGN'}), 'ADD'),
+        ('operation', 'custom1', 'e', (0, {0: 'ADD', 1: 'SUBTRACT', 2: 'MULTIPLY', 3: 'DIVIDE', 4: 'CROSS_PRODUCT', 5: 'PROJECT', 6: 'REFLECT', 7: 'DOT_PRODUCT', 8: 'DISTANCE', 9: 'LENGTH', 10: 'SCALE', 11: 'NORMALIZE', 12: 'SNAP', 13: 'FLOOR', 14: 'CEIL', 15: 'MODULO', 16: 'FRACTION', 17: 'ABSOLUTE', 18: 'MINIMUM', 19: 'MAXIMUM', 20: 'WRAP', 21: 'SINE', 22: 'COSINE', 23: 'TANGENT', 24: 'REFRACT', 25: 'FACEFORWARD', 26: 'MULTIPLY_ADD', 27: 'POWER', 28: 'SIGN', 29: 'ROUND'}), 'ADD'),
     ),
     'NODE/ShaderNodeVectorRotate': (
         ('rotation_type', 'custom1', 'e', (0, {0: 'AXIS_ANGLE', 1: 'X_AXIS', 2: 'Y_AXIS', 3: 'Z_AXIS', 4: 'EULER_XYZ'}), 'AXIS_ANGLE'),
@@ -8527,8 +8746,8 @@ FIELD_MAPS = {
     ),
     'NODE/ShaderNodeVectorTransform': (
         ('vector_type', 'storage.type', 'e', (0, {0: 'VECTOR', 1: 'POINT', 2: 'NORMAL'}), 'VECTOR'),
-        ('convert_from', 'storage.convert_from', 'e', (0, {0: 'WORLD', 1: 'OBJECT', 2: 'CAMERA'}), 'WORLD'),
-        ('convert_to', 'storage.convert_to', 'e', (0, {0: 'WORLD', 1: 'OBJECT', 2: 'CAMERA'}), 'OBJECT'),
+        ('convert_from', 'storage.convert_from', 'e', (0, {0: 'WORLD', 1: 'OBJECT', 2: 'CAMERA', 3: 'LIGHT'}), 'WORLD'),
+        ('convert_to', 'storage.convert_to', 'e', (0, {0: 'WORLD', 1: 'OBJECT', 2: 'CAMERA', 3: 'LIGHT'}), 'OBJECT'),
     ),
     'NODE/ShaderNodeVertexColor': (
         ('layer_name', 'storage.layer_name', 's', None, ''),
@@ -8645,7 +8864,7 @@ FIELD_MAPS = {
         ('display.show_shadows', 'dtx', 'b', (512, True), True),
         ('lineart.usage', 'lineart.usage', 'e', (0, {0: 'INHERIT', 1: 'INCLUDE', 2: 'OCCLUSION_ONLY', 4: 'EXCLUDE', 8: 'INTERSECTION_ONLY', 16: 'NO_INTERSECTION', 32: 'FORCE_INTERSECTION'}), 'INHERIT'),
         ('lineart.use_crease_override', 'lineart.flags', 'b', (1, False), False),
-        ('lineart.crease_threshold', 'lineart.crease_threshold', 'v', None, 2.4434609413146973),
+        ('lineart.crease_threshold', 'lineart.crease_threshold', 'v', None, 2.443461),
         ('lineart.use_intersection_priority_override', 'lineart.flags', 'b', (2, False), False),
         ('lineart.intersection_priority', 'lineart.intersection_priority', 'v', None, 0),
         ('lightgroup', 'lightgroup.name', 's', None, ''),
@@ -8916,6 +9135,7 @@ FIELD_MAPS = {
     'PROBE/PLANE': (
         ('clip_start', 'clipsta', 'v', None, 0.001),
         ('influence_distance', 'distinf', 'v', None, 0.1),
+        ('parallax_distance', 'distpar', 'v', None, 2.5),
     ),
     'PROBE/SPHERE': (
         ('clip_start', 'clipsta', 'v', None, 0.8),
@@ -9047,19 +9267,19 @@ FIELD_MAPS = {
         ('render.use_persistent_data', 'r.mode', 'b', (67108864, False), False),
         ('render.line_thickness_mode', 'r.line_thickness_mode', 'e', (0, {1: 'ABSOLUTE', 2: 'RELATIVE'}), 'ABSOLUTE'),
         ('render.line_thickness', 'r.unit_line_thickness', 'v', None, 1.0),
-        ('render.compositor_device', 'r.compositor_device', 'e', (0, {0: 'CPU', 1: 'GPU'}), 'CPU'),
+        ('render.compositor_device', 'r.compositor_device', 'e', (0, {0: 'CPU', 1: 'GPU'}), None),
         ('render.compositor_precision', 'r.compositor_precision', 'e', (0, {0: 'AUTO', 1: 'FULL'}), 'AUTO'),
         ('render.compositor_denoise_device', 'r.compositor_denoise_device', 'e', (0, {0: 'AUTO', 1: 'CPU', 2: 'GPU'}), 'AUTO'),
         ('render.compositor_denoise_preview_quality', 'r.compositor_denoise_preview_quality', 'e', (0, {0: 'HIGH', 1: 'BALANCED', 2: 'FAST'}), 'BALANCED'),
         ('render.compositor_denoise_final_quality', 'r.compositor_denoise_final_quality', 'e', (0, {0: 'HIGH', 1: 'BALANCED', 2: 'FAST'}), 'HIGH'),
         ('render.image_settings.media_type', 'r.im_format.imtype', 'e', (0, {0: 'IMAGE', 1: 'IMAGE', 4: 'IMAGE', 14: 'IMAGE', 17: 'IMAGE', 20: 'IMAGE', 21: 'IMAGE', 22: 'IMAGE', 23: 'IMAGE', 24: 'VIDEO', 26: 'IMAGE', 27: 'IMAGE', 28: 'MULTI_LAYER_IMAGE', 30: 'IMAGE', 35: 'IMAGE'}), 'IMAGE'),
-        ('render.image_settings.file_format', 'r.im_format.imtype', 'e', (63, {0: 'TARGA', 1: 'IRIS', 4: 'JPEG', 14: 'TARGA_RAW', 17: 'PNG', 20: 'BMP', 21: 'HDR', 22: 'TIFF', 23: 'OPEN_EXR', 24: 'FFMPEG', 26: 'CINEON', 27: 'DPX', 28: 'OPEN_EXR_MULTILAYER', 30: 'JPEG2000', 35: 'WEBP'}), 'PNG'),
+        ('render.image_settings.file_format', 'r.im_format.imtype', 'e', (63, {0: 'TARGA', 1: 'IRIS', 4: 'JPEG', 14: 'TARGA_RAW', 17: 'PNG', 20: 'BMP', 21: 'HDR', 22: 'TIFF', 23: 'OPEN_EXR', 24: 'FFMPEG', 26: 'CINEON', 27: 'DPX', 28: 'OPEN_EXR_MULTILAYER', 30: 'JPEG2000', 35: 'WEBP', 37: 'AVIF'}), 'PNG'),
         ('render.image_settings.color_mode', 'r.im_format.planes', 'e', (0, {8: 'BW', 24: 'RGB', 32: 'RGBA'}), 'RGBA'),
         ('render.image_settings.color_depth', 'r.im_format.depth', 'e', (0, {1: '8', 2: '8', 4: '10', 8: '12', 16: '16', 64: '32'}), None),
         ('render.image_settings.quality', 'r.im_format.quality', 'v', None, 90),
         ('render.image_settings.compression', 'r.im_format.compress', 'v', None, 15),
         ('render.image_settings.use_preview', 'r.im_format.flag', 'b', (2, False), False),
-        ('render.image_settings.exr_codec', 'r.im_format.exr_codec', 'e', (0, {0: 'NONE', 1: 'PXR24', 2: 'ZIP', 3: 'PIZ', 4: 'RLE', 5: 'ZIPS', 8: 'DWAA', 9: 'DWAB'}), None),
+        ('render.image_settings.exr_codec', 'r.im_format.exr_codec', 'e', (0, {0: 'NONE', 1: 'PXR24', 2: 'ZIP', 3: 'PIZ', 4: 'RLE', 5: 'ZIPS', 8: 'DWAA', 9: 'DWAB', 10: 'HTJ2K'}), None),
         ('render.image_settings.use_jpeg2k_ycc', 'r.im_format.jp2_flag', 'b', (1, False), False),
         ('render.image_settings.use_jpeg2k_cinema_preset', 'r.im_format.jp2_flag', 'b', (2, False), False),
         ('render.image_settings.use_jpeg2k_cinema_48', 'r.im_format.jp2_flag', 'b', (4, False), False),
@@ -9112,7 +9332,7 @@ FIELD_MAPS = {
         ('eevee.use_volumetric_shadows', 'eevee.flag', 'b', (4, False), False),
         ('eevee.volumetric_shadow_samples', 'eevee.volumetric_shadow_samples', 'v', None, 16),
         ('eevee.use_volume_custom_range', 'eevee.flag', 'b', (134217728, False), None),
-        ('eevee.fast_gi_thickness_near', 'eevee.fast_gi_thickness_near', 'v', None, 0.25),
+        ('eevee.fast_gi_thickness_near', 'eevee.fast_gi_thickness_near', 'v', None, None),
         ('eevee.fast_gi_thickness_far', 'eevee.fast_gi_thickness_far', 'v', None, 0.7853982),
         ('eevee.fast_gi_quality', 'eevee.gtao_quality', 'v', None, 0.25),
         ('eevee.fast_gi_step_count', 'eevee.fast_gi_step_count', 'v', None, 8),
@@ -9130,7 +9350,7 @@ FIELD_MAPS = {
         ('eevee.motion_blur_max', 'eevee.motion_blur_max', 'v', None, 32),
         ('eevee.motion_blur_steps', 'eevee.motion_blur_steps', 'v', None, 1),
         ('eevee.use_shadows', 'eevee.flag', 'b', (16777216, False), None),
-        ('eevee.shadow_pool_size', 'eevee.shadow_pool_size', 'e', (0, {16: '16', 32: '32', 64: '64', 128: '128', 256: '256', 512: '512', 1024: '1024'}), '512'),
+        ('eevee.shadow_pool_size', 'eevee.shadow_pool_size', 'e', (0, {16: '16', 32: '32', 64: '64', 128: '128', 256: '256', 512: '512', 1024: '1024', 1536: '1536', 2048: '2048'}), '512'),
         ('eevee.shadow_ray_count', 'eevee.shadow_ray_count', 'v', None, 1),
         ('eevee.shadow_step_count', 'eevee.shadow_step_count', 'v', None, 6),
         ('eevee.light_threshold', 'eevee.light_threshold', 'v', None, 0.01),
@@ -9143,8 +9363,8 @@ FIELD_MAPS = {
         ('render.image_settings.view_settings.exposure', 'r.im_format.view_settings.exposure', 'v', None, 0.0),
         ('render.image_settings.view_settings.gamma', 'r.im_format.view_settings.gamma', 'v', None, 1.0),
         ('render.image_settings.view_settings.use_curve_mapping', 'r.im_format.view_settings.flag', 'b', (1, False), False),
-        ('render.image_settings.view_settings.white_balance_temperature', 'r.im_format.view_settings.temperature', 'v', None, 0.0),
-        ('render.image_settings.view_settings.white_balance_tint', 'r.im_format.view_settings.tint', 'v', None, 0.0),
+        ('render.image_settings.view_settings.white_balance_temperature', 'r.im_format.view_settings.temperature', 'v', None, None),
+        ('render.image_settings.view_settings.white_balance_tint', 'r.im_format.view_settings.tint', 'v', None, None),
         ('render.image_settings.display_settings.display_device', 'r.im_format.display_settings.display_device', 's', None, 'sRGB'),
         ('render.image_settings.display_settings.emulation', 'r.im_format.display_settings.emulation', 'e', (0, {0: 'AUTO', 1: 'OFF'}), 'AUTO'),
         ('render.image_settings.stereo_3d_format.display_mode', 'r.im_format.stereo3d_format.display_mode', 'e', (0, {0: 'ANAGLYPH', 1: 'INTERLACE', 3: 'SIDEBYSIDE', 4: 'TOPBOTTOM'}), 'ANAGLYPH'),
@@ -9164,7 +9384,7 @@ FIELD_MAPS = {
         ('render.ffmpeg.use_max_b_frames', 'r.ffcodecdata.flags', 'b', (8, False), False),
         ('render.ffmpeg.buffersize', 'r.ffcodecdata.rc_buffer_size', 'v', None, 0),
         ('render.ffmpeg.packetsize', 'r.ffcodecdata.mux_packet_size', 'v', None, 0),
-        ('render.ffmpeg.constant_rate_factor', 'r.ffcodecdata.constant_rate_factor', 'e', (0, {-1: 'NONE', 0: 'LOSSLESS', 17: 'PERC_LOSSLESS', 20: 'HIGH', 23: 'MEDIUM', 26: 'LOW', 29: 'VERYLOW', 32: 'LOWEST'}), None),
+        ('render.ffmpeg.constant_rate_factor', 'r.ffcodecdata.constant_rate_factor', 'e', (0, {-1: 'NONE', 0: 'LOSSLESS', 17: 'PERC_LOSSLESS', 20: 'HIGH', 23: 'MEDIUM', 26: 'LOW', 29: 'VERYLOW', 32: 'LOWEST', 128: 'CUSTOM'}), None),
         ('render.ffmpeg.ffmpeg_preset', 'r.ffcodecdata.ffmpeg_preset', 'e', (0, {0: '', 10: 'GOOD', 11: 'BEST', 12: 'REALTIME'}), None),
         ('render.ffmpeg.ffmpeg_prores_profile', 'r.ffcodecdata.ffmpeg_prores_profile', 'e', (0, {0: '422_PROXY', 1: '422_LT', 2: '422_STD', 3: '422_HQ', 4: '4444', 5: '4444_XQ'}), '422_PROXY'),
         ('render.ffmpeg.use_autosplit', 'r.ffcodecdata.flags', 'b', (2, False), False),
@@ -9224,7 +9444,7 @@ FIELD_MAPS = {
         ('eevee.ray_tracing_options.denoise_spatial', 'eevee.ray_tracing_options.denoise_stages', 'b', (1, False), True),
         ('eevee.ray_tracing_options.denoise_temporal', 'eevee.ray_tracing_options.denoise_stages', 'b', (2, False), True),
         ('eevee.ray_tracing_options.denoise_bilateral', 'eevee.ray_tracing_options.denoise_stages', 'b', (4, False), True),
-        ('eevee.ray_tracing_options.screen_trace_thickness', 'eevee.ray_tracing_options.screen_trace_thickness', 'v', None, 0.2),
+        ('eevee.ray_tracing_options.screen_trace_thickness', 'eevee.ray_tracing_options.screen_trace_thickness', 'v', None, None),
         ('eevee.ray_tracing_options.trace_max_roughness', 'eevee.ray_tracing_options.trace_max_roughness', 'v', None, 0.5),
         ('eevee.ray_tracing_options.screen_trace_quality', 'eevee.ray_tracing_options.screen_trace_quality', 'v', None, 0.25),
         ('display.shading.light', 'display.shading.light', 'e', (0, {0: 'FLAT', 1: 'STUDIO', 2: 'MATCAP'}), 'STUDIO'),
@@ -9261,7 +9481,7 @@ FIELD_MAPS = {
         ('display.shading.show_specular_highlight', 'display.shading.flag', 'b', (16, False), True),
         ('display.shading.object_outline_color', 'display.shading.object_outline_color', 'v', None, (0.0, 0.0, 0.0)),
         ('display.shading.shadow_intensity', 'display.shading.shadow_intensity', 'v', None, 0.5),
-        ('display.shading.render_pass', 'display.shading.render_pass', 'e', (0, {1: 'COMBINED', 4: 'MIST', 8: 'NORMAL', 16: 'DIFFUSE_LIGHT', 32: 'DIFFUSE_COLOR', 64: 'SPECULAR_LIGHT', 128: 'SPECULAR_COLOR', 512: 'VOLUME_LIGHT', 1024: 'EMISSION', 2048: 'ENVIRONMENT', 4096: 'SHADOW', 8192: 'AO', 65536: 'CryptoObject', 131072: 'CryptoAsset', 262144: 'CryptoMaterial', 1048576: 'TRANSPARENT', 2097152: 'POSITION'}), 'COMBINED'),
+        ('display.shading.render_pass', 'display.shading.render_pass', 'e', (0, {1: 'COMBINED', 4: 'MIST', 8: 'NORMAL', 16: 'DIFFUSE_LIGHT', 32: 'DIFFUSE_COLOR', 64: 'SPECULAR_LIGHT', 128: 'SPECULAR_COLOR', 512: 'VOLUME_LIGHT', 1024: 'EMISSION', 2048: 'ENVIRONMENT', 4096: 'SHADOW', 8192: 'AO', 65536: 'CryptoObject', 131072: 'CryptoAsset', 262144: 'CryptoMaterial', 1048576: 'TRANSPARENT', 2097152: 'POSITION', 4194304: 'DENOISING_DEPTH', 8388608: 'DENOISING_NORMAL', 16777216: 'DENOISING_ROUGHNESS', 33554432: 'DIFFUSE_ALBEDO', 67108864: 'SPECULAR_ALBEDO'}), 'COMBINED'),
         ('display.shading.aov_name', 'display.shading.aov_name', 's', None, ''),
         ('display.shading.use_compositor', 'display.shading.use_compositor', 'e', (0, {0: 'DISABLED', 1: 'CAMERA', 2: 'ALWAYS'}), 'DISABLED'),
     ),
@@ -9274,6 +9494,21 @@ FIELD_MAPS = {
         ('render.image_settings.use_exr_interleave', 'r.im_format.exr_flag', 'b', (1, True), False),
         ('render.bake.use_multires', 'r.bake.flag', 'b', (16, False), False),
         ('render.bake.use_lores_mesh', 'r.bake.flag', 'b', (32, False), False),
+    ),
+    'SCENE@502': (
+        ('render.anisotropic_filter', 'r.anisotropic_filter', 'e', (0, {1: 'FILTER_0', 2: 'FILTER_2', 4: 'FILTER_4', 8: 'FILTER_8', 16: 'FILTER_16'}), 'FILTER_2'),
+        ('render.save_output', 'r.mode', 'b', (268435456, False), True),
+        ('render.use_texture_cache', 'r.scemode', 'b', (4194304, False), True),
+        ('render.use_auto_generate_texture_cache', 'r.scemode', 'b', (8388608, False), False),
+        ('eevee.direct_light_intensity', 'eevee.direct_light_intensity', 'v', None, 1.0),
+        ('eevee.indirect_light_intensity', 'eevee.indirect_light_intensity', 'v', None, 1.0),
+        ('render.ffmpeg.custom_constant_rate_factor', 'r.ffcodecdata.custom_constant_rate_factor', 'v', None, 23),
+        ('eevee.ray_tracing_options.use_backface_hit', 'eevee.ray_tracing_options.flag', 'b', (2, False), True),
+        ('eevee.ray_tracing_options.backface_radiance_scale', 'eevee.ray_tracing_options.backface_radiance_scale', 'v', None, 0.25),
+    ),
+    'SCENE@503': (
+        ('render.use_compositor_frames_cache', 'r.compositor_cache_flags', 'b', (1, False), None),
+        ('eevee.time_limit', 'eevee.time_limit', 'v', None, 0.0),
     ),
     'SOFTBODY': (
         ('friction', 'soft.mediafrict', 'v', None, 0.5),
@@ -9544,6 +9779,8 @@ FIELD_MAPS = {
         ('freestyle_settings.sphere_radius', 'freestyle_config.sphere_radius', 'v', None, 0.1),
         ('freestyle_settings.kr_derivative_epsilon', 'freestyle_config.dkr_epsilon', 'v', None, 0.0),
         ('freestyle_settings.crease_angle', 'freestyle_config.crease_angle', 'v', None, 2.346246),
+        ('eevee.denoising_store_passes', 'eevee.denoising_pass_flags', 'b', (1, False), False),
+        ('eevee.denoising_pass_use_albedo_roughness_weighting', 'eevee.denoising_pass_flags', 'b', (2, False), True),
     ),
     'VOLUME': (
         ('is_sequence', 'is_sequence', 'b', (1, False), False),
@@ -9708,6 +9945,21 @@ def texture_space(data):
         for attr, path in (("texspace_size", "texspace_size|size"),
                            ("texspace_location", "texspace_location|loc"))
         if isinstance(_stored_value(data, path), tuple)]
+
+
+def _with_dimensions(node, fields):
+    """Input Vector of Blender 5.2+: up to four numbers. Blender only takes
+    as many as the node has dimensions, so these go first."""
+    count = int_val(_stored_value(node, "storage.dimensions"))
+    if not 1 < count < 5:
+        return fields
+    vector = dict(fields).get("vector")
+    out = [f for f in fields if f[0] not in ("vector", "vector_dimensions")]
+    if count != 3:
+        out.append(("vector_dimensions", count))
+    if vector and (any(vector[:count]) or count != 3):
+        out.append(("vector", tuple(vector[:count])))
+    return out
 
 
 def read_mapped(key, struct_obj, groups=()):
@@ -10044,6 +10296,12 @@ def _view_layer(layer, collections=(), hidden=(), active=None):
 ''',
     "Matrix": "from mathutils import Matrix",
     "_set": '''
+_MISSING = {}  # settings that this Blender version does not have
+
+def _missing():
+    if _MISSING:
+        print(f'Not in Blender {bpy.app.version_string}, skipped: ' + ', '.join(_MISSING))
+
 def _set(owner, props):
     """Set properties; report those this Blender version does not accept.
     A list holds alternatives (names changed between versions), and so does
@@ -10056,6 +10314,11 @@ def _set(owner, props):
         attr = next((a for a in attr.split('|') if hasattr(target, a)), attr)
         if attr == 'media_type' and not hasattr(target, attr) or _as_input(target, attr, value):
             continue  # since Blender 5.0
+        if attr == 'channel_color' and target.is_property_readonly(attr):
+            continue  # since Blender 5.2, without a use
+        if not hasattr(target, attr):
+            _MISSING[(owner.name + '.' if isinstance(owner, bpy.types.Node) else '') + path] = value
+            continue
         for v in value if isinstance(value, list) else [value]:
             try:
                 if attr == 'flip_axis' and isinstance(
@@ -10183,6 +10446,9 @@ def _sock(sockets, key):
 def _inputs(node, values, sockets='inputs'):
     for key, value in values.items() if node else ():
         s = _sock(getattr(node, sockets), key)
+        if s is None:
+            _MISSING[f'{node.name}: {key[1] if isinstance(key, tuple) else key}'] = value
+            continue
         try:
             old = getattr(s, 'default_value', None)
             if hasattr(old, '__len__') and not isinstance(old, str):  # other shape before Blender 5.0
@@ -10310,7 +10576,14 @@ def _interface(tree, name, in_out, socket_type, default=None, props=None, panel=
     """Add an input or output to a node group."""
     try:
         if hasattr(tree, 'interface'):
-            s = tree.interface.new_socket(name=name, in_out=in_out, socket_type=socket_type, parent=panel)
+            new = tree.interface.new_socket
+            try:
+                s = new(name=name, in_out=in_out, socket_type=socket_type, parent=panel)
+            except TypeError:  # Blender 5.2+: 'NodeSocketFloatFactor' is a kind of 'NodeSocketFloat'
+                kinds = ('Float', 'Int', 'Vector', 'String')
+                kind = next(k for k in kinds if socket_type.startswith('NodeSocket' + k))
+                s = new(name=name, in_out=in_out, socket_type='NodeSocket' + kind, parent=panel)
+                s.bl_socket_idname = socket_type
         else:  # before Blender 4.0
             s = (tree.inputs if in_out == 'INPUT' else tree.outputs).new(socket_type, name)
         _set(s, props or {})
@@ -10363,13 +10636,23 @@ def _profile(profile, points):
         p.location, p.handle_type_1, p.handle_type_2 = (x, y), first, second
     profile.update()
 ''',
+    "_tree": '''
+def _tree(block):
+    """Nodes of a material, light, world or texture, switched on. New Blender
+    versions have them always on."""
+    if bpy.app.version < (5, 0) or block.node_tree is None:
+        block.use_nodes = True
+    return block.node_tree
+''',
     "_no_nodes": '''
 def _no_nodes(block):
-    """Material or world with its nodes switched off. Since Blender 5.0 they
-    are always on: build the plain look with nodes, as Blender does."""
-    block.use_nodes = False
-    if not block.use_nodes:
-        return
+    """Material, world or light with its nodes switched off. Since Blender 5.0
+    (lights: 5.2) they are always on: build the plain look with nodes."""
+    light = isinstance(block, bpy.types.Light)
+    if bpy.app.version < ((5, 2) if light else (5, 0)):
+        block.use_nodes = False
+        if not block.use_nodes:
+            return
     nodes, links = block.node_tree.nodes, block.node_tree.links
     for node in nodes:
         if hasattr(node, 'is_active_output'):
@@ -10380,6 +10663,9 @@ def _no_nodes(block):
             shader.inputs[name].default_value = value
         links.new(shader.outputs[0], output.inputs['Surface'])
         output.target, output.is_active_output = target, True
+    if light:
+        add('ShaderNodeEmission', 'ShaderNodeOutputLight', 'ALL', {'Color': (1, 1, 1, 1), 'Strength': 1})
+        return
     if isinstance(block, bpy.types.World):
         add('ShaderNodeBackground', 'ShaderNodeOutputWorld', 'ALL', {'Color': (*block.color, 1)})
         return
@@ -10535,14 +10821,44 @@ def _bind(obj, name, operator):
 ''',
     "_gn_inputs": '''
 def _gn_inputs(modifier, values):
-    """Geometry Nodes modifier inputs by position in the group interface."""
-    ids = [i.identifier for i in modifier.node_group.interface.items_tree
-           if i.item_type == 'SOCKET' and i.in_out == 'INPUT']
+    """Geometry Nodes modifier inputs by position in the group interface.
+    ('output', number) is the name of the attribute that gets an output."""
+    items = [i for i in modifier.node_group.interface.items_tree if i.item_type == 'SOCKET']
+    ids = [i.identifier for i in items if i.in_out == 'INPUT']
+    outs = [i.identifier for i in items if i.in_out == 'OUTPUT']
+    new = getattr(modifier, 'properties', None)  # Blender 5.2+
     for (index, suffix), value in values.items():
         try:
-            modifier[ids[index] + suffix] = value
+            if index == 'output':
+                if new:
+                    getattr(new.outputs, outs[suffix]).attribute_name = value
+                else:
+                    modifier[outs[suffix] + '_attribute_name'] = value
+            elif not new:
+                modifier[ids[index] + suffix] = value
+            else:
+                socket = getattr(new.inputs, ids[index])
+                if suffix == '_use_attribute':
+                    if value:
+                        socket.type = 'ATTRIBUTE'
+                elif suffix:
+                    socket.attribute_name = value
+                else:
+                    kind = socket.bl_rna.properties['value']
+                    if kind.type == 'ENUM' and isinstance(value, int):
+                        value = next(e.identifier for e in kind.enum_items if e.value == value)
+                    socket.value = value
         except Exception as e:
             print(f'Not set: {modifier.name} input {index} = {value!r} ({e})')
+''',
+    "_input_path": '''
+def _input_path(modifier, group, index):
+    """Data path of an input of a Geometry Nodes modifier."""
+    name = [i.identifier for i in bpy.data.node_groups[group].interface.items_tree
+            if i.item_type == 'SOCKET' and i.in_out == 'INPUT'][index]
+    if 'properties' in bpy.types.NodesModifier.bl_rna.properties:  # Blender 5.2+
+        return f'{modifier}.properties.inputs.{name}.value'
+    return f'{modifier}["{name}"]'
 ''',
     "_edge_data": '''
 def _edge_data(mesh, name, values):
@@ -10706,7 +11022,7 @@ def _driver(owner, path, index, kind, expression, use_self, variables, curve_dat
 # What each helper needs besides itself
 SCRIPT_HELPER_NEEDS = {
     "_rows": ("_unpack",), "_literal": ("_unpack",),
-    "_node": ("_new", "_set"), "_items": ("_set",), "_file_slots": ("_set",), "_interface": ("_set",), "_image": ("_set",), "_inputs": ("_sock",), "_link": ("_sock",), "_hide": ("_sock",), "_segments": ("_set",),
+    "_node": ("_new", "_set"), "_items": ("_set",), "_file_slots": ("_set",), "_interface": ("_set",), "_image": ("_set",), "_inputs": ("_sock", "_set"), "_link": ("_sock",), "_hide": ("_sock",), "_segments": ("_set",),
     "_masks": ("_begin", "_end"), "_strokes": ("_set", "_attribute"),
     "_gp_modifier": ("_new",),
     "_driver": ("_set", "_fill_curve", "_modifiers"), "_modifiers": ("_set",),
@@ -10766,7 +11082,7 @@ SOCKET_TYPES = {0: "FLOAT", 1: "VECTOR", 2: "RGBA", 3: "SHADER", 4: "BOOLEAN",
                 6: "INT", 7: "STRING", 8: "OBJECT", 9: "IMAGE",
                 10: "GEOMETRY", 11: "COLLECTION", 12: "TEXTURE",
                 13: "MATERIAL", 14: "ROTATION", 15: "MENU", 16: "MATRIX",
-                17: "BUNDLE", 18: "CLOSURE"}
+                17: "BUNDLE", 18: "CLOSURE", 19: "FONT", 23: "SOUND"}
 # Capture Attribute stores the type of the attribute instead of the socket
 ATTRIBUTE_SOCKETS = {10: "FLOAT", 11: "INT", 17: "RGBA", 20: "MATRIX",
                      47: "RGBA", 48: "VECTOR", 50: "BOOLEAN", 52: "ROTATION"}
@@ -10802,6 +11118,22 @@ NODE_ITEMS = {
         ("viewer_items", "items", "items_num", "socket_type", ()),),
     "GeometryNodeFieldToGrid": (
         ("grid_items", "items", "items_num", "data_type", ()),),
+    "GeometryNodeClosureToList": (
+        ("list_items", "items", "items_num", "socket_type",
+         _ITEM_STRUCTURE),),
+    "GeometryNodeFieldToList": (
+        ("list_items", "items", "items_num", "socket_type", ()),),
+    "GeometryNodeRasterizePoints": (
+        ("rasterize_items", "items", "items_num", "name",
+         (("type", "type", {0: "SCALAR", 1: "VECTOR"}),)),),
+    "GeometryNodeCombineList": (
+        ("combine_list_items", "items", "items_num", "", ()),),
+    "ShaderNodeRaycast": (
+        ("sample_attribute_items", "sample_attribute_items",
+         "sample_attribute_items_num", "data_type",
+         (("data_type", "data_type", {
+             17: "BYTE_COLOR", 22: "INT16_2D", 24: "FLOAT4", 45: "INT8",
+             46: "INT32_2D", 49: "FLOAT2"}),)),),
     "FunctionNodeFormatString": (
         ("format_items", "items", "items_num", "socket_type", ()),),
     "CompositorNodeOutputFile": (
@@ -11259,14 +11591,16 @@ class _AttrLayer:
     (old CD type code) and ``ptr_data`` (address of the element data, as in
     a real CustomDataLayer)."""
 
-    __slots__ = ("name", "type", "ptr_data", "domain", "data_type")
+    __slots__ = ("name", "type", "ptr_data", "domain", "data_type",
+                 "repeat")
 
-    def __init__(self, name_b, ltype, data_ptr, domain, data_type):
+    def __init__(self, name_b, ltype, data_ptr, domain, data_type, repeat=1):
         self.name = name_b
         self.type = ltype
         self.ptr_data = data_ptr
         self.domain = domain
         self.data_type = data_type
+        self.repeat = repeat  # one stored value stands for so many elements
 
 
 def _attr_legacy_type(name, domain, dtype):
@@ -11574,11 +11908,9 @@ class BlendExporter:
             self.bf = BlenderFile(data)
         except Exception as e:
             raise BlendExportError(
-                f"The file could not be parsed: {e} "
-                f"(format after decompression: {_magic_hint(data)}; "
-                f"first bytes: {data[:16]!r}). It is damaged, incomplete or "
-                "was saved by a newer Blender version. Open it in Blender "
-                "and save it again.") from e
+                "The file is damaged, incomplete or was saved by a newer "
+                "Blender version. Open it in Blender and save it again. "
+                f"(Detail: {e})") from e
         v = self.bf.header.version
         self.version_str = f"{v.major}.{v.minor}"
         self.version = v.major * 100 + v.minor
@@ -11866,7 +12198,8 @@ class BlendExporter:
                     if p:
                         _b, _raw, _o = self.reader.block_bytes_after(p, anchor)
                         if _raw is not None:
-                            self.reader.overrides[p] = (_b, _raw)
+                            self.reader.overrides[p] = (
+                                _b, _raw * getattr(lay, "repeat", 1))
         return out
 
     def _sdna_field_offsets(self, type_name):
@@ -12012,6 +12345,7 @@ class BlendExporter:
         AttributeArray/AttributeSingle and expand single values to the
         number of elements of the domain."""
         name_b, dtype, adom, stor, data_ptr = entry
+        repeat = 1
         if data_ptr:
             blk2, raw2, _off2 = self.reader.block_bytes_after(data_ptr, arr_off)
             if raw2 is not None:
@@ -12037,23 +12371,25 @@ class BlendExporter:
                         inner = 0
                 if inner:
                     if single and count and count > 1:
-                        self._expand_single(inner, count)
+                        repeat = self._expand_single(inner, count, arr_off)
                     data_ptr = inner
         ltype = _attr_legacy_type(cstr(name_b), adom, dtype)
-        return _AttrLayer(bytes(name_b), ltype, data_ptr, adom, dtype)
+        return _AttrLayer(bytes(name_b), ltype, data_ptr, adom, dtype, repeat)
 
-    def _expand_single(self, ptr, count):
+    def _expand_single(self, ptr, count, anchor):
         """Expand a single element (one value for all) to ``count`` elements
-        and register it as override."""
+        and register it as override. Returns how often it is repeated."""
         try:
-            blk, raw = self.reader.block_bytes(ptr)
-            if not raw or len(raw) > 256:
-                return
-            if len(raw) * count > 268435456:  # at most 256 MB
-                return
+            # not block_bytes: other objects use the same address
+            blk, raw, _off = self.reader.block_bytes_after(ptr, anchor)
+            if not raw or len(raw) > 256 \
+                    or len(raw) * count > 268435456:  # at most 256 MB
+                return 1
             self.reader.overrides[ptr] = (blk, raw * count)
+            return count
         except Exception as e:
             self.warn(f"An attribute could not be read: {e}")
+            return 1
 
     def _decode_rgba_layer(self, ptr, count, byte_mode):
         """Decode a color layer: float4 (stride>=16) or byte4 (stride==4)."""
@@ -12753,12 +13089,12 @@ class BlendExporter:
             bval = safe_get(curve, "body")
             if isinstance(bval, (bytes, bytearray)):
                 info["body"] = cstr(bytes(bval))
-        if ctype != "FONT" and int_val(safe_get(curve, "flag")) & 1:
+        if int_val(safe_get(curve, "flag")) & 1:
             # The same two bits mean something else on 3D curves.
             fill = {0: "FULL", 2: "FRONT", 4: "BACK", 6: "HALF"}.get(
                 int_val(safe_get(curve, "flag")) & 6)
             info["fields"] = [f for f in info["fields"] if f[0] != "fill_mode"]
-            if fill and fill != "FULL":
+            if fill and (fill != "FULL" or ctype == "FONT"):
                 info["fields"].append(("fill_mode", fill))
         # Splines (the field is called 'nurb')
         for sp in listbase_items(safe_get(curve, "nurb")):
@@ -13323,7 +13659,14 @@ class BlendExporter:
             elif ninfo["idname"] == "CompositorNodeComposite" and \
                     self.version >= 500:
                 ninfo["skip"] = True  # only there for older versions
-            ninfo["fields"] = read_mapped(key, node) + self._node_look(node)
+            fields = read_mapped(key, node)
+            if self.version >= SETTINGS_UNTIL.get(ninfo["idname"], 9999):
+                gone = SETTING_INPUTS[ninfo["idname"]]  # inputs by now
+                fields = [f for f in fields if f[0] not in gone]
+            if ninfo["idname"] in ("FunctionNodeInputVector",
+                                   "FunctionNodeInputIntVector"):
+                fields = _with_dimensions(node, fields)
+            ninfo["fields"] = fields + self._node_look(node)
             if ninfo["idname"] not in KNOWN_NODE_TYPES:
                 self.warn(f"Node '{ninfo['name']}' ({ninfo['idname']}): "
                           "settings of this node type are not known, only "
@@ -15250,7 +15593,7 @@ class BlendExporter:
 
         ap("# ============================================================")
         ap("# BLENDER -> CODE")
-        ap("# Tested with Blender 4.2, 4.5 and 5.0")
+        ap("# Tested with Blender 4.2, 4.5, 5.0, 5.2 and 5.3")
         ap(f"# Source file: {self.filename}")
         ap(f"# Saved with Blender: {self.version_str}")
         ap(f"# Objects: {len(self.objects_info)} | Meshes: {len(self.meshes)} | "
@@ -15264,8 +15607,8 @@ class BlendExporter:
             ap(f"# Reconstruct mode: {len(self._prims)} primitives recognized")
         ap("# Run it in a NEW Blender session: it clears the open scene first.")
         ap("# Scripting workspace > paste > Run, or: blender --python FILE.py")
-        ap("# Lines starting with 'Not set:' in the console name the settings")
-        ap("# that this version of Blender does not accept.")
+        ap("# The console names what this version of Blender does not have")
+        ap("# ('Not in Blender ...') or does not accept ('Not set: ...').")
         ap("# ============================================================")
         ap("import bpy")
         ap("import math")
@@ -15329,6 +15672,8 @@ class BlendExporter:
         self._ready |= set(DATA_COLLECTIONS)  # nothing is written later on
         self._gen_view_layers(body)
         self._gen_compositor(body)
+        if any("_set(" in line or "_inputs(" in line for line in body):
+            body += ["", "_missing()"]
         self._gen_helpers(L, body)
         L.extend(body)
         try:
@@ -15858,8 +16203,7 @@ class BlendExporter:
     def _gen_node_tree(self, L, tree, ntv, prefix, owner_var=None):
         ap = L.append
         if owner_var:
-            ap(f"{owner_var}.use_nodes = True")
-            ap(f"{ntv} = {owner_var}.node_tree")
+            ap(f"{ntv} = _tree({owner_var})")
             ap(f"{ntv}.nodes.clear()")
         self._animated.append((ntv, tree.get("anim")))
         nodes = {}
@@ -15879,7 +16223,8 @@ class BlendExporter:
             fields = list(node.get("fields") or [])
             if node.get("group") and "node_tree" not in dict(fields):
                 fields.append(("node_tree", DataRef("NodeTree", node["group"])))
-            inputs = SETTING_INPUTS.get(idname, {}) if self.version < 500 else {}
+            inputs = SETTING_INPUTS.get(idname, {}) \
+                if self.version < SETTINGS_UNTIL.get(idname, 500) else {}
             if self.version >= 405:  # settings without a use since then
                 fields = [f for f in fields if inputs.get(f[0]) != ()]
             used = {k: inputs[k] for k, _v in fields if k in inputs}
@@ -16612,8 +16957,9 @@ class BlendExporter:
                 ap("del _tmp_obj")
             elif info["verts"] is None:
                 ap(f"{mv} = bpy.data.meshes.new(name={name!r})")
-                ap(f"# TRUNCATED: the geometry of '{name}' is not "
-                   f"included (vertex budget).")
+                if info["totvert"]:
+                    ap(f"# TRUNCATED: the geometry of '{name}' is not "
+                       f"included (vertex budget).")
             else:
                 _dup_of = None
                 _loose = repr(_edges["loose"])
@@ -16856,12 +17202,13 @@ class BlendExporter:
             lv = f"lamp_{li}"
             lt = LAMP_TYPE_MAP.get(info["type_int"], "POINT")
             ap(f"{lv} = bpy.data.lights.new(name={name!r}, type={lt!r})")
-            self._emit_set(ap, lv, info["fields"], f"Light '{name}'")
+            self._emit_set(ap, lv, [f for f in info["fields"]
+                                    if f[0] != "use_nodes"], f"Light '{name}'")
             self._emit_block(ap, lv, info)
             if info["nodetree"].get("nodes"):
                 self._gen_node_tree(L, info["nodetree"], f"nt_l{li}", f"l{li}", lv)
                 if info["use_nodes"] == 0:
-                    ap(f"{lv}.use_nodes = False")
+                    ap(f"_no_nodes({lv})")
             self._emit_idprops(ap, lv, info.get("idprops"))
             ap("")
         for ci2, (name, info) in enumerate(self.cameras.items()):
@@ -17585,6 +17932,26 @@ class BlendExporter:
         rows = ", ".join(vec_repr(flat[i::4]) for i in range(4))
         return f"Matrix(({rows}))"
 
+    def _path_code(self, path, owner=""):
+        """Code for a data path. The inputs of Geometry Nodes modifiers get
+        new names in the script, and Blender 5.2 changed their path."""
+        found = _INPUT_PATH.match(path or "")
+        if not found:
+            return repr(path)
+        start, name, old, new = found.groups()
+        infos = sorted(self.objects_info, key=lambda o: self._obj_vars.get(
+            o["name"]) != owner)
+        for info in infos:
+            for mod in info.get("modifiers") or ():
+                group = (mod.get("refs") or {}).get("node_group")
+                ids = [s["identifier"] for s in self.node_groups.get(
+                    group, {}).get("interface", []) if s.get("flag", 1) & 1]
+                if group and mod["name"] == _unquoted(name) \
+                        and (old or new) in ids:
+                    return f"_input_path({start!r}, {group!r}, " \
+                           f"{ids.index(old or new)})"
+        return repr(path)
+
     def _emit_gn_inputs(self, ap, mv, mod):
         """Geometry Nodes modifier inputs, by position in the interface."""
         tree = self.node_groups.get((mod.get("refs") or {}).get("node_group"))
@@ -17592,10 +17959,15 @@ class BlendExporter:
             return
         ids = [s["identifier"] for s in tree.get("interface", [])
                if s.get("flag", 1) & 1]
+        outs = [s["identifier"] for s in tree.get("interface", [])
+                if s.get("flag", 1) & 2]
         menus = {s["identifier"] for s in tree.get("interface", [])
                  if s.get("menu") is not None}
         now, later = [], []
         for key, v in (mod.get("inputs") or {}).items():
+            for i, ident in enumerate(outs):
+                if ident and key == ident + "_attribute_name" and v:
+                    now.append((("output", i), prop_repr(v)))
             for i, ident in enumerate(ids):
                 suffix = key[len(ident):]
                 if ident and key.startswith(ident) and suffix in (
@@ -17748,7 +18120,8 @@ class BlendExporter:
                 tail += ", mute=True"
             if fc["group"]:
                 tail += f", group={fc['group']!r}"
-            head = f"_keys({owner}, {av}, {path!r}, {idx}, ["
+            head = f"_keys({owner}, {av}, {self._path_code(path, owner)}, " \
+                   f"{idx}, ["
             keys = [self._key_code(k) for k in fc["keys"]]
             if self._small:
                 self._emit_items(ap, head, keys, "]" + tail + ")")
@@ -17823,7 +18196,8 @@ class BlendExporter:
                     else:
                         props.append(("id", ref_code))
                 if t.get("data_path"):
-                    props.append(("data_path", repr(t["data_path"])))
+                    props.append(("data_path", self._path_code(
+                        t["data_path"], ref_code if ref is not None else "")))
                 if t.get("pchan_name"):
                     props.append(("bone_target", repr(t["pchan_name"])))
                 if kind == "CONTEXT_PROP" and t.get("context") == 1:
@@ -17849,7 +18223,8 @@ class BlendExporter:
                 targets.append("{" + ", ".join(
                     f"{k!r}: {v}" for k, v in props) + "}")
             variables.append(f"({var['name']!r}, {kind!r}, [{', '.join(targets)}])")
-        ap(f"_driver({owner}, {path!r}, {drv['array_index']}, "
+        ap(f"_driver({owner}, {self._path_code(path, owner)}, "
+           f"{drv['array_index']}, "
            f"{DRIVER_TYPE_MAP.get(drv['type_int'], 'SCRIPTED')!r}, "
            f"{drv.get('expression') or ''!r}, {bool(drv.get('flag', 0) & 64)}, "
            f"[{', '.join(variables)}]{self._driver_curve(drv['curve'])}"
@@ -20038,6 +20413,11 @@ class _Formula:
         raise ValueError(kind)
 
 
+_INPUT_PATH = re.compile(
+    r"""(modifiers\[["']((?:[^"'\\]|\\.)*)["']\])(?:\[["'](\w+)["']\]"""
+    r"""|\.properties\.inputs\.(\w+)\.value)$""")
+
+
 def _tidy_path(path):
     """Data path with one kind of quotes and without the number at its end."""
     path = re.sub(r"\['((?:[^'\\]|\\.)*)'\]", r'["\1"]', path or "")
@@ -20066,6 +20446,10 @@ def _plain(text):
 
 def _quoted(name):
     return name.replace("\\", "\\\\").replace('"', '\\"')
+
+
+def _unquoted(name):
+    return re.sub(r"\\(.)", r"\1", name)
 
 
 class _Motion:
@@ -23277,7 +23661,9 @@ def _analyze_blend(data, filename, keep):
     exp.extract_all()
     images = [{"name": i["name"], "packed": i.get("packed") is not None,
                "file": re.split(r"[/\\]", i.get("filepath") or "")[-1],
-               "size": len(i.get("packed") or b"")}
+               "size": len(i.get("packed") or b""),
+               # made by Blender itself: a color or a test grid
+               "made": i.get("source") == 4 and i.get("packed") is None}
               for i in exp.images.values()]
     result = {
         "version": exp.version_str,
@@ -23290,6 +23676,7 @@ def _analyze_blend(data, filename, keep):
         "images": images,
         "images_count": len(images),
         "images_packed": sum(i["packed"] for i in images),
+        "images_outside": sum(not (i["packed"] or i["made"]) for i in images),
         "images_packed_size": sum(i["size"] for i in images),
         "has_animation": bool(exp.actions) or any(
             o.get("drivers") for o in exp.objects_info),
@@ -23330,6 +23717,15 @@ def _export_blend_to_code(data, filename, options, progress):
     _emit(3, "Reading file")
     exp.extract_all()
     undo = apply_edits(exp, _opts["edits"]) if _opts.get("edits") else None
+    _compressed = False
+    if _limit_bytes and not any(_opts.get(k) for k in (
+            "small", "compact", "reconstruct")) and \
+            _opts.get("embed_geometry", True):
+        # at least 50 characters per point: do not even try without packing
+        _points = {(m["totvert"], m["totpoly"]) for m in exp.meshes.values()
+                   if m["verts"] is not None}
+        if 50 * sum(p[0] for p in _points) > 1.2 * _limit_bytes:
+            _opts["small"] = exp.options["small"] = _compressed = True
     code = exp.generate_code()
     _nbytes = len(code.encode("utf-8", "surrogatepass"))
     _dropped = []
@@ -23341,6 +23737,13 @@ def _export_blend_to_code(data, filename, options, progress):
     while _limit_bytes and _nbytes > _limit_bytes and _attempts[0] < 8:
         # Everything is in memory: reduce the meshes or leave something out,
         # then only write the code again.
+        if not (_opts.get("small") or _opts.get("compact")):
+            # first without a loss: stored compressed
+            _opts["small"] = exp.options["small"] = _compressed = True
+            _attempts[0] += 1
+            code = exp.generate_code()
+            _nbytes = len(code.encode("utf-8", "surrogatepass"))
+            continue
         _mesh, _verts = exp.mesh_code_size, exp.total_verts
         _room = _limit_bytes - (_nbytes - _mesh)
         _goal = int(_verts * 0.96 * _room / _mesh) if _mesh else 0
@@ -23372,16 +23775,20 @@ def _export_blend_to_code(data, filename, options, progress):
     st["code_chars"] = len(code)
     st["warnings"] = list(exp.warnings)
     st["output_bytes"] = _nbytes
-    st["output_capped"] = _attempts[0] > 1
+    st["output_capped"] = _compressed or _attempts[0] > 1
     st["output_limit_mb"] = _mb if _limit_bytes else 0
     st["output_attempts"] = _attempts[0]
     st["output_dropped"] = list(_dropped)
+    st["output_compressed"] = _compressed
     st["parts"] = exp.parts
     st["sizes"] = {**exp.sizes, "rest": len(code) - sum(exp.sizes.values())}
-    if _attempts[0] > 1:
+    if st["output_capped"]:
         _wtxt = f"Output limited to {_mb} MB"
+        if _compressed:
+            _wtxt += ": stored compressed" + (
+                "" if _target or _dropped else ", nothing is lost")
         if _target:
-            _wtxt += f": meshes reduced to {exp.total_verts} vertices"
+            _wtxt += f"; meshes reduced to {exp.total_verts} vertices"
         if _dropped:
             _wtxt += f"; dropped to fit: {', '.join(_dropped)}"
         _wtxt += f" (final size {_nbytes} bytes)."
@@ -23545,73 +23952,126 @@ INDEX_HTML = r'''<!DOCTYPE html>
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
-<title>Blend → Code — convert .blend to bpy code</title>
+<title>Blend → Code: turn a .blend into a Python script</title>
+<meta name="description" content="Turns Blender files into Python scripts that build the model again.">
+<link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Crect width='32' height='32' rx='9' fill='%23f5792a'/%3E%3Cpath d='M12 10l-6 6 6 6M20 10l6 6-6 6' fill='none' stroke='%231a0d04' stroke-width='3' stroke-linecap='round' stroke-linejoin='round'/%3E%3C/svg%3E">
 <style>
-  * { box-sizing: border-box; }
-  html { color-scheme: dark; }
-  body { margin:0; font-family: system-ui, -apple-system, "Segoe UI", Roboto, sans-serif;
-         background: radial-gradient(1100px 480px at 50% -8%, #201409 0%, #0b0b0d 55%) fixed, #0b0b0d;
-         color:#ececf1; }
-  .wrap { max-width: 980px; margin: 0 auto; padding: 34px 20px 70px; }
-  h1 { font-size: 26px; font-weight: 700; letter-spacing: -0.02em; margin: 0 0 6px; }
-  h1 .accent { color:#f5792a; }
-  .sub { color:#9c9ca6; font-size: 14.5px; line-height: 1.5; margin: 0 0 22px; max-width: 660px; }
-  .sub b { color:#d8d8de; }
-  #drop { border: 1.5px dashed #3d3d47; border-radius: 16px;
-          background: linear-gradient(180deg,#141417,#101012);
-          padding: 34px 20px; text-align:center; cursor:pointer;
-          transition: border-color .15s, background .15s, box-shadow .15s; }
-  #drop:hover, #drop.over, #drop:focus-visible { border-color:#f5792a;
-          background: linear-gradient(180deg,#1a1512,#121012);
-          box-shadow: 0 0 0 4px rgba(245,121,42,.12); outline:none; }
-  #drop .big { font-size: 17px; font-weight: 600; }
-  #drop .small { color:#8b8b96; font-size: 13px; margin-top: 5px; }
-  #fname { margin-top: 10px; font-weight: 600; color:#f5792a; word-break: break-all; min-height: 18px; }
-  .row { display:flex; flex-wrap:wrap; gap: 10px 18px; align-items:center; margin: 16px 0 0;
-         background:#131316; border:1px solid #26262c; border-radius: 14px; padding: 13px 18px; }
-  .row label { font-size: 14px; display:flex; gap:7px; align-items:center; cursor:pointer; color:#cfcfd6; }
-  .card { background:#141419; border:1px solid #26262c; border-radius:16px; padding:14px 18px; margin-bottom:14px; }
-  .card-title { font-size:13px; font-weight:700; letter-spacing:.06em; text-transform:uppercase; color:#f5792a; margin-bottom:10px; }
-  .card .row { margin-top:0; }
-  .analysis { display:flex; flex-wrap:wrap; gap:8px; margin-bottom:14px; }
-  .achip { background:#1c1c21; border:1px solid #2c2c34; border-radius:999px; padding:5px 12px; font-size:13px; color:#cfd3da; }
-  .achip b { color:#ffffff; }
-  .achip.warn { border-color:#6b5312; color:#ffd97a; }
-  .achip.ok { border-color:#1f4d2e; color:#9fe8b4; }
-  label.disabled-opt { opacity:.45; }
-  #convertBtn { font-size:15px; padding:12px 24px; }
-  #convertBtn:disabled { opacity:.45; cursor:not-allowed; filter:none; }
-  input[type=checkbox] { accent-color:#f5792a; width:16px; height:16px; cursor:pointer; }
-  select { font: inherit; font-size: 14px; padding: 7px 10px; border-radius: 9px; border:1px solid #34343e;
-           background:#1b1b1f; color:#ececf1; cursor:pointer; }
-  select:focus { outline:none; border-color:#f5792a; box-shadow: 0 0 0 3px rgba(245,121,42,.18); }
-  button { font: inherit; font-size: 14px; font-weight:600; padding: 8px 16px; border-radius: 10px;
-           border:1px solid transparent; background: linear-gradient(180deg,#ff8a3d,#ee6a12);
-           color:#fff; cursor:pointer; box-shadow: 0 2px 10px rgba(238,106,18,.35);
-           transition: filter .12s, transform .05s; }
-  button:hover { filter: brightness(1.08); }
-  button:active { transform: translateY(1px); }
-  button:focus-visible, #previewCanvas:focus-visible, input:focus-visible { outline:2px solid #f5792a; outline-offset:2px; }
-  button.secondary { background:#1c1c21; color:#ececf1; border-color:#34343e; box-shadow:none; }
-  button.secondary:hover { border-color:#f5792a; color:#ffb27a; filter:none; }
-  #status { margin: 14px 2px 0; font-size: 14px; color:#9c9ca6; min-height: 20px; }
-  #err { display:none; margin-top:12px; background:#2a1215; border:1px solid #6e2430; color:#ff9aa5;
-         border-radius: 12px; padding: 12px 14px; font-size: 14px; }
-  #warn { display:none; margin-top:12px; background:#241c08; border:1px solid #6b5312; color:#ffd97a;
-          border-radius: 12px; padding: 12px 14px; font-size: 13.5px; white-space: pre-wrap; }
-  #result { display:none; margin-top: 18px; }
-  .bar { display:flex; flex-wrap:wrap; gap:8px; align-items:center; margin-bottom: 10px; }
-  #stats { font-size: 13.5px; color:#9c9ca6; margin-right:auto; }
-  pre { background:#0e0e11; color:#dbe4ef; border:1px solid #23232a; border-radius: 14px;
-        padding: 16px 18px; overflow:auto; max-height: 62vh; font-size: 12.5px;
-        line-height: 1.5; margin:0; }
-  pre::-webkit-scrollbar { width:10px; height:10px; }
-  pre::-webkit-scrollbar-thumb { background:#2c2c34; border-radius:6px; }
-  pre::-webkit-scrollbar-track { background:transparent; }
-  code { font-family: ui-monospace, "Cascadia Code", Consolas, monospace; }
-  .preview-card { background: radial-gradient(700px 320px at 50% 0%, #17171c 0%, #101013 70%);
-        border:1px solid #26262c; border-radius:16px; padding:16px 16px 10px; margin-bottom:14px; }
-  #previewBox { position:relative; overflow:hidden; border-radius:8px; background:#3d3d3d; font-size:12px; color:#e6e6e6; }
+  :root { color-scheme:dark; --bg:#0c0c0f; --card:#15151a; --card2:#1b1b21; --line:#2a2a33; --line2:#3a3a46;
+    --text:#ececf1; --soft:#a3a3b0; --accent:#f5792a; --accent2:#ffb27a; --good:#6fdc8f; --less:#ffd97a; --bad:#ff9aa5; }
+  * { box-sizing:border-box; }
+  body { margin:0; font:15px/1.5 Inter, system-ui, -apple-system, "Segoe UI", Roboto, sans-serif; color:var(--text);
+    background:radial-gradient(900px 420px at 50% -120px, rgba(245,121,42,.16), transparent 70%) no-repeat, var(--bg); min-height:100vh; }
+  [hidden] { display:none !important; }
+  .wrap { max-width:1360px; margin:0 auto; padding:0 24px 80px; }
+  .top { display:flex; align-items:center; gap:12px; padding:18px 0; }
+  .top svg.logo { width:30px; height:30px; flex:none; }
+  h1 { font-size:19px; font-weight:700; letter-spacing:-.01em; margin:0; }
+  h1 .accent, .accent { color:var(--accent); }
+  #tutorialBtn { margin-left:auto; display:flex; align-items:center; gap:7px; }
+  #tutorialBtn svg { width:16px; height:16px; }
+  .hero { text-align:center; padding:44px 0 26px; }
+  .hero h2 { font-size:clamp(28px, 4.6vw, 44px); line-height:1.12; letter-spacing:-.03em; margin:0 0 12px; text-wrap:balance; }
+  .hero p { color:var(--soft); font-size:16.5px; margin:0 auto; max-width:620px; text-wrap:balance; }
+  /* Drop area: large at first, a bar once there is a file */
+  #drop { display:flex; flex-direction:column; align-items:center; justify-content:center; gap:6px; max-width:760px; min-height:230px; margin:0 auto; padding:26px;
+    border:1.5px dashed var(--line2); border-radius:20px; background:linear-gradient(180deg, #17171c, #121216); text-align:center; cursor:pointer;
+    transition:border-color .15s, background .15s, box-shadow .15s; }
+  #drop:hover, #drop.over, #drop:focus-visible, .dragging #drop { border-color:var(--accent); background:linear-gradient(180deg, #211811, #141216); box-shadow:0 0 0 5px rgba(245,121,42,.12); outline:none; }
+  #drop svg { width:46px; height:46px; color:var(--accent); margin-bottom:6px; }
+  #drop .big { font-size:19px; font-weight:650; }
+  #drop .small { color:var(--soft); font-size:14px; }
+  #fname { font-weight:600; word-break:break-word; }
+  #dropAgain { display:none; }
+  .has-file .hero, .has-file .steps, .has-file #drop .big, .has-file #drop .small { display:none; }
+  .has-file #drop { flex-direction:row; justify-content:flex-start; gap:12px; max-width:none; min-height:0; padding:10px 16px; border-style:solid; border-width:1px; border-color:var(--line); border-radius:14px; text-align:left; margin-bottom:16px; }
+  .has-file.dragging #drop, .has-file #drop:hover, .has-file #drop:focus-visible { border-color:var(--accent); }
+  .has-file #drop svg { width:24px; height:24px; margin:0; flex:none; }
+  .has-file #dropAgain { display:block; margin-left:auto; flex:none; color:var(--accent2); font-size:14px; font-weight:600; }
+  .steps { display:grid; grid-template-columns:repeat(3, 1fr); gap:14px; max-width:760px; margin:22px auto 0; padding:0; list-style:none; counter-reset:s; }
+  .steps li { counter-increment:s; padding:14px 16px; border:1px solid var(--line); border-radius:14px; background:rgba(21,21,26,.7); color:var(--soft); font-size:14px; }
+  .steps b { display:block; color:var(--text); font-size:15px; margin-bottom:2px; }
+  .steps b::before { content:counter(s); display:inline-grid; place-items:center; width:22px; height:22px; margin-right:8px; border-radius:50%; background:rgba(245,121,42,.16); color:var(--accent2); font-size:12.5px; }
+  /* Viewer at the left, options at the right */
+  .work { display:grid; grid-template-columns:minmax(0, 1fr) 356px; gap:16px; align-items:start; }
+  .work.alone { grid-template-columns:minmax(0, 640px); justify-content:center; }
+  .side { display:grid; gap:16px; }
+  .go { position:sticky; bottom:12px; z-index:4; box-shadow:0 -10px 26px 4px var(--bg); }
+  .card { background:var(--card); border:1px solid var(--line); border-radius:16px; padding:16px 18px; }
+  .card-title { font-size:15px; font-weight:650; margin:0 0 10px; }
+  .facts { display:grid; grid-template-columns:repeat(2, 1fr); gap:1px; margin:0 0 16px; border:1px solid var(--line); border-radius:11px; overflow:hidden; background:var(--line); }
+  .facts div { background:var(--card2); padding:7px 12px; }
+  .facts dt { color:var(--soft); font-size:12.5px; } .facts dd { margin:0; font-weight:650; font-variant-numeric:tabular-nums; }
+  .facts .wide { grid-column:1/-1; }
+  .busy { display:flex; align-items:center; gap:10px; color:var(--soft); padding:6px 0; }
+  .busy::before { content:''; width:16px; height:16px; border:2px solid var(--line2); border-top-color:var(--accent); border-radius:50%; animation:spin .8s linear infinite; }
+  @keyframes spin { to { transform:rotate(1turn); } }
+  .group { margin:16px 0 7px; font-size:13px; font-weight:600; color:var(--soft); }
+  .hint { font-size:13px; color:var(--soft); line-height:1.45; margin:6px 0 0; }
+  .picks { display:grid; grid-template-columns:1fr 1fr; gap:6px; }
+  .pick, .switch { display:flex; align-items:center; gap:9px; cursor:pointer; font-size:14px; }
+  .pick { padding:7px 10px; border:1px solid var(--line); border-radius:10px; background:var(--card2); transition:border-color .12s, background .12s; }
+  .pick:hover { border-color:var(--line2); }
+  .pick:has(input:checked):not(.disabled-opt) { border-color:rgba(245,121,42,.55); background:#221a15; }
+  .switch { justify-content:space-between; padding:7px 0; }
+  .switch small { display:block; color:var(--soft); font-size:12.5px; line-height:1.4; }
+  .disabled-opt { opacity:.45; cursor:default; }
+  input[type=checkbox] { appearance:none; -webkit-appearance:none; flex:none; margin:0; cursor:inherit; }
+  .pick input { width:16px; height:16px; border:1.5px solid #5a5a68; border-radius:5px; background:#101014 center/12px no-repeat; }
+  .pick input:checked { background-color:var(--accent); border-color:var(--accent);
+    background-image:url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 12 12' fill='none' stroke='%231a0d04' stroke-width='2.2' stroke-linecap='round' stroke-linejoin='round'%3E%3Cpath d='M2.5 6.5L5 9l4.5-6'/%3E%3C/svg%3E"); }
+  .switch input { position:relative; width:36px; height:21px; border-radius:99px; background:#3a3a46; transition:background .15s; }
+  .switch input::after { content:''; position:absolute; top:3px; left:3px; width:15px; height:15px; border-radius:50%; background:#fff; transition:transform .15s; }
+  .switch input:checked { background:var(--accent); }
+  .switch input:checked::after { transform:translateX(15px); }
+  details.more { margin-top:8px; border-top:1px solid var(--line); padding-top:8px; }
+  details.more summary { cursor:pointer; font-size:14px; color:var(--soft); padding:4px 0; border-radius:6px; }
+  details.more summary:hover { color:var(--text); }
+  .field { display:flex; align-items:center; justify-content:space-between; gap:10px; padding:6px 0; font-size:14px; }
+  select, input[type=number] { font:inherit; font-size:14px; padding:8px 10px; border-radius:10px; border:1px solid var(--line2); background:var(--card2); color:var(--text); }
+  select { cursor:pointer; } #mode { width:100%; } input[type=number] { width:104px; }
+  .field select { max-width:190px; }
+  select:hover { border-color:#50505e; }
+  select:focus { outline:none; border-color:var(--accent); box-shadow:0 0 0 3px rgba(245,121,42,.18); }
+  button { font:inherit; font-size:14px; font-weight:600; padding:8px 15px; border-radius:10px; border:1px solid transparent; background:var(--accent); color:#1a0d04;
+    cursor:pointer; transition:background .12s, border-color .12s, transform .05s; }
+  button:hover { background:#ff914d; }
+  button:active { transform:translateY(1px); }
+  button:focus-visible, a:focus-visible, summary:focus-visible, #previewCanvas:focus-visible, input:focus-visible, pre:focus-visible { outline:2px solid var(--accent); outline-offset:2px; }
+  button.secondary { background:var(--card2); color:var(--text); border-color:var(--line2); }
+  button.secondary:hover { border-color:var(--accent); color:var(--accent2); background:var(--card2); }
+  #convertBtn { width:100%; font-size:16px; padding:13px; border-radius:12px; }
+  #convertBtn:disabled { opacity:.45; cursor:default; background:var(--accent); }
+  #convertHint { margin-top:8px; }
+  .meter { height:8px; border-radius:99px; background:#26262e; overflow:hidden; margin-top:7px; }
+  #convBar { height:100%; width:0; background:var(--accent); border-radius:99px; transition:width .25s; }
+  #convProgressWrap { margin-top:14px; font-size:13px; color:var(--soft); }
+  #convProgressWrap > div:first-child { display:flex; justify-content:space-between; }
+  #err, #warn { display:none; margin:16px 0 0; border-radius:13px; padding:12px 15px; font-size:14px; white-space:pre-wrap; word-break:break-word; }
+  #err { background:#2a1215; border:1px solid #6e2430; color:var(--bad); max-width:760px; margin:16px auto 0; }
+  .has-file #err { max-width:none; margin:0 0 16px; }
+  #warn { background:#221b0b; border:1px solid #5d4a16; color:var(--less); margin:0 0 16px; }
+  #status { font-size:14px; color:var(--soft); }
+  #result { display:none; margin-top:22px; scroll-margin-top:14px; }
+  .done { display:flex; flex-wrap:wrap; gap:12px 14px; align-items:center; padding:18px 20px; margin-bottom:16px; border:1px solid #2d5a3c; border-radius:16px; background:linear-gradient(90deg, #14251a, #15151a 60%); }
+  .done > svg { width:36px; height:36px; flex:none; color:var(--good); }
+  .done h2 { font-size:19px; margin:0; letter-spacing:-.01em; }
+  .done .words { margin-right:auto; min-width:220px; flex:1; }
+  #stats { font-size:13.5px; color:var(--soft); }
+  .done .buttons { display:flex; flex-wrap:wrap; gap:8px; }
+  .code-head { display:flex; flex-wrap:wrap; gap:4px 12px; justify-content:space-between; align-items:baseline; }
+  pre { background:#101014; color:#dbe4ef; border:1px solid var(--line); border-radius:12px; padding:14px 16px; overflow:auto; max-height:420px; font-size:12.5px; line-height:1.55; margin:0; scrollbar-color:#34343f transparent; }
+  code { font-family:ui-monospace, "Cascadia Code", Consolas, Menlo, monospace; }
+  code i { font-style:normal; } code .c { color:#83838f; } code .s { color:#9fd6a5; } code .k { color:#f7a76c; } code .n { color:#8fbcf5; }
+  footer { margin-top:40px; color:#7d7d8a; font-size:13px; text-align:center; }
+  @media (max-width:1040px){ .work { grid-template-columns:minmax(0, 1fr); } }
+  @media (min-width:1041px) and (min-height:760px){ .preview-card { position:sticky; top:14px; } }
+  @media (max-width:640px){
+    .wrap { padding:0 14px 50px; } .hero { padding:22px 0 20px; } .steps { grid-template-columns:1fr; } #drop { min-height:190px; }
+    .done .buttons, .done .buttons button { flex:1 1 auto; }
+  }
+  @media (prefers-reduced-motion:reduce){ * { transition:none !important; } }
+  .preview-card { min-width:0; background:var(--card); border:1px solid var(--line); border-radius:16px; padding:12px; }
+  #previewBox { position:relative; overflow:hidden; border-radius:9px; background:#3d3d3d; font-size:12px; line-height:normal; color:#e6e6e6; }
   #previewCanvas { display:block; width:100%; touch-action:none; background:#3d3d3d; user-select:none; -webkit-user-select:none; }
   #previewTop { position:absolute; left:0; top:0; pointer-events:none; }
   #previewCanvas:focus-visible { outline-offset:-2px; }
@@ -23634,6 +24094,7 @@ INDEX_HTML = r'''<!DOCTYPE html>
   #previewBox .v-tab { position:absolute; top:46px; right:0; width:18px; padding:0; border-radius:5px 0 0 5px; z-index:3; }
   .v-side[hidden] { display:none; }
   .v-side h4 { margin:12px 0 5px; font-size:12px; font-weight:600; color:#fff; }
+  #poseBox { margin-top:12px; }
   .v-side h4:first-child { margin-top:0; padding-right:14px; }
   .v-side .hint { color:#a8a8a8; line-height:1.4; margin:4px 0; }
   .v-side input[type=search], .v-side select { width:100%; height:24px; padding:0 6px; font:inherit; color:#e6e6e6; background:#1d1d1d; border:1px solid #1d1d1d; border-radius:4px; }
@@ -23649,66 +24110,80 @@ INDEX_HTML = r'''<!DOCTYPE html>
   .pose-row:focus-within { box-shadow:0 0 0 1px #f5792a; }
   .pose-row.changed output { color:#ffcf9f; font-weight:600; }
   @media (max-width: 640px){ .v-modes span { display:none; } }
-  .preview-card .cap { font-size:12.5px; color:#8b8b96; margin-top:8px; text-align:center; }
+  .preview-card .cap { font-size:13px; color:var(--soft); margin:9px 4px 0; }
+  .preview-card .cap b { color:var(--text); font-weight:600; }
+  .keys { display:flex; flex-wrap:wrap; gap:3px 14px; }
+  .keys b { font-weight:600; }
+  .keys.fingers { display:none; }
+  @media (hover:none) and (pointer:coarse){ .keys { display:none; } .keys.fingers { display:flex; } }
+  .missing { margin-top:10px; padding:11px 13px; border:1px solid #7a5a1e; border-radius:11px; background:#241c0e; color:#f0cf8e; font-size:13.5px; }
+  .missing div { display:flex; flex-wrap:wrap; gap:7px; margin-top:8px; }
+  .preview-tools { display:flex; gap:8px; align-items:center; margin-bottom:10px; flex-wrap:wrap; }
+  .preview-tools select { max-width:210px; margin-right:auto; }
+  .preview-tools button { padding:7px 12px; font-size:13.5px; }
+  #animControls { align-items:center; gap:12px; margin:10px 4px 0; font-size:13px; color:var(--soft); }
+  #animSlider { flex:1; min-width:0; accent-color:var(--accent); }
   #previewBox .v-pair { display:flex; }
   #previewBox .v-pair button { flex:1; justify-content:center; border-radius:5px 0 0 5px; }
   #previewBox .v-pair button + button { border-radius:0 5px 5px 0; margin-left:-1px; }
   #previewBox .v-tools button:disabled { color:#7d7d7d; cursor:default; background:rgba(48,48,48,.92); }
-  .report-name { font-weight:700; margin-bottom:8px; word-break:break-all; }
-  .verdict { font-size:14.5px; margin-bottom:10px; }
-  .verdict.good { color:#9fe8b4; } .verdict.less { color:#ffd97a; } .verdict.bad { color:#ff9aa5; font-weight:600; }
-  .parts { display:grid; grid-template-columns:repeat(auto-fill,minmax(215px,1fr)); gap:6px; margin-bottom:16px; }
-  .part { display:flex; flex-wrap:wrap; gap:3px 8px; align-items:center; padding:6px 10px; border:1px solid #2c2c34; border-radius:9px; background:#1c1c21; font-size:13px; }
+  /* After converting */
+  #report { display:grid; gap:16px; margin-bottom:16px; }
+  .report-name { font-weight:700; margin-bottom:8px; word-break:break-word; }
+  .report .card-title:not(:first-child) { margin-top:20px; }
+  .verdict { margin:-4px 0 12px; }
+  .verdict.good { color:#9fe8b4; } .verdict.less { color:var(--less); } .verdict.bad { color:var(--bad); font-weight:600; }
+  .parts { display:grid; grid-template-columns:repeat(auto-fill, minmax(172px, 1fr)); gap:7px; }
+  @media (max-width:640px){ .parts { grid-template-columns:repeat(2, minmax(0, 1fr)); } .part { padding:7px 9px; font-size:13.5px; } .part.good { flex-wrap:nowrap; line-height:1.3; } }
+  .part { display:flex; flex-wrap:wrap; gap:3px 8px; align-items:center; padding:7px 11px; border:1px solid var(--line); border-radius:10px; background:var(--card2); font-size:14px; }
   .part b { margin-left:auto; font-variant-numeric:tabular-nums; }
-  .part small { flex-basis:100%; font-size:12.5px; word-break:break-word; }
+  .part small { flex-basis:100%; font-size:13px; word-break:break-word; }
   .part .sign { font-weight:700; }
-  .part.good .sign { color:#6fdc8f; }
-  .part.less { grid-column:1/-1; border-color:#6b5312; background:#241c08; color:#ffd97a; }
-  .part.bad { grid-column:1/-1; border-color:#b3323f; background:#2a1215; color:#ff9aa5; }
-  .sizes { display:flex; height:14px; border-radius:7px; overflow:hidden; background:#1c1c21; }
-  .sizes i { min-width:2px; }
-  .legend { display:flex; flex-wrap:wrap; gap:5px 16px; margin:9px 0 4px; font-size:13px; color:#cfcfd6; }
-  .legend i { display:inline-block; width:10px; height:10px; border-radius:3px; margin-right:6px; }
-  .report .small { font-size:13px; color:#ffb27a; margin-top:6px; }
-  .top { display:flex; flex-wrap:wrap; gap:8px 16px; align-items:center; margin-bottom:6px; }
-  .top h1 { margin:0; }
-  #tutorialBtn { display:flex; align-items:center; gap:7px; }
-  #tutorialBtn svg { width:16px; height:16px; }
-  #tutorial { width:min(860px, calc(100vw - 20px)); max-height:calc(100vh - 20px); padding:0; border:1px solid #3a3a44; border-radius:16px; background:#141419; color:#ececf1; overflow:auto; }
-  #tutorial::backdrop { background:rgba(0,0,0,.7); }
-  .t-head, .t-foot { display:flex; align-items:center; gap:10px; padding:12px 16px; }
+  .part.good .sign { color:var(--good); }
+  .part.less { grid-column:1/-1; border-color:#6b5312; background:#241c08; color:var(--less); }
+  .part.bad { grid-column:1/-1; border-color:#b3323f; background:#2a1215; color:var(--bad); }
+  .sizes { display:flex; gap:2px; height:16px; border-radius:8px; overflow:hidden; background:var(--card2); }
+  .sizes i { min-width:3px; }
+  .legend { display:flex; flex-wrap:wrap; gap:5px 18px; margin:10px 0 0; font-size:13.5px; color:#cfcfd6; }
+  .legend i { display:inline-block; width:10px; height:10px; border-radius:3px; margin-right:7px; }
+  .tip { display:flex; flex-wrap:wrap; gap:8px 12px; align-items:center; margin-top:12px; padding:9px 13px; border-radius:11px; background:#221a15; color:var(--accent2); font-size:14px; }
+  .tip button { margin-left:auto; }
+  /* Tutorial */
+  #tutorial { width:min(880px, calc(100vw - 20px)); max-height:calc(100vh - 20px); padding:0; border:1px solid var(--line2); border-radius:18px; background:var(--card); color:var(--text); overflow:auto; }
+  #tutorial::backdrop { background:rgba(0,0,0,.72); }
+  #tutorial[open] { animation:rise .16s ease-out; }
+  @keyframes rise { from { opacity:0; transform:translateY(8px); } }
+  @media (prefers-reduced-motion:reduce){ #tutorial[open] { animation:none; } }
+  .t-head, .t-foot { display:flex; align-items:center; gap:10px; padding:14px 18px; background:var(--card); }
   .t-head { justify-content:space-between; }
-  .t-head b { font-size:13px; letter-spacing:.06em; text-transform:uppercase; color:#f5792a; }
-  .t-body { padding:0 16px; }
-  .t-body h2 { font-size:20px; margin:0 0 6px; }
+  .t-foot { position:sticky; bottom:0; }
+  .t-head b { font-size:14px; font-weight:600; color:var(--soft); }
+  .t-body { padding:0 18px; }
+  .t-body h2 { display:inline-block; font-size:22px; letter-spacing:-.01em; margin:0 10px 8px 0; }
   .t-body h2:focus { outline:none; }
-  .t-where { display:inline-block; font-size:12px; font-weight:600; padding:2px 9px; border-radius:99px; margin-bottom:8px; background:#1d2a40; color:#a9c8ff; }
-  .t-where.web { background:#3a2112; color:#ffb27a; }
-  .t-body ol { margin:0 0 12px; padding-left:22px; line-height:1.55; font-size:15px; }
-  .t-body .t-tip { font-size:13.5px; line-height:1.5; color:#a5a5b0; margin:10px 0 0; }
-  .t-picture svg { display:block; width:100%; height:auto; max-height:56vh; border-radius:10px; background:#1d1d1d; border:1px solid #2c2c34; }
+  .t-where { display:inline-block; font-size:12.5px; font-weight:600; padding:2px 10px; border-radius:99px; background:#1d2a40; color:#a9c8ff; vertical-align:4px; }
+  .t-where.web { background:#3a2112; color:var(--accent2); }
+  .t-body ol { margin:0 0 14px; padding-left:22px; line-height:1.6; }
+  .t-body ol ::marker { font-weight:700; color:var(--accent2); }
+  .t-body .t-tip { font-size:14px; color:var(--soft); margin:11px 0 0; }
+  .t-picture svg { display:block; width:100%; height:auto; max-height:56vh; border-radius:12px; background:#1d1d1d; border:1px solid var(--line); }
   .t-dots { display:flex; gap:2px; margin:0 auto; }
-  #tutorial .t-dots button { width:22px; height:26px; padding:0; border:0; background:none; box-shadow:none; }
-  #tutorial .t-dots button::before { content:''; display:block; width:10px; height:10px; margin:auto; border-radius:9px; background:#45454f; }
-  #tutorial .t-dots button[aria-current]::before { background:#f5792a; }
+  #tutorial .t-dots button { width:22px; height:26px; padding:0; border:0; background:none; }
+  #tutorial .t-dots button::before { content:''; display:block; width:9px; height:9px; margin:auto; border-radius:9px; background:#45454f; transition:width .15s; }
+  #tutorial .t-dots button:hover::before { background:#777785; }
+  #tutorial .t-dots button[aria-current]::before { background:var(--accent); width:18px; }
   .t-foot button:disabled { opacity:.4; cursor:default; }
-  @media (max-width: 480px){ .t-dots { visibility:hidden; width:0; } }
-  .preview-card .cap b { color:#f0f0f4; }
-  .missing { margin-top:10px; padding:10px 12px; border:1px solid #7a5a1e; border-radius:10px; background:#241c0e;
-    color:#f0cf8e; font-size:13px; }
-  .missing button { margin:6px 6px 0 0; }
-  .preview-tools { display:flex; gap:8px; align-items:center; margin-bottom:10px;
-                   font-size:13px; color:#9c9ca6; flex-wrap:wrap; }
-  #err { white-space: pre-wrap; }
+  @media (max-width:480px){ .t-dots { visibility:hidden; width:0; } }
 </style>
 </head>
 <body>
 <div class="wrap">
-  <div class="top">
+  <header class="top">
+    <svg class="logo" viewBox="0 0 32 32" aria-hidden="true"><rect width="32" height="32" rx="9" fill="#f5792a"/><path d="M12 10l-6 6 6 6M20 10l6 6-6 6" fill="none" stroke="#1a0d04" stroke-width="2.8" stroke-linecap="round" stroke-linejoin="round"/><circle cx="16" cy="16" r="2.4" fill="#1a0d04"/></svg>
     <h1>Blend <span class="accent">→</span> Code</h1>
     <button id="tutorialBtn" class="secondary" type="button" aria-haspopup="dialog">
-      <svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round"><circle cx="8" cy="8" r="6.8"/><path d="M6 6.2a2 2 0 1 1 2.8 1.9c-.5.2-.8.6-.8 1.2M8 11.5v.1"/></svg>Tutorial</button>
-  </div>
+      <svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" aria-hidden="true"><circle cx="8" cy="8" r="6.8"/><path d="M6 6.2a2 2 0 1 1 2.8 1.9c-.5.2-.8.6-.8 1.2M8 11.5v.1"/></svg>Tutorial</button>
+  </header>
   <dialog id="tutorial" aria-labelledby="tTitle">
     <div class="t-head"><b id="tCount"></b><button id="tClose" class="secondary" type="button">Close</button></div>
     <div class="t-body">
@@ -23724,71 +24199,29 @@ INDEX_HTML = r'''<!DOCTYPE html>
       <button id="tNext" type="button">Next</button>
     </div>
   </dialog>
-  <p class="sub">A <b>.blend</b> file becomes executable <b>bpy</b> Python code — to copy into an AI chat or run directly in Blender. The file stays on this machine. Zstd-compressed files (modern Blender) are read automatically — no extra installation needed.</p>
-
-  <div class="card">
-    <div class="card-title">1 · Choose file</div>
-    <div id="drop" tabindex="0">
-      <div class="big">.blend file(s): drag &amp; drop here or click</div>
-      <div class="small">Multiple selection possible · zstd-compressed files are supported automatically</div>
-      <div id="fname"></div>
-    </div>
-    <input type="file" id="file" hidden multiple>
+  <main>
+  <div class="hero">
+    <h2>Turn your .blend into a <span class="accent">Python script</span></h2>
+    <p>The script builds the whole model again in Blender: shapes, textures, bones and animation. You can also paste it into an AI chat.</p>
   </div>
-
-  <div class="card" id="step2" style="display:none">
-    <div class="card-title">2 · Detection &amp; options</div>
-    <div id="analysis" class="analysis"></div>
-    <div class="row">
-      <label>Scope
-        <select id="mode">
-          <option value="everything">Everything (max. detail)</option>
-          <option value="chat">Chat-friendly (~25k vertices)</option>
-          <option value="compact">Compact (smallest .py, compressed data, ~6k vertices)</option>
-          <option value="reconstruct">Reconstructive (detect primitives – shortest code)</option>
-        </select>
-      </label>
-      <label><input type="checkbox" id="optGeometry" checked> Geometry</label>
-      <label><input type="checkbox" id="optReduce" checked> Auto-reduce (smart)</label>
-      <label><input type="checkbox" id="optSaveBlend"> Also save .blend when running</label>
-      <label>Target vertices <input type="number" id="optTarget" min="1000" step="1000" placeholder="auto" style="width:92px"></label>
-      <label><input type="checkbox" id="optWeld"> Weld duplicate vertices</label>
-      <label><input type="checkbox" id="optAnimation" checked> Animation &amp; drivers</label>
-      <label><input type="checkbox" id="optNodes" checked> Material nodes</label>
-      <label><input type="checkbox" id="optTexts" checked> Script texts</label>
-      <label><input type="checkbox" id="optUVs" checked> UV data</label>
-      <label><input type="checkbox" id="optImages" checked> Embed images</label>
-      <label title="Points, weights, UVs and pictures are stored as compressed text. Nothing is left out."><input type="checkbox" id="optSmall"> Smaller file (nothing is lost)</label>
-      <label><input type="checkbox" id="optComments"> Comments</label>
-      <label><input type="checkbox" id="optMaxOut" checked> Limit output to 25 MB (auto-reduce)</label>
-      <label>Preset
-        <select id="preset">
-          <option value="">Default</option>
-          <option value="geo">Geometry only</option>
-          <option value="mini">Minimal (short)</option>
-        </select>
-      </label>
-    </div>
-    <div class="small" id="optHint" style="margin-top:8px"></div>
+  <div id="drop" role="button" tabindex="0" aria-describedby="fname">
+    <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M14 3H7a2 2 0 0 0-2 2v14a2 2 0 0 0 2 2h10a2 2 0 0 0 2-2V8zM14 3v5h5M12 18v-6M9.5 14.5L12 12l2.5 2.5"/></svg>
+    <div class="big">Drop your .blend file here</div>
+    <div class="small">or click to choose. Several files work too. Nothing is sent to the internet.</div>
+    <div id="fname"></div>
+    <div id="dropAgain">Choose another file</div>
   </div>
-
-  <div class="card">
-    <div class="card-title">3 · Convert</div>
-    <button id="convertBtn" type="button" disabled>Convert now</button>
-    <span class="small" id="convertHint"> First choose a file (step 1) – it will be analyzed automatically.</span>
-    <div id="convProgressWrap" style="display:none; margin-top:14px">
-      <div style="display:flex; justify-content:space-between; font-size:13px; color:#9c9ca6">
-        <span id="convStage">Working…</span><span id="convPct">0%</span>
-      </div>
-      <div role="progressbar" aria-valuemin="0" aria-valuemax="100" aria-valuenow="0" aria-label="Conversion progress" style="height:10px; background:#1c1c21; border:1px solid #34343e; border-radius:999px; overflow:hidden; margin-top:6px">
-        <div id="convBar" style="height:100%; width:0%; background:linear-gradient(90deg,#ff8a3d,#ee6a12); transition:width .25s"></div>
-      </div>
-    </div>
-  </div>
-
-    <div class="preview-card" id="previewCard" style="display:none">
+  <input type="file" id="file" hidden multiple aria-label="Choose .blend files">
+  <div id="err" role="alert"></div>
+  <ol class="steps">
+    <li><b>Drop</b>Your file is read right away. Blender is not needed for that.</li>
+    <li><b>Check</b>Look at the model in 3D and try its sliders.</li>
+    <li><b>Run</b>Save the script and start it in Blender.</li>
+  </ol>
+  <div class="work" id="work" hidden>
+    <section class="preview-card" id="previewCard" style="display:none" aria-label="Preview">
       <div class="preview-tools">
-        <label>Preview: <select id="previewSel"></select></label>
+        <select id="previewSel" aria-label="What the preview shows"></select>
         <button id="resetViewBtn" class="secondary" type="button">Reset view</button>
         <button id="cameraBtn" class="secondary" type="button">Camera view</button>
         <button id="pictureBtn" class="secondary" type="button" title="Save this view as a PNG picture">Save picture</button>
@@ -23822,37 +24255,95 @@ INDEX_HTML = r'''<!DOCTYPE html>
         </div>
         <div class="v-info" id="viewInfo"></div>
       </div>
-      <div id="animControls" style="display:none;align-items:center;gap:8px;margin-top:6px">
-        <button id="animPlayBtn" type="button" style="flex:0 0 auto">▶ Play</button>
-        <input id="animSlider" type="range" min="0" max="0" value="0" step="1" style="flex:1 1 auto" aria-label="Animation frame">
-        <span id="animLabel" class="small" style="flex:0 0 auto"></span>
+      <div id="animControls" style="display:none">
+        <button id="animPlayBtn" class="secondary" type="button">▶ Play</button>
+        <input id="animSlider" type="range" min="0" max="0" value="0" step="1" aria-label="Animation frame">
+        <span id="animLabel"></span>
       </div>
-      <div class="cap"><b id="previewInfo"></b> · Click = select · Drag a handle or a bone = move · Drag elsewhere = orbit · Wheel = zoom · Shift+drag = pan</div>
+      <div class="cap"><b id="previewInfo"></b></div>
+      <div class="cap keys"><span><b>Drag</b> turn</span><span><b>Wheel</b> zoom</span><span><b>Shift+drag</b> shift the view</span><span><b>Click</b> select</span><span><b>Drag an arrow or a bone</b> move</span></div>
+      <div class="cap keys fingers"><span><b>One finger</b> turn</span><span><b>Two fingers</b> zoom and shift</span><span><b>Tap</b> select</span><span><b>Drag an arrow or a bone</b> move</span></div>
       <div class="cap" id="editNote" style="display:none">What you moved is also in the script when you press “Convert now”.</div>
       <div id="missingBox" class="missing" style="display:none">
         <span id="missingText"></span>
-        <button id="addTexBtn" class="secondary" type="button">Add texture files…</button>
+        <div><button id="addTexBtn" class="secondary" type="button">Add texture files…</button>
         <button id="addTexDirBtn" class="secondary" type="button">Add texture folder…</button>
-        <button id="packHelpBtn" class="secondary" type="button">Show me how to pack them</button>
+        <button id="packHelpBtn" class="secondary" type="button">Show me how to pack them</button></div>
         <input type="file" id="texFiles" accept="image/*,.tga,.dds,.tif,.tiff,.psd" hidden multiple>
         <input type="file" id="texFolder" hidden multiple webkitdirectory>
       </div>
       <div class="cap" id="previewNotes"></div>
+    </section>
+  <div class="side">
+  <section class="card" id="step2" aria-label="Options">
+    <h2 class="card-title">What goes into the script</h2>
+    <div id="analysis"></div>
+    <select id="mode" aria-label="Scope">
+      <option value="everything">Everything, in full detail</option>
+      <option value="chat">Short enough for an AI chat</option>
+      <option value="compact">As small as possible</option>
+      <option value="reconstruct">Rebuilt from basic shapes</option>
+    </select>
+    <p class="hint" id="modeHint"></p>
+    <div class="group">Contents</div>
+    <div class="picks">
+      <label class="pick"><input type="checkbox" id="optGeometry" checked> Shapes</label>
+      <label class="pick"><input type="checkbox" id="optImages" checked> Textures</label>
+      <label class="pick"><input type="checkbox" id="optUVs" checked> UV maps</label>
+      <label class="pick"><input type="checkbox" id="optNodes" checked> Material nodes</label>
+      <label class="pick"><input type="checkbox" id="optAnimation" checked> Animation</label>
+      <label class="pick"><input type="checkbox" id="optTexts" checked> Texts</label>
     </div>
-  <div id="status"></div>
-  <div id="err"></div>
-  <div id="warn"></div>
+    <div class="group">Size</div>
+    <label class="switch"><span>Smaller file<small>Stored compressed, nothing is lost</small></span><input type="checkbox" id="optSmall"></label>
+    <label class="switch"><span>Limit to 25 MB<small>Compresses first, then leaves things out and says so</small></span><input type="checkbox" id="optMaxOut" checked></label>
+    <details class="more"><summary>More options</summary>
+      <div class="field"><label for="preset">Preset</label>
+        <select id="preset">
+          <option value="">Default</option>
+          <option value="geo">Shapes only</option>
+          <option value="mini">Minimal (short)</option>
+        </select></div>
+      <div class="field"><label for="optTarget">Largest number of points</label><input type="number" id="optTarget" min="1000" step="1000" placeholder="auto"></div>
+      <label class="switch"><span>Reduce evenly<small>If there are too many points: every shape loses some, none is cut off</small></span><input type="checkbox" id="optReduce" checked></label>
+      <label class="switch"><span>Merge double points</span><input type="checkbox" id="optWeld"></label>
+      <label class="switch"><span>Comments in the script</span><input type="checkbox" id="optComments"></label>
+      <label class="switch"><span>The script also saves a .blend</span><input type="checkbox" id="optSaveBlend"></label>
+    </details>
+    <p class="hint" id="optHint"></p>
+  </section>
 
-  <div id="result">
-    <div class="bar">
-      <span id="stats"></span>
-      <button id="copyBtn" type="button">Copy code</button>
-      <button id="dlBtn" class="secondary" type="button">.py save</button>
-      <button id="checkBtn" class="secondary" type="button">Check code</button>
+  <section class="card go" aria-label="Convert">
+    <button id="convertBtn" type="button" disabled>Convert now</button>
+    <p class="hint" id="convertHint" role="status"></p>
+    <div id="convProgressWrap" style="display:none">
+      <div><span id="convStage">Working…</span><span id="convPct">0%</span></div>
+      <div class="meter" role="progressbar" aria-valuemin="0" aria-valuemax="100" aria-valuenow="0" aria-label="Conversion progress"><div id="convBar"></div></div>
+    </div>
+  </section>
+  </div>
+  </div>
+
+  <section id="result" aria-label="Result" tabindex="-1">
+    <div class="done">
+      <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="12" cy="12" r="10"/><path d="M7.5 12.5l3 3 6-7"/></svg>
+      <div class="words"><h2 id="doneTitle">Your script is ready</h2><div id="stats"></div></div>
+      <div class="buttons">
+        <button id="dlBtn" type="button">Save .py</button>
+        <button id="copyBtn" class="secondary" type="button">Copy code</button>
+        <button id="runHelpBtn" class="secondary" type="button">How do I run it?</button>
+      </div>
     </div>
     <div id="report"></div>
-    <pre><code id="code"></code></pre>
-  </div>
+    <div id="warn"></div>
+    <div class="card">
+      <div class="code-head"><h2 class="card-title">The script</h2><span class="hint" id="codeNote"></span></div>
+      <pre tabindex="0" aria-label="Start of the script"><code id="code"></code></pre>
+      <div class="field"><span id="status" role="status"></span><button id="checkBtn" class="secondary" type="button">Check for syntax errors</button></div>
+    </div>
+  </section>
+  </main>
+  <footer>Blend → Code @VERSION@ · Your files stay on this computer.</footer>
 </div>
 <script>
 (function(){
@@ -23887,14 +24378,16 @@ INDEX_HTML = r'''<!DOCTYPE html>
   function setError(msg){
     if (msg){ errEl.textContent = msg; errEl.style.display = 'block'; }
     else { errEl.style.display = 'none'; }
+    if (msg) errEl.scrollIntoView({ block: 'nearest' });
   }
   function setWarnings(list){
-    warnEl.textContent = 'Notes:\n' + (list || []).join('\n');
+    warnEl.textContent = (list || []).join('\n');
     warnEl.style.display = list && list.length ? 'block' : 'none';
   }
   function fmt(n){ return n.toLocaleString('en-US'); }
+  function many(n, what){ return fmt(n) + ' ' + what + (n === 1 ? '' : what === 'mesh' ? 'es' : 's'); }
 
-  var currentFiles = [], batchCodes = {}, parseErrors = [];
+  var currentFiles = [], batchCodes = {}, parseErrors = [], allWarnings = [];
 
   function fmtSize(n){
     n = n || 0;
@@ -23902,57 +24395,46 @@ INDEX_HTML = r'''<!DOCTYPE html>
     if (n >= 1024) return Math.round(n/1024) + ' KB';
     return n + ' B';
   }
-  function chip(txt, cls){
-    return '<span class="achip' + (cls ? ' ' + cls : '') + '">' + txt + '</span>';
+  function setOpt(id, there){
+    // What the file does not contain cannot be chosen. The check mark stays
+    // as it is: it also counts for the next file.
+    var box = document.getElementById(id), label = box.closest('label');
+    box.disabled = !there;
+    label.classList.toggle('disabled-opt', !there);
+    label.title = there ? '' : 'There is none in this file';
   }
-  function setOpt(id, enabled, check){
-    var el = document.getElementById(id);
-    if (!el) return;
-    el.disabled = !enabled;
-    if (check != null) el.checked = check;
-    var lab = el.closest ? el.closest('label') : null;
-    if (lab) lab.classList.toggle('disabled-opt', !enabled);
+  function busy(text){
+    var box = document.getElementById('analysis');
+    box.innerHTML = '';
+    if (text) box.appendChild(el('div', text, 'busy'));
   }
-  function renderAnalysis(a){
-    var chips = [];
-    if (a.version) chips.push(chip('Blender <b>' + a.version + '</b>'));
-    chips.push(chip('<b>' + fmt(a.objects || 0) + '</b> objects'));
-    if ((a.vertices || 0) > 100000) chips.push(chip('<b>' + fmt(a.vertices) + '</b> vertices – smart auto-reduce applies', 'warn'));
-    chips.push(chip('<b>' + fmt(a.meshes || 0) + '</b> Meshes'));
-    if (a.materials) chips.push(chip('<b>' + fmt(a.materials) + '</b> materials'));
-    chips.push(chip('<b>' + fmt(a.vertices || 0) + '</b> Vertices'));
-    chips.push(chip('<b>' + fmt(a.polygons || 0) + '</b> polygons'));
-    if (a.images_count){
-      var it = '<b>' + a.images_count + '</b> images';
-      if (a.images_packed) it += ' · ' + a.images_packed + ' embedded (' + fmtSize(a.images_packed_size) + ')';
-      chips.push(chip(it, a.images_packed ? 'ok' : 'warn'));
-    } else {
-      chips.push(chip('No images', 'warn'));
+  function renderAnalysis(a, count){
+    var box = document.getElementById('analysis'), list = el('dl', '', 'facts'), notes = [];
+    function fact(name, value, wide){
+      var row = el('div', '', wide ? 'wide' : '');
+      row.appendChild(el('dt', name)); row.appendChild(el('dd', value)); list.appendChild(row);
     }
-    chips.push(a.has_animation ? chip('Animation/drivers: <b>yes</b>', 'ok') : chip('No animation', 'warn'));
-    if (a.curves) chips.push(chip('<b>' + fmt(a.curves) + '</b> curves'));
-    if (a.texts) chips.push(chip('<b>' + fmt(a.texts) + '</b> text blocks'));
-    chips.push(chip(fmtSize(a.file_size || 0)));
-    document.getElementById('analysis').innerHTML = chips.join('');
-    var notes = [];
+    fact('Made with', a.version ? 'Blender ' + a.version : 'unknown version');
+    fact('File', fmtSize(a.file_size));
+    fact('Objects', fmt(a.objects || 0));
+    fact('Points', fmt(a.vertices || 0));
+    fact('Faces', fmt(a.polygons || 0));
+    fact('Materials', fmt(a.materials || 0));
+    fact('Textures', !a.images_count ? 'none' : fmt(a.images_count) + (!a.images_outside ? ', all inside the file' + (a.images_packed_size ? ' (' + fmtSize(a.images_packed_size) + ')' : '')
+      : ', ' + (a.images_outside === a.images_count ? 'none' : 'only ' + fmt(a.images_count - a.images_outside)) + ' inside the file'), true);
+    box.innerHTML = ''; box.appendChild(list);
     if (a.unreadable) notes.push(a.unreadable + ' parts of the file could not be read and are missing in the preview.');
-    if (!a.images_count){
-      setOpt('optImages', false, false);
-      notes.push('“Embed images” is disabled because the file contains no images (that would not lengthen the .py anyway).');
-    } else {
-      setOpt('optImages', true, null);
-      if (!a.images_packed) notes.push('Images exist but are not packed into the .blend – embedding is not possible then (only name/path is referenced).');
-    }
-    if (!a.has_animation){
-      setOpt('optAnimation', false, false);
-      notes.push('No animation/drivers in the file – option disabled.');
-    } else setOpt('optAnimation', true, null);
-    if (!a.texts) setOpt('optTexts', false, false); else setOpt('optTexts', true, null);
-    if (a.vertices > 25000){
-      notes.push('Note: this file has over 25,000 vertices – mode “Chat-friendly” or “Compact” produces a much smaller .py. With Auto-reduce on, oversized meshes are smart-reduced (same look, fewer faces) instead of being cut off.');
-    }
+    // only the first file was analyzed: the others may contain more
+    setOpt('optImages', a.images_count || count > 1);
+    setOpt('optAnimation', a.has_animation || count > 1);
+    setOpt('optTexts', a.texts || count > 1);
+    if (count > 1) notes.push('These numbers and the preview are of the first file.');
+    if (a.vertices > 100000) notes.push('This is a large model. “Short enough for an AI chat” or “As small as possible” make the script much smaller.');
     document.getElementById('optHint').textContent = notes.join(' ');
   }
+  var MODES = { everything: 'Every point is kept.', chat: 'At most 25,000 points.', compact: 'At most 6,000 points, stored compressed.',
+                reconstruct: 'Cubes, spheres and cylinders become single commands. Good for simple models.' };
+  function showMode(){ document.getElementById('modeHint').textContent = MODES[document.getElementById('mode').value]; }
   // ---- Panel in the viewer ----
   function sliderRow(c, onInput, field){
     // field: a number without ends, like the location of an object
@@ -24033,6 +24515,7 @@ INDEX_HTML = r'''<!DOCTYPE html>
     });
     sel.onchange = function(){ viewer.select(bones[sel.value] || null); };
     ['viewTools', 'sideBtn'].forEach(function(id){ document.getElementById(id).style.display = able ? '' : 'none'; });
+    document.getElementById('poseReset').style.display = controls.length ? '' : 'none';
     if (sideOpen === null) sideOpen = window.innerWidth > 640;
     showSide(able && sideOpen);
     viewer.onState(function(error){ if (error) document.getElementById('viewInfo').textContent = error; });
@@ -24165,6 +24648,13 @@ INDEX_HTML = r'''<!DOCTYPE html>
     return fetch('/api/edits', { method: 'POST', body: JSON.stringify(edits) }).then(function(r){ return r.json(); })
       .then(function(j){ if (!j.id) throw new Error(j.error); return j.id; });
   }
+  function unreadable(why){
+    document.getElementById('work').hidden = true;
+    document.body.classList.remove('has-file');
+    fnameEl.textContent = '';
+    setError('The file ' + pendingFiles[0].name + ' cannot be read. ' + why);
+    pendingFiles = [];
+  }
   var imagesOfFile = [], selection = 0;  // counts, to ignore late answers
   function selectFiles(files){
     if (!files || !files.length || running) return;
@@ -24176,11 +24666,13 @@ INDEX_HTML = r'''<!DOCTYPE html>
     files = blends;
     pendingFiles = files.slice();
     fnameEl.textContent = files.map(function(f){ return f.name + ' (' + fmtSize(f.size) + ')'; }).join(', ');
-    document.getElementById('step2').style.display = 'block';
-    document.getElementById('analysis').innerHTML = chip('Analyzing file …');
+    document.body.classList.add('has-file');
+    var work = document.getElementById('work');
+    work.hidden = false; work.classList.add('alone');
+    busy('Reading the file …');
     document.getElementById('optHint').textContent = '';
     convertBtn.disabled = true;
-    document.getElementById('convertHint').textContent = ' Analysis running …';
+    document.getElementById('convertHint').textContent = '';
     setError(null); warnEl.style.display = 'none'; resultEl.style.display = 'none';
     document.getElementById('previewCard').style.display = 'none';
     var file = files[0];
@@ -24192,25 +24684,19 @@ INDEX_HTML = r'''<!DOCTYPE html>
       .then(function(res){
         if (mine !== selection) return;
         if (!res.ok || res.j.error){
-          document.getElementById('analysis').innerHTML = '';
-          setError('Analysis: ' + (res.j.error || 'Unknown error.'));
-          document.getElementById('convertHint').textContent = ' Could not read the file – please choose another .blend file.';
+          unreadable(res.j.error || 'Unknown error.');
           return;
         }
-        renderAnalysis(res.j);
+        renderAnalysis(res.j, files.length);
         imagesOfFile = res.j.images || [];
         setupPreview(res.j.scene_preview);
-        if (!res.j.scene_preview) setWarnings(res.j.warnings);
         convertBtn.disabled = false;
         document.getElementById('convertHint').textContent = files.length > 1
-          ? ' ' + files.length + ' files ready – converting creates one .py per file (ZIP download).'
-          : ' Ready – adjust the options above if needed, then convert.';
+          ? files.length + ' files: you get one script for each, together in a .zip.' : '';
       })
       .catch(function(e){
         if (mine !== selection) return;
-        document.getElementById('analysis').innerHTML = '';
-        setError('Analysis failed: ' + e.message);
-        document.getElementById('convertHint').textContent = ' Please try again or choose another file.';
+        unreadable(e.message);
       });
   }
   function run(file){ return runBatch([file]); }
@@ -24222,13 +24708,11 @@ INDEX_HTML = r'''<!DOCTYPE html>
     currentCode = '';
     batchCodes = {};
     document.getElementById('report').innerHTML = '';
-    parseErrors = [];
-    fnameEl.textContent = files.map(function(f){ return f.name; }).join(', ');
+    parseErrors = []; allWarnings = [];
     setError(null); warnEl.style.display = 'none'; resultEl.style.display = 'none';
     convertBtn.disabled = true;
     convertBtn.textContent = 'Converting…';
     setConvProgress(0, 'Starting…');
-    statusEl.textContent = 'Reading and converting …';
     var chain = Promise.resolve();
     files.forEach(function(file){
       chain = chain.then(function(){
@@ -24243,19 +24727,43 @@ INDEX_HTML = r'''<!DOCTYPE html>
       running = false;
       if (parseErrors.length) setError(parseErrors.join('\n'));
       if (currentCode){
-        codeEl.textContent = currentCode;
+        showCode(currentCode);
         resultEl.style.display = 'block';
+        var names = Object.keys(batchCodes), several = names.length > 1;
+        document.getElementById('doneTitle').textContent = several ? names.length + ' scripts are ready' : 'Your script is ready';
+        if (several) statsEl.textContent = fmtSize(names.reduce(function(sum, n){ return sum + batchCodes[n].length; }, 0)) + ' in total · “Copy code” takes the first one';
+        if (!parseErrors.length){ resultEl.focus({ preventScroll: true }); resultEl.scrollIntoView({ behavior: matchMedia('(prefers-reduced-motion:reduce)').matches ? 'auto' : 'smooth' }); }
         document.getElementById('dlBtn').textContent =
-          Object.keys(batchCodes).length > 1 ? 'Save .zip (all)' : 'Save .py';
+          several ? 'Save all as .zip' : 'Save .py';
       }
       statusEl.textContent = '';
       hideConvProgress();
       convertBtn.textContent = 'Convert now';
       convertBtn.disabled = !pendingFiles.length;
       document.getElementById('convertHint').textContent = currentCode
-        ? ' Done – download or copy the code below.'
-        : ' Finished with errors – see the message above.';
+        ? 'Done. Your script is below.' : 'That did not work: see the red message at the top.';
     });
+  }
+  var TOKENS = /(#.*)|("{3}[\s\S]*?"{3}|'{3}[\s\S]*?'{3}|"(?:\\.|[^"\\\n])*"|'(?:\\.|[^'\\\n])*')|\b(def|return|for|in|if|elif|else|try|except|as|import|from|while|with|not|and|or|is|lambda|continue|break|pass|None|True|False)\b|\b(\d[\d.]*(?:e-?\d+)?)\b/g;
+  function paint(code){
+    // Colors for the script, as in an editor
+    var out = document.createDocumentFragment(), at = 0, m;
+    TOKENS.lastIndex = 0;
+    while ((m = TOKENS.exec(code))){
+      if (m.index > at) out.appendChild(document.createTextNode(code.slice(at, m.index)));
+      out.appendChild(el('i', m[0], m[1] ? 'c' : m[2] ? 's' : m[3] ? 'k' : 'n'));
+      at = TOKENS.lastIndex;
+    }
+    out.appendChild(document.createTextNode(code.slice(at)));
+    codeEl.innerHTML = ''; codeEl.appendChild(out);
+  }
+  function showCode(code){
+    // Only the start: millions of characters make the browser slow.
+    var end = -1, lines = 0;
+    while (lines < 400 && (end = code.indexOf('\n', end + 1)) >= 0 && end < 60000) lines++;
+    var all = end < 0 && code.length < 60000;
+    paint(all ? code : code.slice(0, end > 0 && end < 60000 ? end : 60000));
+    document.getElementById('codeNote').textContent = all ? '' : 'This is only the beginning. “Save” and “Copy” take all ' + fmtSize(code.length) + '.';
   }
   function setConvProgress(pct, label){
     var wrap = document.getElementById('convProgressWrap');
@@ -24318,8 +24826,13 @@ INDEX_HTML = r'''<!DOCTYPE html>
         legend.appendChild(line);
       });
       card.appendChild(bar); card.appendChild(legend);
-      if (length > 500000 && !document.getElementById('optSmall').checked && document.getElementById('mode').value !== 'compact')
-        card.appendChild(el('div', 'Too large? Switch on “Smaller file” in step 2 and convert again. Nothing gets lost.', 'small'));
+      if (length > 500000 && !stats.output_compressed && !document.getElementById('optSmall').checked && document.getElementById('mode').value !== 'compact'){
+        var tip = el('div', '', 'tip'), again = el('button', 'Make it smaller', 'secondary');
+        tip.appendChild(el('span', 'Too large? The option “Smaller file” stores the same model compressed. Nothing is lost.'));
+        again.type = 'button';
+        again.addEventListener('click', function(){ if (running) return; document.getElementById('optSmall').checked = true; saveSettings(); runBatch(pendingFiles); });
+        tip.appendChild(again); card.appendChild(tip);
+      }
     }
     if (card.childNodes.length) document.getElementById('report').appendChild(card);
   }
@@ -24333,19 +24846,17 @@ INDEX_HTML = r'''<!DOCTYPE html>
     var s = res.j.stats || {};
     showReport(file.name, s, res.j.code.length);
     if (file === currentFiles[0]){
-      var parts = [];
-      if (s.objects != null) parts.push(fmt(s.objects) + ' objects');
-      if (s.meshes != null) parts.push(fmt(s.meshes) + ' meshes');
-      if (s.materials != null) parts.push(fmt(s.materials) + ' materials');
-      if (s.vertices != null) parts.push(fmt(s.vertices) + ' vertices');
-      if (s.declared_vertices != null && s.vertices != null && s.declared_vertices !== s.vertices) parts.push(fmt(s.declared_vertices) + ' → ' + fmt(s.vertices) + ' after reduction');
-      if (s.reduced) parts.push('(geometry smart-reduced)');
-      parts.push(fmt(res.j.code.length) + ' chars of code');
-      if (s.truncated && !s.reduced) parts.push('(geometry truncated)');
+      var parts = [fmtSize(res.j.code.length)];
+      if (s.objects != null) parts.push(many(s.objects, 'object'));
+      if (s.meshes != null) parts.push(many(s.meshes, 'mesh'));
+      if (s.materials != null) parts.push(many(s.materials, 'material'));
+      if (s.vertices != null) parts.push(many(s.vertices, 'point'));
+      if (s.declared_vertices != null && s.vertices != null && s.declared_vertices !== s.vertices) parts.push('reduced from ' + fmt(s.declared_vertices));
+      if (s.truncated && !s.reduced) parts.push('some shapes were cut off');
       statsEl.textContent = parts.join(' · ');
-      var w = res.j.warnings || [];
-      setWarnings(w);
     }
+    (res.j.warnings || []).forEach(function(w){ allWarnings.push(currentFiles.length > 1 ? file.name + ': ' + w : w); });
+    setWarnings(allWarnings);
     return res;
   }
   function pollJob(jobId, file){
@@ -24437,7 +24948,7 @@ INDEX_HTML = r'''<!DOCTYPE html>
       // title and menu bar of Blender
       var x = 230, out = box(0, 0, 805, 24, '#2b2b2b') + text(402, 16.5, title || 'model.blend - Blender', '#bdbdbd', 12, ' text-anchor="middle"') + box(0, 24, 805, 28, '#181818')
         + '<circle cx="18" cy="38" r="6" fill="none" stroke="#ddd" stroke-width="2"/><circle cx="18" cy="38" r="2" fill="#ddd"/>';
-      ['File', 'Edit', 'Render', 'Window', 'Help'].forEach(function(t, i){ out += text([40, 72, 106, 156, 210][i], 42.5, t); });
+      ['File', 'Edit', 'Render', 'Window', 'Help'].forEach(function(t, i){ out += text([38, 67, 98, 145, 199][i], 42.5, t, '#e6e6e6', 12); });
       ['Layout', 'Modeling', 'Sculpting', 'UV Editing', 'Texture Paint', 'Shading', 'Animation', 'Scripting'].forEach(function(t, i){
         var w = [54, 68, 66, 74, 88, 62, 74, 68][i];
         if (!i) x = 246;
@@ -24496,14 +25007,14 @@ INDEX_HTML = r'''<!DOCTYPE html>
         marks: [[51, 38, 20, 14, 150, 17, 1], [75, 175, 40, 14, 330, 200, 2]],
         draw: function(){ return topbar('Layout') + viewport(0, 52, 805, 358) + figure(600, 150, 1.5, true) + menu(32, 52, 200, FILE, 'Save'); }, size: [805, 410] },
       { title: 'Drop the .blend on this website', where: 'On this website',
-        text: ['Drag the .blend file from your folder into the box “1 · Choose file”. Or click the box and choose the file.', 'Wait a moment. The preview of the model appears.'],
-        tip: 'The file stays on the computer that runs this website. Nothing is uploaded to the internet.', alt: 'The website: drop the file into the box Choose file',
-        marks: [[400, 226, 230, 62, 650, 118, 1]],
+        text: ['Drag the .blend file from your folder onto this page. Or click the large field and choose the file.', 'Wait a moment. The model appears in 3D.'],
+        tip: 'The file stays on the computer that runs this website. Nothing is sent to the internet.', alt: 'The website: drop the file into the large field',
+        marks: [[400, 256, 190, 68, 660, 120, 1]],
         draw: function(){
-          return page(text(60, 76, 'Blend → Code', '#fff', 22, ' font-weight="700"') + card(60, 104, 680, 230, '1 · CHOOSE FILE')
-            + '<rect x="84" y="144" width="632" height="164" rx="12" fill="#1a1512" stroke="#f5792a" stroke-width="1.5" stroke-dasharray="6 5"/>'
-            + text(400, 198, '.blend file(s): drag & drop here or click', '#fff', 16, ' text-anchor="middle" font-weight="600"') + blendFile(376, 214)
-            + '<g transform="translate(416 262)">' + path(pointer, '#000', 1, '#fff') + '</g>');
+          return page(text(400, 84, 'Turn your .blend into a Python script', '#fff', 25, ' text-anchor="middle" font-weight="700"')
+            + text(400, 112, 'The script builds the whole model again in Blender.', '#a3a3b0', 13.5, ' text-anchor="middle"')
+            + '<rect x="120" y="146" width="560" height="216" rx="18" fill="#211811" stroke="#f5792a" stroke-width="1.5" stroke-dasharray="6 5"/>' + blendFile(376, 192)
+            + '<g transform="translate(414 238)">' + path(pointer, '#000', 1, '#fff') + '</g>' + text(400, 290, 'Drop your .blend file here', '#fff', 17, ' text-anchor="middle" font-weight="600"'));
         }, size: [800, 400] },
       { title: 'Add missing textures', where: 'On this website',
         text: ['A yellow box appears under the preview only if textures are missing.', 'Click “Add texture folder…” and choose the folder with your pictures. Or click “Add texture files…” and choose them one by one.'],
@@ -24528,16 +25039,18 @@ INDEX_HTML = r'''<!DOCTYPE html>
           return page(out + button(72, 62, 70, 'Move', '#4772b3') + button(72, 94, 70, 'Reset all', '#303030'));
         }, size: [800, 400] },
       { title: 'Convert and save the script', where: 'On this website',
-        text: ['Click “Convert now”.', 'Look at “Is everything in it?”. A red line shows what is missing.', 'Click “Save .py”.'],
-        tip: 'Is the script too large? Switch on “Smaller file” in step 2 of the page. It is much smaller then, and nothing gets lost.', alt: 'The website: buttons Convert now and Save .py',
-        marks: [[142, 106, 78, 22, 300, 78, 1], [180, 218, 124, 18, 390, 176, 2], [681, 169, 54, 21, 560, 105, 3]],
+        text: ['Click “Convert now” at the right.', 'Look at “Is everything in it?”. A red line shows what is missing.', 'Click “Save .py”.'],
+        tip: 'Is the script too large? Switch on “Smaller file” above the button. The script is much smaller then, and nothing gets lost.', alt: 'The website: buttons Convert now and Save .py',
+        marks: [[640, 116, 104, 24, 420, 84, 1], [150, 290, 88, 18, 330, 262, 2], [543, 211, 56, 22, 430, 160, 3]],
         draw: function(){
-          var out = card(60, 44, 680, 94, '3 · CONVERT') + box(76, 88, 132, 36, '#f5792a', 9) + text(142, 111, 'Convert now', '#fff', 14, ' text-anchor="middle" font-weight="700"')
-            + text(76, 174, '18 objects · 10 meshes · 2 materials', '#9c9ca6', 13) + button(532, 156, 96, 'Copy code', '#f5792a') + button(636, 156, 90, 'Save .py', '#1c1c21')
-            + card(60, 196, 680, 178, '') + text(76, 223, 'IS EVERYTHING IN IT?', '#f5792a', 12, ' font-weight="700" letter-spacing="1"');
-          [['Objects', '18'], ['Meshes', '10'], ['Textures', '3'], ['Bones', '49'], ['Drivers', '15'], ['Shape keys', '4']].forEach(function(p, i){
-            var x = 76 + i % 3 * 218, y = 246 + (i > 2) * 38;
-            out += box(x, y, 206, 30, '#1c1c21', 8, '#2c2c34') + text(x + 12, y + 20, '✓', '#6fdc8f', 13) + text(x + 30, y + 20, p[0]) + text(x + 194, y + 20, p[1], '#fff', 13, ' text-anchor="end" font-weight="700"');
+          var out = viewport(60, 44, 440, 112) + figure(280, 62, .56, true) + card(516, 44, 244, 112, '') + text(532, 70, 'Smaller file', '#e6e6e6', 13) + box(706, 57, 34, 18, '#3a3a46', 9) + '<circle cx="716" cy="66" r="6" fill="#fff"/>'
+            + box(540, 98, 200, 36, '#f5792a', 9) + text(640, 121, 'Convert now', '#1a0d04', 14, ' text-anchor="middle" font-weight="700"')
+            + box(60, 176, 700, 68, '#14251a', 12, '#2d5a3c') + '<circle cx="90" cy="210" r="13" fill="none" stroke="#6fdc8f" stroke-width="2"/>' + path('M84 211l4 4 8-9', '#6fdc8f', 2) + text(116, 215, 'Your script is ready', '#fff', 16, ' font-weight="700"')
+            + button(500, 197, 86, 'Save .py', '#f5792a', 28, '#1a0d04') + button(594, 197, 100, 'Copy code', '#1b1b21', 28)
+            + card(60, 264, 700, 120, '') + text(76, 295, 'Is everything in it?', '#fff', 14, ' font-weight="700"');
+          [['Objects', '18'], ['Textures', '3'], ['Bones', '49'], ['Drivers', '15'], ['Shape keys', '4'], ['Modifiers', '2']].forEach(function(p, i){
+            var x = 76 + i % 3 * 226, y = 312 + (i > 2) * 34;
+            out += box(x, y, 216, 28, '#1b1b21', 8, '#2a2a33') + text(x + 12, y + 19, '✓', '#6fdc8f', 13) + text(x + 30, y + 19, p[0]) + text(x + 204, y + 19, p[1], '#fff', 13, ' text-anchor="end" font-weight="700"');
           });
           return page(out);
         }, size: [800, 400] },
@@ -24602,6 +25115,7 @@ INDEX_HTML = r'''<!DOCTYPE html>
     document.getElementById('tDots').appendChild(d);
   });
   document.getElementById('tutorialBtn').addEventListener('click', function(){ openTutorial(); });
+  document.getElementById('runHelpBtn').addEventListener('click', function(){ openTutorial(6); });
   document.getElementById('packHelpBtn').addEventListener('click', function(){ openTutorial(0); });
   document.getElementById('tClose').addEventListener('click', function(){ tutorial.close(); });
   document.getElementById('tBack').addEventListener('click', function(){ if (tutorialStep) showStep(tutorialStep - 1); });
@@ -25060,7 +25574,7 @@ INDEX_HTML = r'''<!DOCTYPE html>
     function size(){
       // of the picture on the page
       var w = Math.round(box.clientWidth) || 560;
-      return [w, Math.round(Math.max(300, Math.min(620, w * 0.62, window.innerHeight * 0.85)))];
+      return [w, Math.round(Math.max(300, Math.min(720, w * (w > 600 ? 0.78 : 0.95), window.innerHeight * 0.74)))];
     }
     function room(){ return size()[0] * (1 - covered) / size()[1]; }  // shape of the part beside the panel
     function reset(){
@@ -26554,6 +27068,7 @@ INDEX_HTML = r'''<!DOCTYPE html>
   })();
   var sceneNow = null, animIdx = 0, animPos = 0, animPlaying = false, animLastTs = 0;
   function setupPreview(scene, edits){
+    document.getElementById('work').classList.toggle('alone', !scene);
     setAnimPlaying(false);
     sceneNow = scene || null;
     var card = document.getElementById('previewCard');
@@ -26575,8 +27090,8 @@ INDEX_HTML = r'''<!DOCTYPE html>
       sel.appendChild(op);
     });
     document.getElementById('cameraBtn').style.display = scene.camera ? '' : 'none';
-    document.getElementById('previewInfo').textContent = fmt(scene.items.length) + ' objects · '
-      + fmt(scene.vertices) + ' vertices · ' + fmt(scene.faces) + ' faces';
+    document.getElementById('previewInfo').textContent = many(scene.items.length, 'object') + ' · '
+      + many(scene.vertices, 'point') + ' · ' + many(scene.faces, 'face');
     var notes = scene.notes || [];
     document.getElementById('previewNotes').textContent = notes.length
       ? 'Simplified or missing in this preview, not in the script: ' + notes.join(' · ') : '';
@@ -26638,7 +27153,8 @@ INDEX_HTML = r'''<!DOCTYPE html>
       localStorage.setItem('btc-settings', JSON.stringify(s));
     } catch (e) {}
   }
-  loadSettings();
+  loadSettings(); showMode();
+  document.getElementById('mode').addEventListener('change', showMode);
   ['mode','preset','optGeometry','optReduce','optSaveBlend','optWeld','optAnimation','optNodes','optTexts','optUVs','optImages','optSmall','optComments','optMaxOut','optTarget'].forEach(function(id){
     var el = document.getElementById(id);
     if (el) el.addEventListener('change', saveSettings);
@@ -26654,11 +27170,12 @@ INDEX_HTML = r'''<!DOCTYPE html>
       set('optTexts', false); set('optUVs', false); set('optImages', false);
     } else if (v === 'mini'){
       set('optGeometry', true); set('optAnimation', false); set('optNodes', false);
-      set('optTexts', false); set('optUVs', false); set('optImages', true);
+      set('optTexts', false); set('optUVs', false); set('optImages', false);
     } else {
       set('optGeometry', true); set('optAnimation', true); set('optNodes', true);
       set('optTexts', true); set('optUVs', true); set('optImages', true);
     }
+    saveSettings();
   });
   document.getElementById('checkBtn').addEventListener('click', function(){
     if (!currentCode) return;
@@ -26666,7 +27183,7 @@ INDEX_HTML = r'''<!DOCTYPE html>
     fetch('/api/check', {method: 'POST', headers: {'Content-Type': 'text/plain'}, body: currentCode})
       .then(function(r){ return r.json(); })
       .then(function(j){
-        if (j.ok){ statusEl.textContent = 'Code check OK ✓ (valid syntax)'; }
+        if (j.ok){ statusEl.textContent = 'No syntax errors ✓'; }
         else { statusEl.textContent = ''; setError('Code check: ' + (j.error || 'Error')); }
       })
       .catch(function(e){ statusEl.textContent = ''; setError('Check failed: ' + e.message); });
@@ -26692,9 +27209,11 @@ INDEX_HTML = r'''<!DOCTYPE html>
     });
   }
   function known(f){ return /\.(blend\d*|png|jpe?g|webp|bmp|gif|avif|tga|dds|tiff?|psd)$/i.test(f.name); }
-  window.addEventListener('dragover', function(e){ e.preventDefault(); });
+  var leaving = 0;
+  function dragging(on){ clearTimeout(leaving); document.body.classList.toggle('dragging', on); }
+  window.addEventListener('dragover', function(e){ e.preventDefault(); dragging(true); leaving = setTimeout(dragging, 250, false); });
   window.addEventListener('drop', function(e){
-    e.preventDefault();
+    e.preventDefault(); dragging(false);
     var items = [].slice.call(e.dataTransfer.items || []);
     var entries = items.map(function(i){ return i.webkitGetAsEntry && i.webkitGetAsEntry(); }).filter(Boolean);
     if (entries.some(function(i){ return i.isDirectory; }))
@@ -27197,7 +27716,8 @@ class _SingleHandler(_BaseHTTPRequestHandler):
         parsed = _urlparse.urlparse(self.path)
         path = parsed.path.rstrip("/") or "/"
         if path in ("/", "/index.html"):
-            self._send(200, INDEX_HTML, "text/html; charset=utf-8")
+            self._send(200, INDEX_HTML.replace("@VERSION@", __version__),
+                       "text/html; charset=utf-8")
             return
         if path == "/api/convert/status":
             _qs = _urlparse.parse_qs(parsed.query)
