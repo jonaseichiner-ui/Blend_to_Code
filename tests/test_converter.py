@@ -281,8 +281,8 @@ def test_convert_with_the_server(japanese):
 
 def test_left_out_data_is_reported(tmp_path):
     scenes.new_scene()
-    bpy.data.textures.new("Clouds", "CLOUDS").use_fake_user = True
-    scenes.add("Probe", bpy.data.lightprobes.new("Probe", "SPHERE"))
+    bpy.data.masks.new("Outline").use_fake_user = True
+    scenes.add("Probe", bpy.data.meshes.new("Probe"))
     library = tmp_path / "library.blend"
     bpy.ops.wm.save_as_mainfile(filepath=str(library))
     scenes.new_scene()
@@ -291,8 +291,7 @@ def test_left_out_data_is_reported(tmp_path):
     bpy.context.scene.collection.objects.link(dst.objects[0])
     path = tmp_path / "scene.blend"
     bpy.ops.wm.save_as_mainfile(filepath=str(path))
-    warnings = "\n".join(convert(library)[1]["warnings"])
-    assert "'Clouds'" in warnings and "'Probe'" in warnings
+    assert "'Outline'" in "\n".join(convert(library)[1]["warnings"])
     assert "library.blend" in "\n".join(convert(path)[1]["warnings"])
 
 
@@ -307,4 +306,67 @@ def test_analysis(tmp_path):
     assert info["images_packed"] == sum(
         bool(i.packed_file) for i in bpy.data.images)
     assert info["objects"] == 1 and info["vertices"] == 8
-    assert info["unreadable"] == 0 and info["preview_data"]
+    assert info["unreadable"] == 0 and info["scene_preview"]["geoms"]
+
+
+def test_reduction_keeps_small_meshes():
+    """A plane of 4 vertices next to a huge mesh once lost its only face."""
+    for others in (1, 3, 50):
+        sizes = [("Huge", 2016578)] + [(f"P{i}", 4) for i in range(others)]
+        for cap in (1000, 106247, 2016577):
+            shares = b2c._vertex_shares(sizes, cap)
+            assert sum(shares.values()) <= cap
+            assert all(shares[f"P{i}"] == 4 for i in range(others))
+    assert b2c._vertex_shares([("A", 5), ("B", 0)], 9)["A"] == 5
+
+
+def faces_of(name):
+    """Faces with position and UV of each corner, whatever their order."""
+    mesh = bpy.data.meshes[name]
+    uvs = mesh.uv_layers[0].data if mesh.uv_layers else None
+    return sorted(sorted(
+        (*(round(c, 2) + 0.0 for c in mesh.vertices[mesh.loops[i].vertex_index].co),
+         *((round(c, 2) + 0.0 for c in uvs[i].uv) if uvs else ()))
+        for i in p.loop_indices) + [(p.material_index,)] for p in mesh.polygons)
+
+
+PRIMITIVES = {
+    "Cube": ("primitive_cube_add", {"size": 1.5}),
+    "Plane": ("primitive_plane_add", {"size": 3}),
+    "Circle": ("primitive_circle_add", {"vertices": 7, "fill_type": "NGON"}),
+    "Fan": ("primitive_circle_add", {"vertices": 7, "fill_type": "TRIFAN"}),
+    "Cylinder": ("primitive_cylinder_add", {"vertices": 9, "depth": 3}),
+    "Cylinder2": ("primitive_cylinder_add",
+                  {"vertices": 8, "end_fill_type": "TRIFAN"}),
+    "Cone": ("primitive_cone_add", {"vertices": 9}),
+    "Cone2": ("primitive_cone_add", {"vertices": 8, "radius2": 0.5}),
+    "Sphere": ("primitive_uv_sphere_add", {"segments": 48, "ring_count": 24}),
+    "Sphere2": ("primitive_uv_sphere_add", {"segments": 7, "ring_count": 5}),
+    "Torus": ("primitive_torus_add", {}),
+}
+
+
+@pytest.mark.parametrize("name", PRIMITIVES)
+def test_reconstructed_primitives(tmp_path, name):
+    """--reconstruct once put the UVs on the wrong faces of a sphere."""
+    operator, args = PRIMITIVES[name]
+    materials = [bpy.data.materials.new(n) for n in "AB"]
+    for kind in ("Default", "Moved UV", "Material"):
+        getattr(bpy.ops.mesh, operator)(**args)
+        mesh = bpy.context.object.data
+        mesh.name = kind
+        for material in materials:
+            mesh.materials.append(material)
+        if kind == "Moved UV":
+            for loop in mesh.uv_layers[0].data:
+                loop.uv.x = loop.uv.x * 0.5 + 0.1
+        elif kind == "Material":
+            mesh.polygons[-1].material_index = 1
+    kinds = ("Default", "Moved UV", "Material")
+    before = [faces_of(k) for k in kinds]
+    path = tmp_path / "prims.blend"
+    bpy.ops.wm.save_as_mainfile(filepath=str(path))
+    code, _stats = convert(path, rekonstruktiv=True)
+    assert code.count(f"bpy.ops.mesh.{operator}(") >= 1
+    exec(compile(code, "generated.py", "exec"), {"__name__": "__main__"})
+    assert [faces_of(k) for k in kinds] == before
