@@ -13349,7 +13349,7 @@ def _run_benchmark():
 import webbrowser as _webbrowser
 import urllib.parse as _urlparse
 from http.server import BaseHTTPRequestHandler as _BaseHTTPRequestHandler
-from http.server import ThreadingHTTPServer as _ThreadingHTTPServer
+from http.server import ThreadingHTTPServer
 
 _SINGLE_MAX_UPLOAD = max(1024 * 1024, _env_int("BLEND2CODE_MAX_INPUT_MB", 1024) * 1024 * 1024)
 _SINGLE_LOCK = threading.Lock()
@@ -13391,6 +13391,12 @@ def _convert_worker(job_id, data, filename, options):
 
 
 _SINGLE_MODES = {"alles": 100000000, "mittel": 25000, "kompakt": 6000, "rekonstruktiv": 100000000}
+
+
+class _ThreadingHTTPServer(ThreadingHTTPServer):
+    # On Windows this option lets two servers share a port, and requests
+    # reach only one of them
+    allow_reuse_address = os.name != "nt"
 
 
 class _SingleHandler(_BaseHTTPRequestHandler):
@@ -13641,7 +13647,10 @@ def _single_serve(host="127.0.0.1", port=8000, open_browser=True):
             break
         except OSError as e:
             error = e
-            if e.errno != errno.EADDRINUSE:
+            # Windows reports a port in exclusive use as "no access"
+            busy = (errno.EADDRINUSE, errno.EACCES) if os.name == "nt" \
+                else (errno.EADDRINUSE,)
+            if e.errno not in busy:
                 break
     if srv is None:
         print(f"ERROR: cannot listen on {host}:{port}: "

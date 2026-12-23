@@ -2,6 +2,7 @@ name: tests
 
 on:
   push:
+    branches: [main]
   pull_request:
 
 permissions:
@@ -17,11 +18,11 @@ jobs:
         os: [ubuntu-latest, windows-latest]
         python: ["3.10", "3.12", "3.14"]
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-python@v5
+      - uses: actions/checkout@v7
+      - uses: actions/setup-python@v7
         with:
           python-version: ${{ matrix.python }}
-      - run: pip install pytest
+      - run: pip install pytest pytest-github-actions-annotate-failures
       - run: python -m pytest tests
 
   blender:
@@ -32,10 +33,10 @@ jobs:
       matrix:
         bpy: ["4.2.*", "4.5.*", "5.0.*"]
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-python@v5
+      - uses: actions/checkout@v7
+      - uses: actions/setup-python@v7
         with:
           python-version: "3.11"
       - run: sudo apt-get update && sudo apt-get install -y libegl1 libgl1 libsm6 libxi6 libxkbcommon0 libxxf86vm1 libxfixes3 libxrender1
-      - run: pip install pytest "bpy==${{ matrix.bpy }}"
+      - run: pip install pytest pytest-github-actions-annotate-failures "bpy==${{ matrix.bpy }}"
       - run: python -m pytest tests
