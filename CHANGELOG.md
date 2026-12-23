@@ -27,6 +27,11 @@ Now converted:
   fields, fluid settings, curve maps and custom bevel profiles, legacy
   textures, hair curves, fonts, sounds, bone targets of Armature constraints,
   own texture spaces, view layers, data-blocks and actions without users.
+- Grease Pencil with layers, groups, masks, keyframes, point attributes,
+  modifiers (including the segments of Dash and Time and the colors of Tint)
+  and effects. Drawings of files up to 4.2 also work in newer versions.
+- Attributes of all kinds on meshes, curves and point clouds, and texture
+  nodes.
 
 Fixed:
 
@@ -39,8 +44,16 @@ Fixed:
   of 10 and 12 bit, became another format or depth.
 - Scripts from files of 4.x lost the content of repeat zones in Blender 5.0,
   because sockets were found by their position only.
-- Node settings that are inputs since Blender 5.0 (menus such as the type of
-  the Glare node) were written as numbers or not at all.
+- Scripts from 4.x files in Blender 4.5 and 5.0: compositor settings that are
+  inputs there (axis of Flip, area of Crop, size of Glare and many more) were
+  written as numbers or lost, and nodes with a new name were left out. The
+  result now matches what Blender makes of the file itself.
+- Color Balance of 4.2 files got wrong colors, because its two sets of values
+  overwrite each other. Channel Matte kept its channels only for RGB.
+- The sampling pattern of Cycles was lost.
+- Files of 4.x were reported as version 4.0.5 instead of 4.5, so that settings
+  of the wrong version could be used.
+- Data-blocks could be mixed up in files that use a memory address twice.
 - Reading zstd data and large meshes is faster and needs less memory.
 - `--benchmark` reported no vertices for the preview.
 

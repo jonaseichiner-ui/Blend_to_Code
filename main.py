@@ -83,6 +83,7 @@ from struct import Struct
 from enum import Enum
 from collections import namedtuple
 from weakref import ref
+import bisect
 import io
 import keyword
 import re
@@ -181,11 +182,11 @@ class AddressLookup(object):
         value = None
         if type(ptr) is int and ptr != 0:
             try:
-                value = instance.file._from_address(ptr)
+                value = instance.file._from_address(ptr, instance._blk_off)
             except Exception:
                 value = None
         elif type(ptr) is tuple:
-            value = instance.file._from_addresses(ptr)
+            value = instance.file._from_addresses(ptr, instance._blk_off)
         cache[self.name] = value
         return value
 
@@ -244,20 +245,22 @@ class BlenderObject(object):
                 setattr(obj, field_name, tuple(arr))
 
 
-    def __new__(cls, file, data):
+    def __new__(cls, file, data, blk_off=0):
         # Array of nested structs: data holds count*struct_size bytes -> tuple of instances
         try:
             _fs = cls.FMT.format.size if cls.FMT is not None else 0
         except Exception:
             _fs = 0
         if _fs and len(data) > _fs and len(data) % _fs == 0:
-            return tuple(cls(file, data[i:i+_fs]) for i in range(0, len(data), _fs))
+            return tuple(cls(file, data[i:i+_fs], blk_off + i)
+                         for i in range(0, len(data), _fs))
         obj = super(BlenderObject, cls).__new__(cls)
         obj._file = file
+        obj._blk_off = blk_off  # position in the file, see _from_address
 
         # Unpack structures from the raw data to the object
         for cls_, slice, name in cls.CLASSES:
-            obj_ = cls_(file, data[slice])
+            obj_ = cls_(file, data[slice], blk_off + slice.start)
             setattr(obj, name, obj_)
 
         try:
@@ -473,7 +476,7 @@ class BlenderObjectFactory(object):
         for block, offset in blocks:
             if block.sdna == self.sdna_index:
                 data = file._read_block(block, offset)
-                yield self.object(self._file, data)
+                yield self.object(self._file, data, offset)
     
     @property
     def file(self):
@@ -594,7 +597,9 @@ class BlenderFile(object):
 
         arch = header[7:8]
         endian = header[8:9]
-        version = [x-48 for x in header[9:12]]
+        if not header[9:12].isdigit():
+            return None
+        number = int(header[9:12])  # b"405" is Blender 4.5
 
         if arch == b'-':
             arch = BlenderFile.Arch.X64
@@ -610,7 +615,7 @@ class BlenderFile(object):
         else:
             return None
 
-        version = BlenderFile.VersionInfo(*version)
+        version = BlenderFile.VersionInfo(number // 100, number % 100, 0)
 
         return BlenderFile.BlendFileInfo(version=version, arch=arch, endian=endian)
 
@@ -853,17 +858,35 @@ class BlenderFile(object):
         data = handle.read(block.size)
         return data 
 
-    def _from_address(self, ptr):
+    def _find_block(self, ptr, near=None):
+        """Block at an old memory address. An address can occur in several
+        data-blocks of a file (always in 5.0, where shared data gets the same
+        one), so look in the data-block around the position `near` first."""
+        if self._by_address is None:
+            self._by_address, self._repeated = {}, {}
+            for b, o in self.blocks:
+                if b.addr in self._by_address:
+                    self._repeated.setdefault(
+                        b.addr, [self._by_address[b.addr]]).append((b, o))
+                self._by_address[b.addr] = (b, o)
+            self._id_starts = [o for b, o in self.blocks if b.code != b"DATA"]
+        if near and ptr in self._repeated:
+            i = bisect.bisect_right(self._id_starts, near)
+            start = self._id_starts[i - 1] if i else 0
+            end = self._id_starts[i] if i < len(self._id_starts) else math.inf
+            inside = [e for e in self._repeated[ptr] if start <= e[1] < end]
+            if inside:
+                return inside[-1]
+        return self._by_address.get(ptr, (None, None))
+
+    def _from_address(self, ptr, near=None):
         """
             Extract data from its old memory address. This is used in pointer fields lookup.
             If the pointer cannot be found raise a BlenderFileReadException
 
             Author: Gabriel Dube
         """
-        block, offset  = None, None
-        if self._by_address is None:
-            self._by_address = {b.addr: (b, o) for b, o in self.blocks}
-        block, offset = self._by_address.get(ptr, (None, None))
+        block, offset = self._find_block(ptr, near)
 
         if offset is None:
             raise BlenderFileReadException('Cannot find the address {} in the blend file'.format(hex(ptr)))
@@ -879,19 +902,15 @@ class BlenderFile(object):
         if obj.FMT.format.size == 0:
             return block_data
         if block.count == 1:
-            _o = obj(ref(self), block_data)
-            _o._blk_off = offset
-            return _o
+            return obj(ref(self), block_data, offset)
         else:
             ref_self = ref(self)
             step = obj.FMT.format.size
-            _lst = [obj(ref_self, block_data[x:x+step]) for x in range(0, block.size, step)]
-            for _i, _o in enumerate(_lst):
-                _o._blk_off = offset + _i * step
-            return tuple(_lst)
+            return tuple(obj(ref_self, block_data[x:x+step], offset + x)
+                         for x in range(0, block.size, step))
 
-    def _from_addresses(self, ptr_list):
-        return [self._from_address(ptr) if ptr != 0 else None for ptr in ptr_list]
+    def _from_addresses(self, ptr_list, near=None):
+        return [self._from_address(ptr, near) if ptr != 0 else None for ptr in ptr_list]
 
     @staticmethod
     def _get_file_handler(path):
@@ -1069,9 +1088,24 @@ def one_line(text):
                    for c in text)
 
 
+class Pointer(int):
+    """Address that knows where in the file it was read: the same address can
+    mean something else in another data-block (see BlenderFile._find_block)."""
+    near = 0
+
+
+def pointer(value, near):
+    value = Pointer(value)
+    value.near = near
+    return value
+
+
 def ptr_of(obj, attr):
     v = safe_get(obj, "ptr_" + attr, 0)
-    return v if isinstance(v, int) else 0
+    if not isinstance(v, int):
+        return 0
+    near = getattr(obj, "_blk_off", 0)
+    return pointer(v, near) if v and near else v
 
 
 def byte_val(v):
@@ -2949,20 +2983,30 @@ CONSTRAINT_TYPE_MAP = {
 # BEGIN GENERATED FIELD MAPS
 # Measured with tools/generate_field_maps.py on Blender 5.0.1, 4.5.18 LTS, 4.2.23 LTS. Do not edit by hand.
 DNA_CLASS_TYPES = {
+    'ArmatureGpencilModifierData': 'GPMOD/GP_ARMATURE',
     'ArmatureModifierData': 'MOD/ARMATURE',
+    'ArrayGpencilModifierData': 'GPMOD/GP_ARRAY',
     'ArrayModifierData': 'MOD/ARRAY',
     'BevelModifierData': 'MOD/BEVEL',
+    'BlurShaderFxData': 'FX/FX_BLUR',
     'BooleanModifierData': 'MOD/BOOLEAN',
+    'BuildGpencilModifierData': 'GPMOD/GP_BUILD',
     'BuildModifierData': 'MOD/BUILD',
     'CastModifierData': 'MOD/CAST',
     'ClothModifierData': 'MOD/CLOTH',
+    'ColorGpencilModifierData': 'GPMOD/GP_COLOR',
+    'ColorizeShaderFxData': 'FX/FX_COLORIZE',
     'CorrectiveSmoothModifierData': 'MOD/CORRECTIVE_SMOOTH',
     'CurveModifierData': 'MOD/CURVE',
+    'DashGpencilModifierData': 'GPMOD/GP_DASH',
     'DataTransferModifierData': 'MOD/DATA_TRANSFER',
     'DecimateModifierData': 'MOD/DECIMATE',
     'DisplaceModifierData': 'MOD/DISPLACE',
     'EdgeSplitModifierData': 'MOD/EDGE_SPLIT',
+    'EnvelopeGpencilModifierData': 'GPMOD/GP_ENVELOPE',
     'ExplodeModifierData': 'MOD/EXPLODE',
+    'FlipShaderFxData': 'FX/FX_FLIP',
+    'GlowShaderFxData': 'FX/FX_GLOW',
     'GreasePencilArmatureModifierData': 'MOD/GREASE_PENCIL_ARMATURE',
     'GreasePencilArrayModifierData': 'MOD/GREASE_PENCIL_ARRAY',
     'GreasePencilBuildModifierData': 'MOD/GREASE_PENCIL_BUILD',
@@ -2972,6 +3016,7 @@ DNA_CLASS_TYPES = {
     'GreasePencilHookModifierData': 'MOD/GREASE_PENCIL_HOOK',
     'GreasePencilLatticeModifierData': 'MOD/GREASE_PENCIL_LATTICE',
     'GreasePencilLengthModifierData': 'MOD/GREASE_PENCIL_LENGTH',
+    'GreasePencilLineartModifierData': 'MOD/LINEART',
     'GreasePencilMirrorModifierData': 'MOD/GREASE_PENCIL_MIRROR',
     'GreasePencilMultiModifierData': 'MOD/GREASE_PENCIL_MULTIPLY',
     'GreasePencilNoiseModifierData': 'MOD/GREASE_PENCIL_NOISE',
@@ -2988,29 +3033,51 @@ DNA_CLASS_TYPES = {
     'GreasePencilTintModifierData': 'MOD/GREASE_PENCIL_TINT',
     'GreasePencilWeightAngleModifierData': 'MOD/GREASE_PENCIL_VERTEX_WEIGHT_ANGLE',
     'GreasePencilWeightProximityModifierData': 'MOD/GREASE_PENCIL_VERTEX_WEIGHT_PROXIMITY',
+    'HookGpencilModifierData': 'GPMOD/GP_HOOK',
     'HookModifierData': 'MOD/HOOK',
     'LaplacianDeformModifierData': 'MOD/LAPLACIANDEFORM',
     'LaplacianSmoothModifierData': 'MOD/LAPLACIANSMOOTH',
+    'LatticeGpencilModifierData': 'GPMOD/GP_LATTICE',
     'LatticeModifierData': 'MOD/LATTICE',
+    'LengthGpencilModifierData': 'GPMOD/GP_LENGTH',
+    'LineartGpencilModifierData': 'GPMOD/GP_LINEART',
     'MaskModifierData': 'MOD/MASK',
     'MeshCacheModifierData': 'MOD/MESH_CACHE',
     'MeshDeformModifierData': 'MOD/MESH_DEFORM',
     'MeshSeqCacheModifierData': 'MOD/MESH_SEQUENCE_CACHE',
     'MeshToVolumeModifierData': 'MOD/MESH_TO_VOLUME',
+    'MirrorGpencilModifierData': 'GPMOD/GP_MIRROR',
     'MirrorModifierData': 'MOD/MIRROR',
+    'MultiplyGpencilModifierData': 'GPMOD/GP_MULTIPLY',
     'MultiresModifierData': 'MOD/MULTIRES',
+    'NoiseGpencilModifierData': 'GPMOD/GP_NOISE',
     'NormalEditModifierData': 'MOD/NORMAL_EDIT',
     'OceanModifierData': 'MOD/OCEAN',
+    'OffsetGpencilModifierData': 'GPMOD/GP_OFFSET',
+    'OpacityGpencilModifierData': 'GPMOD/GP_OPACITY',
+    'OutlineGpencilModifierData': 'GPMOD/GP_OUTLINE',
     'ParticleInstanceModifierData': 'MOD/PARTICLE_INSTANCE',
+    'PixelShaderFxData': 'FX/FX_PIXEL',
     'RemeshModifierData': 'MOD/REMESH',
+    'RimShaderFxData': 'FX/FX_RIM',
     'ScrewModifierData': 'MOD/SCREW',
+    'ShadowShaderFxData': 'FX/FX_SHADOW',
+    'ShrinkwrapGpencilModifierData': 'GPMOD/SHRINKWRAP',
     'ShrinkwrapModifierData': 'MOD/SHRINKWRAP',
     'SimpleDeformModifierData': 'MOD/SIMPLE_DEFORM',
+    'SimplifyGpencilModifierData': 'GPMOD/GP_SIMPLIFY',
     'SkinModifierData': 'MOD/SKIN',
+    'SmoothGpencilModifierData': 'GPMOD/GP_SMOOTH',
     'SmoothModifierData': 'MOD/SMOOTH',
     'SolidifyModifierData': 'MOD/SOLIDIFY',
+    'SubdivGpencilModifierData': 'GPMOD/GP_SUBDIV',
     'SubsurfModifierData': 'MOD/SUBSURF',
     'SurfaceDeformModifierData': 'MOD/SURFACE_DEFORM',
+    'SwirlShaderFxData': 'FX/FX_SWIRL',
+    'TextureGpencilModifierData': 'GPMOD/GP_TEXTURE',
+    'ThickGpencilModifierData': 'GPMOD/GP_THICK',
+    'TimeGpencilModifierData': 'GPMOD/GP_TIME',
+    'TintGpencilModifierData': 'GPMOD/GP_TINT',
     'TriangulateModifierData': 'MOD/TRIANGULATE',
     'UVProjectModifierData': 'MOD/UV_PROJECT',
     'UVWarpModifierData': 'MOD/UV_WARP',
@@ -3018,6 +3085,9 @@ DNA_CLASS_TYPES = {
     'VolumeToMeshModifierData': 'MOD/VOLUME_TO_MESH',
     'WarpModifierData': 'MOD/WARP',
     'WaveModifierData': 'MOD/WAVE',
+    'WaveShaderFxData': 'FX/FX_WAVE',
+    'WeightAngleGpencilModifierData': 'GPMOD/GP_WEIGHT_ANGLE',
+    'WeightProxGpencilModifierData': 'GPMOD/GP_WEIGHT_PROXIMITY',
     'WeightVGEditModifierData': 'MOD/VERTEX_WEIGHT_EDIT',
     'WeightVGMixModifierData': 'MOD/VERTEX_WEIGHT_MIX',
     'WeightVGProximityModifierData': 'MOD/VERTEX_WEIGHT_PROXIMITY',
@@ -3242,7 +3312,18 @@ ShaderNodeValToRGB ShaderNodeValue ShaderNodeVectorCurve
 ShaderNodeVectorDisplacement ShaderNodeVectorMath ShaderNodeVectorRotate
 ShaderNodeVectorTransform ShaderNodeVertexColor ShaderNodeVolumeAbsorption
 ShaderNodeVolumeCoefficients ShaderNodeVolumeInfo ShaderNodeVolumePrincipled
-ShaderNodeVolumeScatter ShaderNodeWavelength ShaderNodeWireframe
+ShaderNodeVolumeScatter ShaderNodeWavelength ShaderNodeWireframe TextureNodeAt
+TextureNodeBricks TextureNodeChecker TextureNodeCombineColor
+TextureNodeCompose TextureNodeCoordinates TextureNodeCurveRGB
+TextureNodeCurveTime TextureNodeDecompose TextureNodeDistance TextureNodeGroup
+TextureNodeHueSaturation TextureNodeImage TextureNodeInvert TextureNodeMath
+TextureNodeMixRGB TextureNodeOutput TextureNodeRGBToBW TextureNodeRotate
+TextureNodeScale TextureNodeSeparateColor TextureNodeTexBlend
+TextureNodeTexClouds TextureNodeTexDistNoise TextureNodeTexMagic
+TextureNodeTexMarble TextureNodeTexMusgrave TextureNodeTexNoise
+TextureNodeTexStucci TextureNodeTexVoronoi TextureNodeTexWood
+TextureNodeTexture TextureNodeTranslate TextureNodeValToNor
+TextureNodeValToRGB TextureNodeViewer
 """.split())
 # Menu inputs of nodes: {node: {input: {stored: entry}}}
 MENU_INPUTS = {
@@ -3442,6 +3523,424 @@ MENU_INPUTS = {
         'Resolution Mode': {0: 'Grid', 1: 'Amount', 2: 'Size'},
     },
 }
+# Settings that are inputs since Blender 5.0:
+# {node: {setting: ((input, how), ...)}}, see _as_input
+SETTING_INPUTS = {
+    'CompositorNodeAlphaOver': {
+        'use_premultiply': (('Straight Alpha', '='),),
+        'premul': (),
+    },
+    'CompositorNodeAntiAliasing': {
+        'threshold': (('Threshold', '='),),
+        'contrast_limit': (('Contrast Limit', 10.0),),
+        'corner_rounding': (('Corner Rounding', '='),),
+    },
+    'CompositorNodeBilateralblur': {
+        'iterations': (('Size', '='),),
+        'sigma_color': (('Threshold', 0.3333),),
+        'sigma_space': (('Size', '+ceil'),),
+    },
+    'CompositorNodeBlur': {
+        'use_variable_size': (),
+        'use_extended_bounds': (('Extend Bounds', '='),),
+        'size_x': (('Size', '.0'),),
+        'size_y': (('Size', '.1'),),
+        'use_relative': (),
+        'aspect_correction': (),
+        'factor': (),
+        'factor_x': (),
+        'factor_y': (),
+        'filter_type': (('Type', {'FLAT': 'Flat', 'TENT': 'Tent', 'QUAD': 'Quadratic', 'CUBIC': 'Cubic', 'GAUSS': 'Gaussian', 'FAST_GAUSS': 'Fast Gaussian', 'CATROM': 'Catrom', 'MITCH': 'Mitch'}),),
+        'use_bokeh': (('Separable', '!'),),
+        'use_gamma_correction': (),
+    },
+    'CompositorNodeBokehBlur': {
+        'use_variable_size': (),
+        'use_extended_bounds': (('Extend Bounds', '='),),
+        'blur_max': (),
+    },
+    'CompositorNodeBokehImage': {
+        'angle': (('Angle', '='),),
+        'flaps': (('Flaps', '='),),
+        'rounding': (('Roundness', '='),),
+        'catadioptric': (('Catadioptric Size', '='),),
+        'shift': (('Color Shift', '='),),
+    },
+    'CompositorNodeBoxMask': {
+        'mask_type': (('Operation', {'ADD': 'Add', 'SUBTRACT': 'Subtract', 'MULTIPLY': 'Multiply', 'NOT': 'Not'}),),
+        'x': (('Position', '.0'),),
+        'y': (('Position', '.1'),),
+        'mask_width': (('Size', '.0'),),
+        'mask_height': (('Size', '.1'),),
+        'rotation': (('Rotation', '='),),
+    },
+    'CompositorNodeBrightContrast': {
+        'use_premultiply': (),
+    },
+    'CompositorNodeChannelMatte': {
+        'color_space': (('Color Space', {'RGB': 'RGB', 'HSV': 'HSV', 'YUV': 'YUV', 'YCC': 'YCbCr'}),),
+        'matte_channel': (('RGB Key Channel', {'R': 'R', 'G': 'G', 'B': 'B'}), ('HSV Key Channel', {'H': 'H', 'S': 'S', 'V': 'V'}), ('YUV Key Channel', {'Y': 'Y', 'G': 'U', 'V': 'V'}), ('YCbCr Key Channel', {'Y': 'Y', 'CB': 'Cb', 'CR': 'Cr'})),
+        'limit_method': (('Limit Method', {'SINGLE': 'Single', 'MAX': 'Max'}),),
+        'limit_channel': (('RGB Limit Channel', {'R': 'R', 'G': 'G', 'B': 'B'}), ('HSV Limit Channel', {'H': 'H', 'S': 'S', 'V': 'V'}), ('YUV Limit Channel', {'Y': 'Y', 'G': 'U', 'V': 'V'}), ('YCbCr Limit Channel', {'Y': 'Y', 'CB': 'Cb', 'CR': 'Cr'})),
+        'limit_max': (('Maximum', '='),),
+        'limit_min': (('Minimum', '='),),
+    },
+    'CompositorNodeChromaMatte': {
+        'tolerance': (('Maximum', '='),),
+        'threshold': (('Minimum', '='),),
+        'lift': (),
+        'gain': (('Falloff', '='),),
+        'shadow_adjust': (),
+    },
+    'CompositorNodeColorBalance': {
+        'correction_method': (('Type', {'LIFT_GAMMA_GAIN': 'Lift/Gamma/Gain', 'OFFSET_POWER_SLOPE': 'Offset/Power/Slope (ASC-CDL)', 'WHITEPOINT': 'White Point'}),),
+        'lift': (('Color Lift', '+'),),
+        'gamma': (('Color Gamma', '+'),),
+        'gain': (('Color Gain', '+'),),
+        'offset': (('Color Offset', '+'),),
+        'power': (('Color Power', '+'),),
+        'slope': (('Color Slope', '+'),),
+        'offset_basis': (('Base Offset', '='),),
+        'input_temperature': (('Input Temperature', '='),),
+        'input_tint': (('Input Tint', '='),),
+        'output_temperature': (('Output Temperature', '='),),
+        'output_tint': (('Output Tint', '='),),
+    },
+    'CompositorNodeColorCorrection': {
+        'red': (('Apply On Red', '='),),
+        'green': (('Apply On Green', '='),),
+        'blue': (('Apply On Blue', '='),),
+        'midtones_start': (('Midtones Start', '='),),
+        'midtones_end': (('Midtones End', '='),),
+        'master_saturation': (('Master Saturation', '='),),
+        'master_contrast': (('Master Contrast', '='),),
+        'master_gamma': (('Master Gamma', '='),),
+        'master_gain': (('Master Gain', '='),),
+        'master_lift': (('Master Offset', '='),),
+        'shadows_saturation': (('Shadows Saturation', '='),),
+        'shadows_contrast': (('Shadows Contrast', '='),),
+        'shadows_gamma': (('Shadows Gamma', '='),),
+        'shadows_gain': (('Shadows Gain', '='),),
+        'shadows_lift': (('Shadows Offset', '='),),
+        'midtones_saturation': (('Midtones Saturation', '='),),
+        'midtones_contrast': (('Midtones Contrast', '='),),
+        'midtones_gamma': (('Midtones Gamma', '='),),
+        'midtones_gain': (('Midtones Gain', '='),),
+        'midtones_lift': (('Midtones Offset', '='),),
+        'highlights_saturation': (('Highlights Saturation', '='),),
+        'highlights_contrast': (('Highlights Contrast', '='),),
+        'highlights_gamma': (('Highlights Gamma', '='),),
+        'highlights_gain': (('Highlights Gain', '='),),
+        'highlights_lift': (('Highlights Offset', '='),),
+    },
+    'CompositorNodeColorMatte': {
+        'color_hue': (('Hue', '='),),
+        'color_saturation': (('Saturation', '='),),
+        'color_value': (('Value', '='),),
+    },
+    'CompositorNodeColorSpill': {
+        'channel': (('Spill Channel', {'R': 'R', 'G': 'G', 'B': 'B'}),),
+        'limit_method': (('Limit Method', {'AVERAGE': 'Average'}),),
+        'limit_channel': (('Limit Channel', {'R': 'R', 'G': 'G', 'B': 'B'}),),
+        'ratio': (('Limit Strength', '='),),
+        'use_unspill': (('Use Spill Strength', '='),),
+        'unspill_red': (('Spill Strength', '.0'),),
+        'unspill_green': (('Spill Strength', '.1'),),
+        'unspill_blue': (('Spill Strength', '.2'),),
+    },
+    'CompositorNodeCornerPin': {
+        'interpolation': (('Interpolation', {'NEAREST': 'Nearest', 'BILINEAR': 'Bilinear', 'BICUBIC': 'Bicubic', 'ANISOTROPIC': 'Anisotropic'}),),
+    },
+    'CompositorNodeCrop': {
+        'use_crop_size': (('Alpha Crop', '!'),),
+        'relative': (),
+        'min_x': (('X', '='), ('Width', '-')),
+        'max_x': (('Width', '='),),
+        'min_y': (('Height', '='),),
+        'max_y': (('Y', '='), ('Height', '-')),
+        'rel_min_x': (),
+        'rel_max_x': (),
+        'rel_min_y': (),
+        'rel_max_y': (),
+    },
+    'CompositorNodeDBlur': {
+        'iterations': (('Samples', '='),),
+        'center_x': (('Center', '.0'),),
+        'center_y': (('Center', '.1'),),
+        'distance': (('Translation Amount', '='),),
+        'angle': (('Translation Direction', '='),),
+        'spin': (('Rotation', '='),),
+        'zoom': (('Scale', '1+'),),
+    },
+    'CompositorNodeDefocus': {
+        'use_gamma_correction': (),
+        'threshold': (),
+        'use_preview': (),
+    },
+    'CompositorNodeDenoise': {
+        'use_hdr': (('HDR', '='),),
+        'prefilter': (('Prefilter', {'NONE': 'None', 'FAST': 'Fast', 'ACCURATE': 'Accurate'}),),
+        'quality': (('Quality', {'FOLLOW_SCENE': 'Follow Scene', 'HIGH': 'High', 'BALANCED': 'Balanced', 'FAST': 'Fast'}),),
+    },
+    'CompositorNodeDespeckle': {
+        'threshold': (('Color Threshold', '='),),
+        'threshold_neighbor': (('Neighbor Threshold', '='),),
+    },
+    'CompositorNodeDiffMatte': {
+        'tolerance': (('Tolerance', '='),),
+        'falloff': (('Falloff', '='),),
+    },
+    'CompositorNodeDilateErode': {
+        'mode': (('Type', {'STEP': 'Steps', 'THRESHOLD': 'Threshold', 'DISTANCE': 'Distance', 'FEATHER': 'Feather'}),),
+        'distance': (('Size', '='),),
+        'edge': (('Falloff Size', '='),),
+        'falloff': (('Falloff', {'SMOOTH': 'Smooth', 'SPHERE': 'Sphere', 'ROOT': 'Root', 'INVERSE_SQUARE': 'Inverse Square', 'SHARP': 'Sharp', 'LINEAR': 'Linear'}),),
+    },
+    'CompositorNodeDistanceMatte': {
+        'channel': (('Color Space', {'RGB': 'RGB', 'YCC': 'YCC'}),),
+        'tolerance': (('Tolerance', '='),),
+        'falloff': (('Falloff', '='),),
+    },
+    'CompositorNodeDoubleEdgeMask': {
+        'inner_mode': (('Only Inside Outer', {'ALL': False, 'ADJACENT_ONLY': True}),),
+        'edge_mode': (('Image Edges', {'BLEED_OUT': False, 'KEEP_IN': True}),),
+    },
+    'CompositorNodeEllipseMask': {
+        'mask_type': (('Operation', {'ADD': 'Add', 'SUBTRACT': 'Subtract', 'MULTIPLY': 'Multiply', 'NOT': 'Not'}),),
+        'x': (('Position', '.0'),),
+        'y': (('Position', '.1'),),
+        'mask_width': (('Size', '.0'),),
+        'mask_height': (('Size', '.1'),),
+        'rotation': (('Rotation', '='),),
+    },
+    'CompositorNodeFilter': {
+        'filter_type': (('Type', {'SOFTEN': 'Soften', 'SHARPEN': 'Box Sharpen', 'SHARPEN_DIAMOND': 'Diamond Sharpen', 'LAPLACE': 'Laplace', 'SOBEL': 'Sobel', 'PREWITT': 'Prewitt', 'KIRSCH': 'Kirsch', 'SHADOW': 'Shadow'}),),
+    },
+    'CompositorNodeFlip': {
+        'axis': (('Flip X', {'Y': False, 'XY': True, 'X': True}), ('Flip Y', {'Y': True, 'XY': True, 'X': False})),
+    },
+    'CompositorNodeGlare': {
+        'glare_type': (('Type', {'BLOOM': 'Bloom', 'GHOSTS': 'Ghosts', 'STREAKS': 'Streaks', 'FOG_GLOW': 'Fog Glow', 'SIMPLE_STAR': 'Simple Star'}),),
+        'quality': (('Quality', {'HIGH': 'High', 'MEDIUM': 'Medium', 'LOW': 'Low'}),),
+        'iterations': (('Iterations', {2: 2, 3: 3, 4: 4, 5: 5}),),
+        'color_modulation': (('Color Modulation', '='),),
+        'mix': (('Strength', '1-'),),
+        'threshold': (('Highlights Threshold', '='), ('Clamp Highlights', 'on')),
+        'streaks': (('Streaks', {1: 1, 2: 2, 3: 3, 4: 4, 5: 5, 6: 6, 7: 7, 8: 8, 9: 9, 10: 10, 11: 11, 12: 12, 13: 13, 14: 14, 15: 15, 16: 16}),),
+        'angle_offset': (('Streaks Angle', '='),),
+        'fade': (('Fade', '='),),
+        'use_rotate_45': (('Diagonal Star', '='),),
+        'size': (('Size', {1: 0.00390625, 2: 0.0078125, 3: 0.015625, 4: 0.03125, 5: 0.0625, 6: 0.125, 7: 0.25, 8: 0.5, 9: 1.0}),),
+    },
+    'CompositorNodeIDMask': {
+        'index': (('Index', '='),),
+        'use_antialiasing': (('Anti-Alias', '='),),
+    },
+    'CompositorNodeImage': {
+        'use_straight_alpha_output': (),
+    },
+    'CompositorNodeInpaint': {
+        'distance': (('Size', '='),),
+    },
+    'CompositorNodeInvert': {
+        'invert_rgb': (('Invert Color', '='),),
+        'invert_alpha': (('Invert Alpha', '='),),
+    },
+    'CompositorNodeKeying': {
+        'screen_balance': (('Key Balance', '='),),
+        'despill_factor': (('Despill Strength', '='),),
+        'despill_balance': (('Despill Balance', '='),),
+        'clip_black': (('Black Level', '='),),
+        'clip_white': (('White Level', '='),),
+        'blur_pre': (('Preprocess Blur Size', '='),),
+        'blur_post': (('Postprocess Blur Size', '='),),
+        'dilate_distance': (('Postprocess Dilate Size', '='),),
+        'edge_kernel_radius': (('Edge Search Size', '='),),
+        'edge_kernel_tolerance': (('Edge Tolerance', '='),),
+        'feather_falloff': (('Feather Falloff', {'SMOOTH': 'Smooth', 'SPHERE': 'Sphere', 'ROOT': 'Root', 'INVERSE_SQUARE': 'Inverse Square', 'SHARP': 'Sharp', 'LINEAR': 'Linear'}),),
+        'feather_distance': (('Postprocess Feather Size', '='),),
+    },
+    'CompositorNodeKeyingScreen': {
+        'smoothness': (('Smoothness', '='),),
+    },
+    'CompositorNodeKuwahara': {
+        'variation': (('Type', {'CLASSIC': 'Classic', 'ANISOTROPIC': 'Anisotropic'}),),
+        'use_high_precision': (('High Precision', '='),),
+        'uniformity': (('Uniformity', '='),),
+        'sharpness': (('Sharpness', '='),),
+        'eccentricity': (('Eccentricity', '='),),
+    },
+    'CompositorNodeLensdist': {
+        'distortion_type': (('Type', {'RADIAL': 'Radial', 'HORIZONTAL': 'Horizontal'}),),
+        'use_projector': (('Type', {True: 'Horizontal', False: 'Radial'}),),
+        'use_jitter': (('Jitter', '='),),
+        'use_fit': (('Fit', '='),),
+    },
+    'CompositorNodeLevels': {
+        'channel': (('Channel', {'COMBINED_RGB': 'Combined', 'RED': 'Red', 'GREEN': 'Green', 'BLUE': 'Blue', 'LUMINANCE': 'Luminance'}),),
+    },
+    'CompositorNodeLumaMatte': {
+        'limit_max': (('Maximum', '='),),
+        'limit_min': (('Minimum', '='),),
+    },
+    'CompositorNodeMapUV': {
+        'alpha': (),
+        'filter_type': (('Interpolation', {'NEAREST': 'Nearest', 'ANISOTROPIC': 'Anisotropic'}),),
+    },
+    'CompositorNodeMask': {
+        'use_feather': (('Feather', '='),),
+        'use_motion_blur': (('Motion Blur', '='),),
+        'motion_blur_samples': (('Motion Blur Samples', '='),),
+        'motion_blur_shutter': (('Motion Blur Shutter', '='),),
+        'size_source': (('Size Source', {'SCENE': 'Scene Size', 'FIXED': 'Fixed', 'FIXED_SCENE': 'Fixed/Scene'}),),
+        'size_x': (('Size X', '='),),
+        'size_y': (('Size Y', '='),),
+    },
+    'CompositorNodeMovieDistortion': {
+        'distortion_type': (('Type', {'UNDISTORT': 'Undistort', 'DISTORT': 'Distort'}),),
+    },
+    'CompositorNodeOutputFile': {
+        'active_input_index': (),
+    },
+    'CompositorNodePixelate': {
+        'pixel_size': (('Size', '='),),
+    },
+    'CompositorNodePlaneTrackDeform': {
+        'use_motion_blur': (('Motion Blur', '='),),
+        'motion_blur_samples': (('Motion Blur Samples', '='),),
+        'motion_blur_shutter': (('Motion Blur Shutter', '='),),
+    },
+    'CompositorNodePremulKey': {
+        'mapping': (('Type', {'STRAIGHT_TO_PREMUL': 'To Premultiplied', 'PREMUL_TO_STRAIGHT': 'To Straight'}),),
+    },
+    'CompositorNodeRotate': {
+        'filter_type': (('Interpolation', {'NEAREST': 'Nearest', 'BILINEAR': 'Bilinear', 'BICUBIC': 'Bicubic'}),),
+    },
+    'CompositorNodeScale': {
+        'space': (('Type', {'RELATIVE': 'Relative', 'ABSOLUTE': 'Absolute', 'SCENE_SIZE': 'Scene Size', 'RENDER_SIZE': 'Render Size'}),),
+        'frame_method': (('Frame Type', {'STRETCH': 'Stretch', 'FIT': 'Fit', 'CROP': 'Crop'}),),
+        'offset_x': (),
+        'offset_y': (),
+        'interpolation': (('Interpolation', {'NEAREST': 'Nearest', 'BILINEAR': 'Bilinear', 'BICUBIC': 'Bicubic'}),),
+    },
+    'CompositorNodeSetAlpha': {
+        'mode': (('Type', {'APPLY': 'Apply Mask', 'REPLACE_ALPHA': 'Replace Alpha'}),),
+    },
+    'CompositorNodeSplit': {
+        'axis': (('Rotation', {'X': -1.5707963, 'Y': 0.0}),),
+        'factor': (('Position', 0.01),),
+    },
+    'CompositorNodeStabilize': {
+        'filter_type': (('Interpolation', {'NEAREST': 'Nearest', 'BILINEAR': 'Bilinear', 'BICUBIC': 'Bicubic'}),),
+        'invert': (('Invert', '='),),
+    },
+    'CompositorNodeSwitch': {
+        'check': (('Switch', '='),),
+    },
+    'CompositorNodeTime': {
+        'frame_start': (('Start Frame', '='),),
+        'frame_end': (('End Frame', '='),),
+    },
+    'CompositorNodeTonemap': {
+        'tonemap_type': (('Type', {'RD_PHOTORECEPTOR': 'R/D Photoreceptor', 'RH_SIMPLE': 'Rh Simple'}),),
+        'key': (('Key', '='),),
+        'offset': (('Balance', '='),),
+        'gamma': (('Gamma', '='),),
+        'intensity': (('Intensity', '='),),
+        'contrast': (('Contrast', '='),),
+        'adaptation': (('Light Adaptation', '='),),
+        'correction': (('Chromatic Adaptation', '='),),
+    },
+    'CompositorNodeTrackPos': {
+        'position': (('Mode', {'ABSOLUTE': 'Absolute', 'RELATIVE_START': 'Relative Start', 'RELATIVE_FRAME': 'Relative Frame', 'ABSOLUTE_FRAME': 'Absolute Frame'}),),
+        'frame_relative': (),
+    },
+    'CompositorNodeTransform': {
+        'filter_type': (('Interpolation', {'NEAREST': 'Nearest', 'BILINEAR': 'Bilinear', 'BICUBIC': 'Bicubic'}),),
+    },
+    'CompositorNodeTranslate': {
+        'interpolation': (('Interpolation', {'NEAREST': 'Nearest', 'BILINEAR': 'Bilinear', 'BICUBIC': 'Bicubic'}),),
+        'use_relative': (),
+        'wrap_axis': (('Extension X', {'NONE': 'Clip', 'BOTH': 'Repeat', 'XAXIS': 'Repeat', 'YAXIS': 'Clip'}), ('Extension Y', {'NONE': 'Clip', 'BOTH': 'Repeat', 'XAXIS': 'Clip', 'YAXIS': 'Repeat'})),
+    },
+    'CompositorNodeVecBlur': {
+        'samples': (('Samples', '='),),
+        'speed_min': (),
+        'speed_max': (),
+        'factor': (('Shutter', 2.0),),
+        'use_curved': (),
+    },
+    'CompositorNodeViewer': {
+        'use_alpha': (),
+    },
+    'CompositorNodeZcombine': {
+        'use_alpha': (('Use Alpha', '='),),
+        'use_antialias_z': (('Anti-Alias', '='),),
+    },
+    'FunctionNodeMatchString': {
+        'operation': (('Operation', {'STARTS_WITH': 'Starts With', 'ENDS_WITH': 'Ends With', 'CONTAINS': 'Contains'}),),
+    },
+    'GeometryNodeDistributePointsInVolume': {
+        'mode': (('Mode', {'DENSITY_RANDOM': 'Random', 'DENSITY_GRID': 'Grid'}),),
+    },
+    'GeometryNodeFillCurve': {
+        'mode': (('Mode', {'TRIANGLES': 'Triangles', 'NGONS': 'N-gons'}),),
+    },
+    'GeometryNodeFilletCurve': {
+        'mode': (('Mode', {'BEZIER': 'Bézier', 'POLY': 'Poly'}),),
+    },
+    'GeometryNodeMergeByDistance': {
+        'mode': (('Mode', {'ALL': 'All', 'CONNECTED': 'Connected'}),),
+    },
+    'GeometryNodeMeshToVolume': {
+        'resolution_mode': (('Resolution Mode', {'VOXEL_AMOUNT': 'Amount', 'VOXEL_SIZE': 'Size'}),),
+    },
+    'GeometryNodePointsToVolume': {
+        'resolution_mode': (('Resolution Mode', {'VOXEL_AMOUNT': 'Amount', 'VOXEL_SIZE': 'Size'}),),
+    },
+    'GeometryNodeRaycast': {
+        'mapping': (('Interpolation', {'INTERPOLATED': 'Interpolated', 'NEAREST': 'Nearest'}),),
+    },
+    'GeometryNodeRemoveAttribute': {
+        'pattern_mode': (('Pattern Mode', {'EXACT': 'Exact', 'WILDCARD': 'Wildcard'}),),
+    },
+    'GeometryNodeResampleCurve': {
+        'mode': (('Mode', {'EVALUATED': 'Evaluated', 'COUNT': 'Count', 'LENGTH': 'Length'}),),
+    },
+    'GeometryNodeSampleGrid': {
+        'interpolation_mode': (('Interpolation', {'NEAREST': 'Nearest Neighbor', 'TRILINEAR': 'Trilinear', 'TRIQUADRATIC': 'Triquadratic'}),),
+    },
+    'GeometryNodeScaleElements': {
+        'scale_mode': (('Scale Mode', {'UNIFORM': 'Uniform', 'SINGLE_AXIS': 'Single Axis'}),),
+    },
+    'GeometryNodeSetCurveNormal': {
+        'mode': (('Mode', {'MINIMUM_TWIST': 'Minimum Twist', 'Z_UP': 'Z Up', 'FREE': 'Free'}),),
+    },
+    'GeometryNodeSubdivisionSurface': {
+        'uv_smooth': (('UV Smooth', {'NONE': 'None', 'PRESERVE_CORNERS': 'Keep Corners', 'PRESERVE_CORNERS_AND_JUNCTIONS': 'Keep Corners, Junctions', 'PRESERVE_CORNERS_JUNCTIONS_AND_CONCAVE': 'Keep Corners, Junctions, Concave', 'PRESERVE_BOUNDARIES': 'Keep Boundaries', 'SMOOTH_ALL': 'All'}),),
+        'boundary_smooth': (('Boundary Smooth', {'PRESERVE_CORNERS': 'Keep Corners', 'ALL': 'All'}),),
+    },
+    'GeometryNodeTransform': {
+        'mode': (('Mode', {'COMPONENTS': 'Components', 'MATRIX': 'Matrix'}),),
+    },
+    'GeometryNodeTriangulate': {
+        'quad_method': (('Quad Method', {'BEAUTY': 'Beauty', 'FIXED': 'Fixed', 'FIXED_ALTERNATE': 'Fixed Alternate', 'SHORTEST_DIAGONAL': 'Shortest Diagonal', 'LONGEST_DIAGONAL': 'Longest Diagonal'}),),
+        'ngon_method': (('N-gon Method', {'BEAUTY': 'Beauty', 'CLIP': 'Clip'}),),
+    },
+    'GeometryNodeUVUnwrap': {
+        'method': (('Method', {'ANGLE_BASED': 'Angle Based', 'CONFORMAL': 'Conformal'}),),
+    },
+    'GeometryNodeVolumeToMesh': {
+        'resolution_mode': (('Resolution Mode', {'GRID': 'Grid', 'VOXEL_AMOUNT': 'Amount', 'VOXEL_SIZE': 'Size'}),),
+    },
+    'ShaderNodeTexSky': {
+        'dust_density': (),
+    },
+    'TextureNodeCurveTime': {
+        'frame_start': (),
+        'frame_end': (),
+    },
+}
 FIELD_MAPS = {
     'ARMATURE': (
         ('pose_position', 'flag', 'e', (1, {0: 'POSE', 1: 'REST'}), 'POSE'),
@@ -3551,6 +4050,14 @@ FIELD_MAPS = {
         ('dof.aperture_blades', 'dof.aperture_blades', 'v', None, 0),
         ('dof.aperture_rotation', 'dof.aperture_rotation', 'v', None, 0.0),
         ('dof.aperture_ratio', 'dof.aperture_ratio', 'v', None, 1.0),
+        ('stereo.convergence_mode', 'stereo.convergence_mode', 'e', (0, {0: 'OFFAXIS', 1: 'PARALLEL', 2: 'TOE'}), 'OFFAXIS'),
+        ('stereo.pivot', 'stereo.pivot', 'e', (0, {0: 'LEFT', 1: 'RIGHT', 2: 'CENTER'}), 'LEFT'),
+        ('stereo.interocular_distance', 'stereo.interocular_distance', 'v', None, 0.065),
+        ('stereo.convergence_distance', 'stereo.convergence_distance', 'v', None, 1.95),
+        ('stereo.use_spherical_stereo', 'stereo.flag', 'b', (1, False), False),
+        ('stereo.use_pole_merge', 'stereo.flag', 'b', (2, False), False),
+        ('stereo.pole_merge_angle_from', 'stereo.pole_merge_angle_from', 'v', None, 1.047198),
+        ('stereo.pole_merge_angle_to', 'stereo.pole_merge_angle_to', 'v', None, 1.308997),
         ('lens_unit', 'flag', 'e', (32, {0: 'MILLIMETERS', 32: 'FOV'}), 'MILLIMETERS'),
     ),
     'COLLECTION': (
@@ -3832,7 +4339,7 @@ FIELD_MAPS = {
         ('wrap_mode', 'data.shrinkMode', 'e', (0, {0: 'ON_SURFACE', 1: 'INSIDE', 2: 'OUTSIDE', 3: 'OUTSIDE_SURFACE', 4: 'ABOVE_SURFACE'}), 'ON_SURFACE'),
         ('distance', 'data.dist', 'v', None, 0.0),
         ('project_axis', 'data.projAxis', 'e', (0, {0: 'POS_X', 1: 'POS_Y', 2: 'POS_Z', 3: 'NEG_X', 4: 'NEG_Y', 5: 'NEG_Z'}), 'POS_Z'),
-        ('project_axis_space', 'data.projAxisSpace', 'e', (0, {0: 'WORLD', 1: 'LOCAL', 5: 'CUSTOM'}), 'LOCAL'),
+        ('project_axis_space', 'data.projAxisSpace', 'e', (0, {0: 'WORLD', 1: 'LOCAL', 2: 'POSE', 3: 'LOCAL_WITH_PARENT', 4: 'LOCAL_OWNER_ORIENT', 5: 'CUSTOM'}), 'LOCAL'),
         ('project_limit', 'data.projLimit', 'v', None, 0.0),
         ('use_project_opposite', 'data.flag', 'b', (1, False), False),
         ('cull_face', 'data.flag', 'e', (24, {0: 'OFF', 8: 'FRONT', 16: 'BACK'}), 'OFF'),
@@ -4193,7 +4700,7 @@ FIELD_MAPS = {
         ('effector_settings.surface_distance', 'effector.surface_distance', 'v', None, 0.0),
         ('effector_settings.use_plane_init', 'effector.flags', 'b', (4, False), False),
         ('effector_settings.velocity_factor', 'effector.vel_multi', 'v', None, 1.0),
-        ('effector_settings.guide_mode', 'effector.flags', 'e', (8, {0: 'OVERRIDE', 8: 'MAXIMUM'}), 'OVERRIDE'),
+        ('effector_settings.guide_mode', 'effector.guiding_mode', 'e', (0, {0: 'MAXIMUM', 1: 'MINIMUM', 2: 'OVERRIDE', 3: 'AVERAGED'}), 'OVERRIDE'),
         ('effector_settings.use_effector', 'effector.flags', 'b', (2, False), True),
         ('effector_settings.subframes', 'effector.subframes', 'v', None, 0),
     ),
@@ -4289,6 +4796,649 @@ FIELD_MAPS = {
         ('use_frame_start', 'data.flag', 'b', (1, False), False),
         ('use_frame_end', 'data.flag', 'b', (2, False), False),
     ),
+    'FX/*': (
+        ('show_viewport', 'shaderfx.mode', 'b', (1, False), True),
+        ('show_render', 'shaderfx.mode', 'b', (2, False), True),
+        ('show_in_editmode', 'shaderfx.mode', 'b', (4, False), False),
+    ),
+    'FX/FX_BLUR': (
+        ('size', 'radius', 'v', None, (50.0, 50.0)),
+        ('samples', 'samples', 'v', None, 8),
+        ('rotation', 'rotation', 'v', None, 0.0),
+        ('use_dof_mode', 'flag', 'b', (1, False), False),
+    ),
+    'FX/FX_COLORIZE': (
+        ('factor', 'factor', 'v', None, 0.5),
+        ('low_color', 'low_color', 'v', None, (0.0, 0.0, 0.0, 1.0)),
+        ('high_color', 'high_color', 'v', None, (1.0, 1.0, 1.0, 1.0)),
+        ('mode', 'mode', 'e', (0, {0: 'GRAYSCALE', 1: 'SEPIA', 2: 'DUOTONE', 3: 'CUSTOM', 4: 'TRANSPARENT'}), 'GRAYSCALE'),
+    ),
+    'FX/FX_FLIP': (
+        ('use_flip_x', 'flag', 'b', (1, False), True),
+        ('use_flip_y', 'flag', 'b', (2, False), False),
+    ),
+    'FX/FX_GLOW': (
+        ('opacity', 'glow_color.3', 'v', None, 1.0),
+        ('select_color', 'select_color', 'v', None, (0.0, 0.0, 0.0)),
+        ('mode', 'mode', 'e', (0, {0: 'LUMINANCE', 1: 'COLOR'}), 'LUMINANCE'),
+        ('threshold', 'threshold', 'v', None, 0.1),
+        ('size', 'blur', 'v', None, (50.0, 50.0)),
+        ('samples', 'samples', 'v', None, 8),
+        ('use_glow_under', 'flag', 'b', (1, False), False),
+        ('rotation', 'rotation', 'v', None, 0.0),
+        ('blend_mode', 'blend_mode', 'e', (0, {0: 'REGULAR', 2: 'ADD', 3: 'SUBTRACT', 4: 'MULTIPLY', 5: 'DIVIDE'}), 'REGULAR'),
+        ('glow_color', 'glow_color.0+glow_color.1+glow_color.2', 'v', None, (0.75, 1.0, 1.0)),
+    ),
+    'FX/FX_PIXEL': (
+        ('use_antialiasing', 'flag', 'b', (1, True), True),
+        ('size', 'size.0+size.1', 'v', None, (5, 5)),
+    ),
+    'FX/FX_RIM': (
+        ('offset', 'offset', 'v', None, (50, -100)),
+        ('rim_color', 'rim_rgb', 'v', None, (1.0, 1.0, 0.5)),
+        ('mask_color', 'mask_rgb', 'v', None, (0.0, 0.0, 0.0)),
+        ('mode', 'mode', 'e', (0, {0: 'NORMAL', 1: 'OVERLAY', 2: 'ADD', 3: 'SUBTRACT', 4: 'MULTIPLY', 5: 'DIVIDE'}), 'OVERLAY'),
+        ('blur', 'blur', 'v', None, (0, 0)),
+        ('samples', 'samples', 'v', None, 2),
+    ),
+    'FX/FX_SHADOW': (
+        ('object', 'object', 'r', None, None),
+        ('offset', 'offset', 'v', None, (15, 20)),
+        ('scale', 'scale', 'v', None, (1.0, 1.0)),
+        ('shadow_color', 'shadow_rgba', 'v', None, (0.0, 0.0, 0.0, 0.8)),
+        ('orientation', 'orientation', 'e', (0, {0: 'HORIZONTAL', 1: 'VERTICAL'}), 'VERTICAL'),
+        ('amplitude', 'amplitude', 'v', None, 10.0),
+        ('period', 'period', 'v', None, 20.0),
+        ('phase', 'phase', 'v', None, 0.0),
+        ('rotation', 'rotation', 'v', None, 0.0),
+        ('blur', 'blur', 'v', None, (5, 5)),
+        ('samples', 'samples', 'v', None, 2),
+        ('use_object', 'flag', 'b', (1, False), False),
+        ('use_wave', 'flag', 'b', (2, False), False),
+    ),
+    'FX/FX_SWIRL': (
+        ('radius', 'radius', 'v', None, 100),
+        ('angle', 'angle', 'v', None, 1.570796),
+        ('use_transparent', 'flag', 'b', (1, False), False),
+        ('object', 'object', 'r', None, None),
+    ),
+    'FX/FX_WAVE': (
+        ('orientation', 'orientation', 'e', (0, {0: 'HORIZONTAL', 1: 'VERTICAL'}), 'VERTICAL'),
+        ('amplitude', 'amplitude', 'v', None, 10.0),
+        ('period', 'period', 'v', None, 20.0),
+        ('phase', 'phase', 'v', None, 0.0),
+    ),
+    'GPDATA': (
+        ('use_autolock_layers', 'flag', 'b', (2, False), False),
+        ('stroke_depth_order', 'flag', 'e', (4, {0: '2D', 4: '3D'}), '2D'),
+        ('ghost_before_range', 'onion_skinning_settings.num_frames_before', 'v', None, 1),
+        ('ghost_after_range', 'onion_skinning_settings.num_frames_after', 'v', None, 1),
+        ('use_ghost_custom_colors', 'onion_skinning_settings.flag', 'b', (1, False), True),
+        ('before_color', 'onion_skinning_settings.color_before', 'v', None, (0.145098, 0.419608, 0.137255)),
+        ('after_color', 'onion_skinning_settings.color_after', 'v', None, (0.12549, 0.082353, 0.529412)),
+        ('onion_mode', 'onion_skinning_settings.mode', 'e', (0, {0: 'ABSOLUTE', 1: 'RELATIVE', 2: 'SELECTED'}), 'RELATIVE'),
+        ('onion_keyframe_type', 'onion_skinning_settings.filter', 'e', (0, {1: 'KEYFRAME', 2: 'EXTREME', 4: 'BREAKDOWN', 5: 'GENERATED', 8: 'JITTER', 16: 'MOVING_HOLD', 31: 'ALL'}), 'ALL'),
+        ('use_onion_fade', 'onion_skinning_settings.flag', 'b', (2, False), True),
+        ('use_onion_loop', 'onion_skinning_settings.flag', 'b', (4, False), False),
+        ('onion_factor', 'onion_skinning_settings.opacity', 'v', None, 0.5),
+    ),
+    'GPDATA2': (
+        ('stroke_depth_order', 'draw_mode', 'e', (0, {0: '2D', 1: '3D'}), '2D'),
+        ('use_stroke_edit_mode', 'flag', 'b', (256, False), False),
+        ('use_onion_skinning', 'flag', 'b', (512, False), True),
+        ('stroke_thickness_space', 'flag', 'e', (32768, {0: 'WORLDSPACE', 32768: 'SCREENSPACE'}), 'WORLDSPACE'),
+        ('pixel_factor', 'pixfactor', 'v', None, 1.0),
+        ('edit_curve_resolution', 'curve_edit_resolution', 'v', None, 32),
+        ('use_adaptive_curve_resolution', 'flag', 'b', (4194304, False), True),
+        ('curve_edit_threshold', 'curve_edit_threshold', 'v', None, 0.1),
+        ('curve_edit_corner_angle', 'curve_edit_corner_angle', 'v', None, 1.570796),
+        ('use_multiedit', 'flag', 'b', (65536, False), False),
+        ('use_curve_edit', 'flag', 'b', (2097152, False), False),
+        ('use_autolock_layers', 'flag', 'b', (1048576, False), False),
+        ('edit_line_color', 'line_color', 'v', None, (0.6, 0.6, 0.6, 0.5)),
+        ('ghost_before_range', 'gstep', 'v', None, 1),
+        ('ghost_after_range', 'gstep_next', 'v', None, 1),
+        ('use_ghost_custom_colors', 'onion_flag', 'b', (3, False), True),
+        ('before_color', 'gcolor_prev', 'v', None, (0.145098, 0.419608, 0.137255)),
+        ('after_color', 'gcolor_next', 'v', None, (0.12549, 0.082353, 0.529412)),
+        ('use_ghosts_always', 'onion_flag', 'b', (4, False), False),
+        ('onion_mode', 'onion_mode', 'e', (0, {0: 'ABSOLUTE', 1: 'RELATIVE', 2: 'SELECTED'}), 'RELATIVE'),
+        ('onion_keyframe_type', 'onion_keytype', 'e', (0, {-1: 'ALL', 0: 'KEYFRAME', 1: 'EXTREME', 2: 'BREAKDOWN', 3: 'JITTER', 4: 'MOVING_HOLD', 5: 'GENERATED'}), 'ALL'),
+        ('use_onion_fade', 'onion_flag', 'b', (8, False), True),
+        ('use_onion_loop', 'onion_flag', 'b', (16, False), False),
+        ('onion_factor', 'onion_factor', 'v', None, 0.5),
+        ('zdepth_offset', 'zdepth_offset', 'v', None, 0.15),
+    ),
+    'GPGROUP': (
+        ('hide', 'base.flag', 'b', (1, False), False),
+        ('lock', 'base.flag', 'b', (2, False), False),
+        ('use_onion_skinning', 'base.flag', 'b', (32, True), True),
+        ('use_masks', 'base.flag', 'b', (128, True), True),
+        ('channel_color', 'base.color', 'v', None, (0.0, 0.0, 0.0)),
+        ('is_expanded', 'base.flag', 'b', (64, False), False),
+        ('color_tag', 'color_tag', 'e', (0, {-1: 'NONE', 0: 'COLOR1', 1: 'COLOR2', 2: 'COLOR3', 3: 'COLOR4', 4: 'COLOR5', 5: 'COLOR6', 6: 'COLOR7', 7: 'COLOR8'}), 'NONE'),
+    ),
+    'GPLAYER': (
+        ('hide', 'base.flag', 'b', (1, False), False),
+        ('lock', 'base.flag', 'b', (2, False), False),
+        ('use_onion_skinning', 'base.flag', 'b', (32, True), True),
+        ('use_masks', 'base.flag', 'b', (128, True), False),
+        ('channel_color', 'base.color', 'v', None, (0.0, 0.0, 0.0)),
+        ('lock_frame', 'base.flag', 'b', (8, False), False),
+        ('opacity', 'opacity', 'v', None, 1.0),
+        ('use_lights', 'base.flag', 'b', (16, False), True),
+        ('parent', 'parent', 'r', None, None),
+        ('parent_bone', 'parsubstr', 's', None, ''),
+        ('translation', 'translation', 'v', None, (0.0, 0.0, 0.0)),
+        ('rotation', 'rotation', 'v', None, (0.0, 0.0, 0.0)),
+        ('scale', 'scale', 'v', None, (1.0, 1.0, 1.0)),
+        ('viewlayer_render', 'viewlayername', 's', None, ''),
+        ('use_viewlayer_masks', 'base.flag', 'b', (256, True), True),
+        ('blend_mode', 'blend_mode', 'e', (0, {0: 'REGULAR', 1: 'HARDLIGHT', 2: 'ADD', 3: 'SUBTRACT', 4: 'MULTIPLY', 5: 'DIVIDE'}), 'REGULAR'),
+        ('ignore_locked_materials', 'base.flag', 'b', (512, False), False),
+    ),
+    'GPLAYER2': (
+        ('opacity', 'opacity', 'v', None, 1.0),
+        ('annotation_opacity', 'opacity', 'v', None, 1.0),
+        ('thickness', 'thickness', 'v', None, 0),
+        ('tint_factor', 'tintcolor.3', 'v', None, 0.0),
+        ('vertex_paint_opacity', 'vertex_paint_opacity', 'v', None, 1.0),
+        ('line_change', 'line_change', 'v', None, 0),
+        ('use_onion_skinning', 'onion_flag', 'b', (1, False), True),
+        ('use_annotation_onion_skinning', 'onion_flag', 'b', (1, False), True),
+        ('annotation_onion_before_range', 'gstep', 'v', None, 0),
+        ('annotation_onion_after_range', 'gstep_next', 'v', None, 0),
+        ('annotation_onion_before_color', 'gcolor_prev', 'v', None, (0.0, 0.0, 0.0)),
+        ('annotation_onion_after_color', 'gcolor_next', 'v', None, (0.0, 0.0, 0.0)),
+        ('pass_index', 'pass_index', 'v', None, 0),
+        ('viewlayer_render', 'viewlayername', 's', None, ''),
+        ('use_viewlayer_masks', 'flag', 'b', (-32768, True), True),
+        ('blend_mode', 'blend_mode', 'e', (0, {0: 'REGULAR', 1: 'HARDLIGHT', 2: 'ADD', 3: 'SUBTRACT', 4: 'MULTIPLY', 5: 'DIVIDE'}), 'REGULAR'),
+        ('location', 'location', 'v', None, (0.0, 0.0, 0.0)),
+        ('rotation', 'rotation', 'v', None, (0.0, 0.0, 0.0)),
+        ('scale', 'scale', 'v', None, (1.0, 1.0, 1.0)),
+        ('hide', 'flag', 'b', (1, False), False),
+        ('annotation_hide', 'flag', 'b', (1, False), False),
+        ('lock', 'flag', 'b', (2, False), False),
+        ('lock_frame', 'flag', 'b', (64, False), False),
+        ('lock_material', 'flag', 'b', (4096, True), True),
+        ('use_mask_layer', 'flag', 'b', (8192, False), False),
+        ('use_lights', 'flag', 'b', (2048, False), True),
+        ('use_solo_mode', 'flag', 'b', (16, False), False),
+        ('show_points', 'flag', 'b', (8, False), False),
+        ('show_in_front', 'flag', 'b', (128, True), True),
+        ('parent', 'parent', 'r', None, None),
+        ('tint_color', 'tintcolor.0+tintcolor.1+tintcolor.2', 'v', None, (0.0, 0.0, 0.0)),
+        ('channel_color', 'color.0+color.1+color.2', 'v', None, None),
+    ),
+    'GPMOD/*': (
+        ('show_viewport', 'modifier.mode', 'b', (1, False), True),
+        ('show_render', 'modifier.mode', 'b', (2, False), True),
+        ('show_in_editmode', 'modifier.mode', 'b', (4, False), True),
+        ('layer', 'layername', 's', None, ''),
+        ('invert_layers', 'flag', 'b', (1, False), False),
+        ('pass_index', 'pass_index', 'v', None, 0),
+        ('layer_pass', 'layer_pass', 'v', None, 0),
+    ),
+    'GPMOD/GP_ARMATURE': (
+        ('object', 'object', 'r', None, None),
+        ('use_bone_envelopes', 'deformflag', 'b', (2, False), False),
+        ('use_vertex_groups', 'deformflag', 'b', (1, False), True),
+        ('use_deform_preserve_volume', 'deformflag', 'b', (4, False), False),
+        ('vertex_group', 'vgname', 's', None, ''),
+        ('invert_vertex_group', 'deformflag', 'b', (16, False), False),
+    ),
+    'GPMOD/GP_ARRAY': (
+        ('count', 'count', 'v', None, 2),
+        ('offset_object', 'object', 'r', None, None),
+        ('constant_offset', 'offset', 'v', None, (0.0, 0.0, 0.0)),
+        ('relative_offset', 'shift', 'v', None, (1.0, 0.0, 0.0)),
+        ('random_offset', 'rnd_offset', 'v', None, (0.0, 0.0, 0.0)),
+        ('random_rotation', 'rnd_rot', 'v', None, (0.0, 0.0, 0.0)),
+        ('random_scale', 'rnd_scale', 'v', None, (0.0, 0.0, 0.0)),
+        ('seed', 'seed', 'v', None, 1),
+        ('replace_material', 'mat_rpl', 'v', None, 0),
+        ('invert_layers', 'flag', 'b', (4, False), False),
+        ('invert_materials', 'flag', 'b', (64, False), False),
+        ('invert_material_pass', 'flag', 'b', (8, False), False),
+        ('invert_layer_pass', 'flag', 'b', (32, False), False),
+        ('use_constant_offset', 'flag', 'b', (128, False), False),
+        ('use_object_offset', 'flag', 'b', (512, False), False),
+        ('use_relative_offset', 'flag', 'b', (256, False), True),
+        ('use_uniform_random_scale', 'flag', 'b', (1024, False), False),
+    ),
+    'GPMOD/GP_BUILD': (
+        ('show_in_editmode', 'modifier.mode', 'b', (4, False), False),
+        ('mode', 'mode', 'e', (0, {0: 'SEQUENTIAL', 1: 'CONCURRENT', 2: 'ADDITIVE'}), 'SEQUENTIAL'),
+        ('transition', 'transition', 'e', (0, {0: 'GROW', 1: 'SHRINK', 2: 'FADE'}), 'GROW'),
+        ('start_delay', 'start_delay', 'v', None, 0.0),
+        ('length', 'length', 'v', None, 100.0),
+        ('concurrent_time_alignment', 'time_alignment', 'e', (0, {0: 'START', 1: 'END'}), 'START'),
+        ('time_mode', 'time_mode', 'e', (3, {0: 'FRAMES', 1: 'PERCENTAGE', 2: 'DRAWSPEED'}), 'FRAMES'),
+        ('speed_factor', 'speed_fac', 'v', None, 1.2),
+        ('speed_maxgap', 'speed_maxgap', 'v', None, 0.5),
+        ('use_restrict_frame_range', 'flag', 'b', (4, False), False),
+        ('use_percentage', 'time_mode', 'b', (1, False), False),
+        ('percentage_factor', 'percentage_fac', 'v', None, 0.0),
+        ('frame_start', 'start_frame', 'v', None, 1.0),
+        ('frame_end', 'end_frame', 'v', None, 125.0),
+        ('use_fading', 'flag', 'b', (16, False), False),
+        ('fade_factor', 'fade_fac', 'v', None, 0.0),
+        ('target_vertex_group', 'target_vgname', 's', None, ''),
+        ('fade_opacity_strength', 'fade_opacity_strength', 'v', None, 0.0),
+        ('fade_thickness_strength', 'fade_thickness_strength', 'v', None, 0.0),
+        ('object', 'object', 'r', None, None),
+        ('invert_layer_pass', 'flag', 'b', (8, False), False),
+    ),
+    'GPMOD/GP_COLOR': (
+        ('modify_color', 'modify_color', 'e', (0, {0: 'BOTH', 1: 'STROKE', 2: 'FILL'}), 'BOTH'),
+        ('hue', 'hsv.0', 'v', None, 0.5),
+        ('saturation', 'hsv.1', 'v', None, 1.0),
+        ('value', 'hsv.2', 'v', None, 1.0),
+        ('invert_layers', 'flag', 'b', (2, False), False),
+        ('invert_materials', 'flag', 'b', (16, False), False),
+        ('invert_material_pass', 'flag', 'b', (4, False), False),
+        ('invert_layer_pass', 'flag', 'b', (8, False), False),
+        ('use_custom_curve', 'flag', 'b', (32, False), False),
+    ),
+    'GPMOD/GP_DASH': (
+        ('dash_offset', 'dash_offset', 'v', None, 0),
+        ('material', 'material', 'r', None, None),
+        ('invert_materials', 'flag', 'b', (8, False), False),
+        ('invert_material_pass', 'flag', 'b', (2, False), False),
+        ('invert_layer_pass', 'flag', 'b', (4, False), False),
+    ),
+    'GPMOD/GP_ENVELOPE': (
+        ('vertex_group', 'vgname', 's', None, ''),
+        ('spread', 'spread', 'v', None, 10),
+        ('mode', 'mode', 'e', (0, {0: 'DEFORM', 1: 'SEGMENTS', 2: 'FILLS'}), 'SEGMENTS'),
+        ('mat_nr', 'mat_nr', 'v', None, -1),
+        ('thickness', 'thickness', 'v', None, 1.0),
+        ('strength', 'strength', 'v', None, 1.0),
+        ('skip', 'skip', 'v', None, 0),
+        ('invert_materials', 'flag', 'b', (16, False), False),
+        ('invert_material_pass', 'flag', 'b', (2, False), False),
+        ('invert_vertex', 'flag', 'b', (4, False), False),
+        ('invert_layer_pass', 'flag', 'b', (8, False), False),
+    ),
+    'GPMOD/GP_HOOK': (
+        ('object', 'object', 'r', None, None),
+        ('subtarget', 'subtarget', 's', None, ''),
+        ('vertex_group', 'vgname', 's', None, ''),
+        ('invert_materials', 'flag', 'b', (32, False), False),
+        ('invert_material_pass', 'flag', 'b', (2, False), False),
+        ('invert_vertex', 'flag', 'b', (4, False), False),
+        ('invert_layer_pass', 'flag', 'b', (16, False), False),
+        ('strength', 'force', 'v', None, 0.5),
+        ('falloff_type', 'falloff_type', 'e', (0, {0: 'NONE', 1: 'CURVE', 2: 'SHARP', 3: 'SMOOTH', 4: 'ROOT', 5: 'LINEAR', 6: 'CONSTANT', 7: 'SPHERE', 8: 'INVERSE_SQUARE'}), 'SMOOTH'),
+        ('falloff_radius', 'falloff', 'v', None, 0.0),
+        ('center', 'cent', 'v', None, (0.0, 0.0, 0.0)),
+        ('use_falloff_uniform', 'flag', 'b', (8, False), False),
+    ),
+    'GPMOD/GP_LATTICE': (
+        ('vertex_group', 'vgname', 's', None, ''),
+        ('invert_materials', 'flag', 'b', (16, False), False),
+        ('invert_material_pass', 'flag', 'b', (2, False), False),
+        ('invert_vertex', 'flag', 'b', (4, False), False),
+        ('invert_layer_pass', 'flag', 'b', (8, False), False),
+        ('object', 'object', 'r', None, None),
+        ('strength', 'strength', 'v', None, 1.0),
+    ),
+    'GPMOD/GP_LENGTH': (
+        ('start_factor', 'start_fac', 'v', None, 0.1),
+        ('end_factor', 'end_fac', 'v', None, 0.1),
+        ('start_length', 'start_fac', 'v', None, 0.1),
+        ('end_length', 'end_fac', 'v', None, 0.1),
+        ('random_start_factor', 'rand_start_fac', 'v', None, 0.0),
+        ('random_end_factor', 'rand_end_fac', 'v', None, 0.0),
+        ('random_offset', 'rand_offset', 'v', None, 0.0),
+        ('use_random', 'flag', 'b', (64, False), False),
+        ('seed', 'seed', 'v', None, 0),
+        ('step', 'step', 'v', None, 4),
+        ('overshoot_factor', 'overshoot_fac', 'v', None, 0.1),
+        ('mode', 'mode', 'e', (0, {0: 'RELATIVE', 1: 'ABSOLUTE'}), 'RELATIVE'),
+        ('use_curvature', 'flag', 'b', (16, False), True),
+        ('invert_curvature', 'flag', 'b', (32, False), False),
+        ('point_density', 'point_density', 'v', None, 30.0),
+        ('segment_influence', 'segment_influence', 'v', None, 0.0),
+        ('max_angle', 'max_angle', 'v', None, 2.96706),
+        ('material', 'material', 'r', None, None),
+        ('invert_materials', 'flag', 'b', (8, False), False),
+        ('invert_material_pass', 'flag', 'b', (2, False), False),
+        ('invert_layer_pass', 'flag', 'b', (4, False), False),
+    ),
+    'GPMOD/GP_LINEART': (
+        ('use_custom_camera', 'calculation_flags', 'b', (131072, False), False),
+        ('use_fuzzy_intersections', 'calculation_flags', 'b', (1, False), False),
+        ('use_fuzzy_all', 'calculation_flags', 'b', (2, False), False),
+        ('use_object_instances', 'calculation_flags', 'b', (4, False), True),
+        ('use_edge_overlap', 'calculation_flags', 'b', (8, False), False),
+        ('use_clip_plane_boundaries', 'calculation_flags', 'b', (16, False), True),
+        ('crease_threshold', 'crease_threshold', 'v', None, 2.443461),
+        ('split_angle', 'angle_splitting_threshold', 'v', None, 0.0),
+        ('smooth_tolerance', 'chain_smooth_tolerance', 'v', None, 0.0),
+        ('use_loose_as_contour', 'calculation_flags', 'b', (64, False), False),
+        ('invert_source_vertex_group', 'calculation_flags', 'b', (128, False), False),
+        ('use_output_vertex_group_match_by_name', 'calculation_flags', 'b', (256, False), True),
+        ('use_face_mark', 'calculation_flags', 'b', (512, False), False),
+        ('use_face_mark_invert', 'calculation_flags', 'b', (1024, False), False),
+        ('use_face_mark_boundaries', 'calculation_flags', 'b', (2048, False), False),
+        ('use_face_mark_keep_contour', 'calculation_flags', 'b', (262144, False), True),
+        ('chaining_image_threshold', 'chaining_image_threshold', 'v', None, 0.001),
+        ('use_loose_edge_chain', 'calculation_flags', 'b', (4096, False), False),
+        ('use_geometry_space_chain', 'calculation_flags', 'b', (8192, False), False),
+        ('use_detail_preserve', 'calculation_flags', 'b', (4194304, False), False),
+        ('use_overlap_edge_type_support', 'calculation_flags', 'b', (16384, False), False),
+        ('stroke_depth_offset', 'stroke_depth_offset', 'v', None, 0.05),
+        ('use_offset_towards_custom_camera', 'flags', 'b', (32, False), False),
+        ('source_camera', 'source_camera', 'r', None, None),
+        ('light_contour_object', 'light_contour_object', 'r', None, None),
+        ('source_type', 'source_type', 'e', (0, {0: 'COLLECTION', 1: 'OBJECT', 2: 'SCENE'}), 'COLLECTION'),
+        ('source_object', 'source_object', 'r', None, None),
+        ('use_contour', 'line_types', 'b', (2, False), True),
+        ('use_loose', 'line_types', 'b', (32, False), True),
+        ('use_crease', 'line_types', 'b', (4, False), True),
+        ('use_material', 'line_types', 'b', (8, False), False),
+        ('use_edge_mark', 'line_types', 'b', (1, False), True),
+        ('use_intersection', 'line_types', 'b', (16, False), True),
+        ('use_light_contour', 'line_types', 'b', (64, False), False),
+        ('use_shadow', 'line_types', 'b', (256, False), False),
+        ('shadow_region_filtering', 'shadow_selection', 'e', (0, {0: 'NONE', 1: 'ILLUMINATED', 2: 'SHADED', 3: 'ILLUMINATED_ENCLOSED'}), 'NONE'),
+        ('silhouette_filtering', 'silhouette_selection', 'e', (0, {0: 'NONE', 1: 'GROUP', 2: 'INDIVIDUAL'}), 'NONE'),
+        ('use_multiple_levels', 'use_multiple_levels', 'b', (1, False), False),
+        ('level_start', 'level_start', 'v', None, 0),
+        ('level_end', 'level_end', 'v', None, 0),
+        ('target_layer', 'target_layer', 's', None, ''),
+        ('source_vertex_group', 'source_vertex_group', 's', None, ''),
+        ('vertex_group', 'vgname', 's', None, ''),
+        ('is_baked', 'flags', 'b', (8, False), False),
+        ('use_cache', 'flags', 'b', (16, False), False),
+        ('overscan', 'overscan', 'v', None, 0.1),
+        ('thickness', 'thickness', 'v', None, 25),
+        ('opacity', 'opacity', 'v', None, 1.0),
+        ('use_material_mask', 'transparency_flags', 'b', (1, False), False),
+        ('use_material_mask_match', 'transparency_flags', 'b', (2, False), False),
+        ('use_material_mask_bits', 'transparency_mask', 'B', ((1, 2, 4, 8, 16, 32, 64, 128), False), (False, False, False, False, False, False, False, False)),
+        ('use_intersection_match', 'transparency_flags', 'b', (4, False), False),
+        ('use_intersection_mask', 'intersection_mask', 'B', ((1, 2, 4, 8, 16, 32, 64, 128), False), (False, False, False, False, False, False, False, False)),
+        ('use_crease_on_smooth', 'calculation_flags', 'b', (32768, False), False),
+        ('use_crease_on_sharp', 'calculation_flags', 'b', (65536, False), True),
+        ('use_image_boundary_trimming', 'calculation_flags', 'b', (1048576, False), False),
+        ('use_back_face_culling', 'calculation_flags', 'b', (524288, False), False),
+        ('shadow_camera_near', 'shadow_camera_near', 'v', None, 0.1),
+        ('shadow_camera_far', 'shadow_camera_far', 'v', None, 200.0),
+        ('shadow_camera_size', 'shadow_camera_size', 'v', None, 200.0),
+        ('use_invert_collection', 'flags', 'b', (64, False), False),
+        ('use_invert_silhouette', 'flags', 'b', (128, False), False),
+    ),
+    'GPMOD/GP_MIRROR': (
+        ('invert_materials', 'flag', 'b', (128, False), False),
+        ('invert_material_pass', 'flag', 'b', (2, False), False),
+        ('invert_layer_pass', 'flag', 'b', (64, False), False),
+        ('object', 'object', 'r', None, None),
+        ('use_clip', 'flag', 'b', (4, False), False),
+        ('use_axis_x', 'flag', 'b', (8, False), True),
+        ('use_axis_y', 'flag', 'b', (16, False), False),
+        ('use_axis_z', 'flag', 'b', (32, False), False),
+    ),
+    'GPMOD/GP_MULTIPLY': (
+        ('show_in_editmode', 'modifier.mode', 'b', (4, False), False),
+        ('invert_materials', 'flag', 'b', (128, False), False),
+        ('invert_material_pass', 'flag', 'b', (2, False), False),
+        ('invert_layer_pass', 'flag', 'b', (64, False), False),
+        ('use_fade', 'flags', 'b', (4, False), False),
+        ('duplicates', 'duplications', 'v', None, 3),
+        ('distance', 'distance', 'v', None, 0.1),
+        ('offset', 'offset', 'v', None, 0.0),
+        ('fading_thickness', 'fading_thickness', 'v', None, 0.5),
+        ('fading_opacity', 'fading_opacity', 'v', None, 0.5),
+        ('fading_center', 'fading_center', 'v', None, 0.5),
+    ),
+    'GPMOD/GP_NOISE': (
+        ('vertex_group', 'vgname', 's', None, ''),
+        ('factor', 'factor', 'v', None, 0.5),
+        ('factor_strength', 'factor_strength', 'v', None, 0.0),
+        ('factor_thickness', 'factor_thickness', 'v', None, 0.0),
+        ('factor_uvs', 'factor_uvs', 'v', None, 0.0),
+        ('use_random', 'flag', 'b', (1, False), True),
+        ('seed', 'seed', 'v', None, 1),
+        ('noise_scale', 'noise_scale', 'v', None, 0.0),
+        ('noise_offset', 'noise_offset', 'v', None, 0.0),
+        ('use_custom_curve', 'flag', 'b', (32, False), False),
+        ('step', 'step', 'v', None, 4),
+        ('invert_layers', 'flag', 'b', (64, False), False),
+        ('invert_materials', 'flag', 'b', (2048, False), False),
+        ('invert_material_pass', 'flag', 'b', (128, False), False),
+        ('invert_vertex', 'flag', 'b', (256, False), False),
+        ('invert_layer_pass', 'flag', 'b', (1024, False), False),
+        ('random_mode', 'noise_mode', 'e', (0, {0: 'STEP', 1: 'KEYFRAME'}), 'STEP'),
+    ),
+    'GPMOD/GP_OFFSET': (
+        ('mode', 'mode', 'e', (0, {0: 'RANDOM', 1: 'LAYER', 2: 'MATERIAL', 3: 'STROKE'}), 'RANDOM'),
+        ('vertex_group', 'vgname', 's', None, ''),
+        ('invert_materials', 'flag', 'b', (16, False), False),
+        ('invert_material_pass', 'flag', 'b', (2, False), False),
+        ('invert_vertex', 'flag', 'b', (4, False), False),
+        ('invert_layer_pass', 'flag', 'b', (8, False), False),
+        ('location', 'loc', 'v', None, (0.0, 0.0, 0.0)),
+        ('rotation', 'rot', 'v', None, (0.0, 0.0, 0.0)),
+        ('scale', 'scale', 'v', None, (0.0, 0.0, 0.0)),
+        ('random_offset', 'rnd_offset', 'v', None, (0.0, 0.0, 0.0)),
+        ('random_rotation', 'rnd_rot', 'v', None, (0.0, 0.0, 0.0)),
+        ('random_scale', 'rnd_scale', 'v', None, (0.0, 0.0, 0.0)),
+        ('seed', 'seed', 'v', None, 0),
+        ('stroke_step', 'stroke_step', 'v', None, 1),
+        ('stroke_start_offset', 'stroke_start_offset', 'v', None, 0),
+        ('use_uniform_random_scale', 'flag', 'b', (32, False), False),
+    ),
+    'GPMOD/GP_OPACITY': (
+        ('modify_color', 'modify_color', 'e', (0, {0: 'BOTH', 1: 'STROKE', 2: 'FILL', 3: 'HARDNESS'}), 'BOTH'),
+        ('vertex_group', 'vgname', 's', None, ''),
+        ('factor', 'factor', 'v', None, 1.0),
+        ('hardness', 'hardeness', 'v', None, 1.0),
+        ('use_weight_factor', 'flag', 'b', (256, False), False),
+        ('invert_materials', 'flag', 'b', (32, False), False),
+        ('invert_material_pass', 'flag', 'b', (2, False), False),
+        ('invert_vertex', 'flag', 'b', (4, False), False),
+        ('invert_layer_pass', 'flag', 'b', (16, False), False),
+        ('use_normalized_opacity', 'flag', 'b', (128, False), False),
+        ('use_custom_curve', 'flag', 'b', (64, False), False),
+    ),
+    'GPMOD/GP_OUTLINE': (
+        ('invert_materials', 'flag', 'b', (8, False), False),
+        ('invert_material_pass', 'flag', 'b', (2, False), False),
+        ('invert_layer_pass', 'flag', 'b', (4, False), False),
+        ('thickness', 'thickness', 'v', None, 1),
+        ('sample_length', 'sample_length', 'v', None, 0.0),
+        ('subdivision', 'subdiv', 'v', None, 3),
+        ('use_keep_shape', 'flag', 'b', (16, False), True),
+        ('object', 'object', 'r', None, None),
+    ),
+    'GPMOD/GP_SIMPLIFY': (
+        ('factor', 'factor', 'v', None, 0.0),
+        ('invert_materials', 'flag', 'b', (8, False), False),
+        ('invert_material_pass', 'flag', 'b', (2, False), False),
+        ('invert_layer_pass', 'flag', 'b', (4, False), False),
+        ('mode', 'mode', 'e', (0, {0: 'FIXED', 1: 'ADAPTIVE', 2: 'SAMPLE', 3: 'MERGE'}), 'FIXED'),
+        ('step', 'step', 'v', None, 1),
+        ('length', 'length', 'v', None, 0.1),
+        ('sharp_threshold', 'sharp_threshold', 'v', None, 0.0),
+        ('distance', 'distance', 'v', None, 0.1),
+    ),
+    'GPMOD/GP_SMOOTH': (
+        ('vertex_group', 'vgname', 's', None, ''),
+        ('factor', 'factor', 'v', None, 1.0),
+        ('use_edit_position', 'flag', 'b', (1, False), True),
+        ('use_edit_strength', 'flag', 'b', (2, False), False),
+        ('use_edit_thickness', 'flag', 'b', (4, False), False),
+        ('use_edit_uv', 'flag', 'b', (64, False), False),
+        ('step', 'step', 'v', None, 1),
+        ('use_keep_shape', 'flag', 'b', (512, False), False),
+        ('invert_layers', 'flag', 'b', (8, False), False),
+        ('invert_materials', 'flag', 'b', (16, False), False),
+        ('invert_material_pass', 'flag', 'b', (16, False), False),
+        ('invert_vertex', 'flag', 'b', (32, False), False),
+        ('invert_layer_pass', 'flag', 'b', (128, False), False),
+        ('use_custom_curve', 'flag', 'b', (256, False), False),
+    ),
+    'GPMOD/GP_SUBDIV': (
+        ('level', 'level', 'v', None, 1),
+        ('subdivision_type', 'type', 'e', (0, {0: 'CATMULL_CLARK', 1: 'SIMPLE'}), 'CATMULL_CLARK'),
+        ('invert_layers', 'flag', 'b', (2, False), False),
+        ('invert_materials', 'flag', 'b', (16, False), False),
+        ('invert_material_pass', 'flag', 'b', (4, False), False),
+        ('invert_layer_pass', 'flag', 'b', (8, False), False),
+    ),
+    'GPMOD/GP_TEXTURE': (
+        ('invert_materials', 'flag', 'b', (16, False), False),
+        ('vertex_group', 'vgname', 's', None, ''),
+        ('invert_vertex', 'flag', 'b', (4, False), False),
+        ('invert_material_pass', 'flag', 'b', (2, False), False),
+        ('invert_layer_pass', 'flag', 'b', (8, False), False),
+        ('uv_offset', 'uv_offset', 'v', None, 0.0),
+        ('uv_scale', 'uv_scale', 'v', None, 1.0),
+        ('alignment_rotation', 'alignment_rotation', 'v', None, 0.0),
+        ('fill_rotation', 'fill_rotation', 'v', None, 0.0),
+        ('fill_offset', 'fill_offset', 'v', None, (0.0, 0.0)),
+        ('fill_scale', 'fill_scale', 'v', None, 1.0),
+        ('fit_method', 'fit_method', 'e', (0, {0: 'FIT_STROKE', 1: 'CONSTANT_LENGTH'}), 'CONSTANT_LENGTH'),
+        ('mode', 'mode', 'e', (0, {0: 'STROKE', 1: 'FILL', 2: 'STROKE_AND_FILL'}), 'STROKE'),
+    ),
+    'GPMOD/GP_THICK': (
+        ('vertex_group', 'vgname', 's', None, ''),
+        ('thickness', 'thickness', 'v', None, 30),
+        ('thickness_factor', 'thickness_fac', 'v', None, 1.0),
+        ('use_weight_factor', 'flag', 'b', (128, False), False),
+        ('invert_materials', 'flag', 'b', (64, False), False),
+        ('invert_material_pass', 'flag', 'b', (2, False), False),
+        ('invert_vertex', 'flag', 'b', (4, False), False),
+        ('invert_layer_pass', 'flag', 'b', (32, False), False),
+        ('use_custom_curve', 'flag', 'b', (8, False), False),
+        ('use_normalized_thickness', 'flag', 'b', (16, False), False),
+    ),
+    'GPMOD/GP_TIME': (
+        ('show_in_editmode', 'modifier.mode', 'b', (4, False), False),
+        ('mode', 'mode', 'e', (0, {0: 'NORMAL', 1: 'REVERSE', 2: 'FIX', 3: 'PINGPONG', 4: 'CHAIN'}), 'NORMAL'),
+        ('invert_layer_pass', 'flag', 'b', (4, False), False),
+        ('offset', 'offset', 'v', None, 1),
+        ('frame_scale', 'frame_scale', 'v', None, 1.0),
+        ('frame_start', 'sfra', 'v', None, 1),
+        ('frame_end', 'efra', 'v', None, 250),
+        ('use_keep_loop', 'flag', 'b', (2, False), True),
+        ('use_custom_frame_range', 'flag', 'b', (8, False), False),
+    ),
+    'GPMOD/GP_TINT': (
+        ('object', 'object', 'r', None, None),
+        ('vertex_group', 'vgname', 's', None, ''),
+        ('invert_materials', 'flag', 'b', (32, False), False),
+        ('invert_material_pass', 'flag', 'b', (2, False), False),
+        ('invert_vertex', 'flag', 'b', (4, False), False),
+        ('invert_layer_pass', 'flag', 'b', (16, False), False),
+        ('factor', 'factor', 'v', None, 0.5),
+        ('use_weight_factor', 'flag', 'b', (128, False), False),
+        ('radius', 'radius', 'v', None, 1.0),
+        ('vertex_mode', 'mode', 'e', (0, {0: 'STROKE', 1: 'FILL', 2: 'BOTH'}), 'BOTH'),
+        ('tint_type', 'type', 'e', (0, {0: 'UNIFORM', 1: 'GRADIENT'}), 'UNIFORM'),
+        ('color', 'rgb', 'v', None, (1.0, 1.0, 1.0)),
+        ('use_custom_curve', 'flag', 'b', (64, False), False),
+    ),
+    'GPMOD/GP_WEIGHT_ANGLE': (
+        ('show_in_editmode', 'modifier.mode', 'b', (4, False), False),
+        ('target_vertex_group', 'target_vgname', 's', None, ''),
+        ('use_multiply', 'flag', 'b', (32, False), False),
+        ('use_invert_output', 'flag', 'b', (64, False), False),
+        ('angle', 'angle', 'v', None, 0.0),
+        ('axis', 'axis', 'e', (0, {0: 'X', 1: 'Y', 2: 'Z'}), 'Y'),
+        ('space', 'space', 'e', (0, {0: 'LOCAL', 1: 'WORLD'}), 'LOCAL'),
+        ('vertex_group', 'vgname', 's', None, ''),
+        ('minimum_weight', 'min_weight', 'v', None, 0.0),
+        ('invert_materials', 'flag', 'b', (16, False), False),
+        ('invert_material_pass', 'flag', 'b', (2, False), False),
+        ('invert_vertex', 'flag', 'b', (4, False), False),
+        ('invert_layer_pass', 'flag', 'b', (8, False), False),
+    ),
+    'GPMOD/GP_WEIGHT_PROXIMITY': (
+        ('show_in_editmode', 'modifier.mode', 'b', (4, False), False),
+        ('target_vertex_group', 'target_vgname', 's', None, ''),
+        ('use_multiply', 'flag', 'b', (32, False), False),
+        ('use_invert_output', 'flag', 'b', (64, False), False),
+        ('vertex_group', 'vgname', 's', None, ''),
+        ('object', 'object', 'r', None, None),
+        ('distance_start', 'dist_start', 'v', None, 0.0),
+        ('minimum_weight', 'min_weight', 'v', None, 0.0),
+        ('distance_end', 'dist_end', 'v', None, 20.0),
+        ('invert_materials', 'flag', 'b', (16, False), False),
+        ('invert_material_pass', 'flag', 'b', (2, False), False),
+        ('invert_vertex', 'flag', 'b', (4, False), False),
+        ('invert_layer_pass', 'flag', 'b', (8, False), False),
+    ),
+    'GPMOD/SHRINKWRAP': (
+        ('wrap_method', 'shrink_type', 'e', (0, {0: 'NEAREST_SURFACEPOINT', 1: 'PROJECT', 2: 'NEAREST_VERTEX', 3: 'TARGET_PROJECT'}), 'NEAREST_SURFACEPOINT'),
+        ('wrap_mode', 'shrink_mode', 'e', (0, {0: 'ON_SURFACE', 1: 'INSIDE', 2: 'OUTSIDE', 3: 'OUTSIDE_SURFACE', 4: 'ABOVE_SURFACE'}), 'ON_SURFACE'),
+        ('cull_face', 'shrink_opts', 'e', (24, {0: 'OFF', 8: 'FRONT', 16: 'BACK'}), 'OFF'),
+        ('target', 'target', 'r', None, None),
+        ('auxiliary_target', 'aux_target', 'r', None, None),
+        ('offset', 'keep_dist', 'v', None, 0.05),
+        ('project_limit', 'proj_limit', 'v', None, 0.0),
+        ('use_project_x', 'proj_axis', 'b', (1, False), False),
+        ('use_project_y', 'proj_axis', 'b', (2, False), False),
+        ('use_project_z', 'proj_axis', 'b', (4, False), False),
+        ('subsurf_levels', 'subsurf_levels', 'v', None, 0),
+        ('use_negative_direction', 'shrink_opts', 'b', (2, False), False),
+        ('use_positive_direction', 'shrink_opts', 'b', (1, False), True),
+        ('use_invert_cull', 'shrink_opts', 'b', (128, False), False),
+        ('vertex_group', 'vgname', 's', None, ''),
+        ('invert_materials', 'flag', 'b', (16, False), False),
+        ('invert_material_pass', 'flag', 'b', (2, False), False),
+        ('invert_vertex', 'flag', 'b', (64, False), False),
+        ('invert_layer_pass', 'flag', 'b', (8, False), False),
+        ('smooth_factor', 'smooth_factor', 'v', None, 0.05),
+        ('smooth_step', 'smooth_step', 'v', None, 1),
+    ),
+    'GPSTROKE2': (
+        ('material_index', 'mat_nr', 'v', None, 0),
+        ('display_mode', 'flag', 'e', (7, {0: 'SCREEN', 1: '3DSPACE', 2: '2DSPACE', 4: '2DIMAGE'}), '3DSPACE'),
+        ('use_cyclic', 'flag', 'b', (128, False), False),
+        ('start_cap_mode', 'caps.0', 'e', (0, {0: 'ROUND', 1: 'FLAT'}), 'ROUND'),
+        ('end_cap_mode', 'caps.1', 'e', (0, {0: 'ROUND', 1: 'FLAT'}), 'ROUND'),
+        ('is_nofill_stroke', 'flag', 'b', (256, False), False),
+        ('line_width', 'thickness', 'v', None, 1),
+        ('hardness', 'gradient_f', 'v', None, 1.0),
+        ('aspect', 'gradient_s', 'v', None, (1.0, 1.0)),
+        ('uv_translation', 'uv_translation', 'v', None, (0.0, 0.0)),
+        ('uv_rotation', 'uv_rotation', 'v', None, 0.0),
+        ('uv_scale', 'uv_scale', 'v', None, 1.0),
+        ('vertex_color_fill', 'vert_color_fill', 'v', None, (0.0, 0.0, 0.0, 0.0)),
+    ),
+    'GPSTYLE': (
+        ('color', 'stroke_rgba', 'v', None, (0.0, 0.0, 0.0, 1.0)),
+        ('fill_color', 'fill_rgba', 'v', None, (0.0, 0.0, 0.0, 1.0)),
+        ('mix_color', 'mix_rgba', 'v', None, (1.0, 1.0, 1.0, 1.0)),
+        ('mix_factor', 'mix_factor', 'v', None, 0.5),
+        ('mix_stroke_factor', 'mix_stroke_factor', 'v', None, 0.0),
+        ('texture_angle', 'texture_angle', 'v', None, 0.0),
+        ('texture_scale', 'texture_scale', 'v', None, (1.0, 1.0)),
+        ('texture_offset', 'texture_offset', 'v', None, (-0.5, 0.0)),
+        ('pixel_size', 'texture_pixsize', 'v', None, 100.0),
+        ('lock', 'flag', 'b', (4, False), False),
+        ('ghost', 'flag', 'b', (8, False), False),
+        ('texture_clamp', 'flag', 'b', (16, False), False),
+        ('flip', 'flag', 'b', (64, False), False),
+        ('use_overlap_strokes', 'flag', 'b', (4096, False), False),
+        ('use_stroke_holdout', 'flag', 'b', (8192, False), False),
+        ('use_fill_holdout', 'flag', 'b', (16384, False), False),
+        ('show_stroke', 'flag', 'b', (256, False), True),
+        ('show_fill', 'flag', 'b', (512, False), False),
+        ('alignment_mode', 'alignment_mode', 'e', (0, {0: 'PATH', 1: 'OBJECT', 2: 'FIXED'}), 'PATH'),
+        ('alignment_rotation', 'alignment_rotation', 'v', None, 0.0),
+        ('pass_index', 'index', 'v', None, 0),
+        ('mode', 'mode', 'e', (0, {0: 'LINE', 1: 'DOTS', 2: 'BOX'}), 'LINE'),
+        ('stroke_style', 'stroke_style', 'e', (0, {0: 'SOLID', 1: 'TEXTURE'}), 'SOLID'),
+        ('stroke_image', 'sima', 'r', None, None),
+        ('fill_style', 'fill_style', 'e', (0, {0: 'SOLID', 1: 'GRADIENT', 3: 'TEXTURE'}), 'SOLID'),
+        ('gradient_type', 'gradient_type', 'e', (0, {0: 'LINEAR', 1: 'RADIAL'}), 'LINEAR'),
+        ('fill_image', 'ima', 'r', None, None),
+    ),
     'LATTICE': (
         ('interpolation_type_u', 'typeu', 'e', (0, {0: 'KEY_LINEAR', 1: 'KEY_CARDINAL', 2: 'KEY_BSPLINE', 3: 'KEY_CATMULL_ROM'}), 'KEY_BSPLINE'),
         ('interpolation_type_v', 'typev', 'e', (0, {0: 'KEY_LINEAR', 1: 'KEY_CARDINAL', 2: 'KEY_BSPLINE', 3: 'KEY_CATMULL_ROM'}), 'KEY_BSPLINE'),
@@ -4365,6 +5515,8 @@ FIELD_MAPS = {
         ('use_thickness_from_shadow', 'blend_flag', 'b', (128, False), False),
         ('volume_intersection_method', 'volume_intersection_method', 'e', (0, {0: 'FAST', 1: 'ACCURATE'}), 'FAST'),
         ('max_vertex_displacement', 'inflate_bounds', 'v', None, 0.0),
+        ('preview_render_type', 'pr_type', 'e', (0, {0: 'FLAT', 1: 'SPHERE', 2: 'CUBE', 3: 'SHADERBALL', 10: 'HAIR', 12: 'CLOTH', 13: 'FLUID'}), 'SPHERE'),
+        ('use_preview_world', 'pr_flag', 'b', (1, False), False),
         ('pass_index', 'index', 'v', None, 0),
         ('specular_color', 'specr+specg+specb', 'v', None, (1.0, 1.0, 1.0)),
         ('roughness', 'roughness', 'v', None, 0.4),
@@ -4374,6 +5526,20 @@ FIELD_MAPS = {
         ('line_priority', 'line_priority', 'v', None, 0),
         ('shadow_method', 'blend_shadow', 'e', (0, {0: 'NONE', 1: 'OPAQUE', 2: 'CLIP', 3: 'HASHED'}), 'OPAQUE'),
         ('surface_render_method', 'blend_method', 'e', (0, {5: 'BLENDED'}), 'DITHERED'),
+    ),
+    'MESH': (
+        ('remesh_voxel_size', 'remesh_voxel_size', 'v', None, 0.1),
+        ('remesh_voxel_adaptivity', 'remesh_voxel_adaptivity', 'v', None, 0.0),
+        ('use_remesh_fix_poles', 'flag', 'b', (8192, False), False),
+        ('use_remesh_preserve_volume', 'flag', 'b', (16384, False), True),
+        ('use_remesh_preserve_attributes', 'flag', 'b', (256, False), True),
+        ('remesh_mode', 'remesh_mode', 'e', (0, {0: 'VOXEL', 1: 'QUAD'}), 'VOXEL'),
+        ('use_mirror_x', 'symmetry', 'b', (1, False), False),
+        ('use_mirror_y', 'symmetry', 'b', (2, False), False),
+        ('use_mirror_z', 'symmetry', 'b', (4, False), False),
+        ('use_mirror_vertex_groups', 'editflag', 'b', (1, False), True),
+        ('radial_symmetry', 'radial_symmetry', 'v', None, (1, 1, 1)),
+        ('use_mirror_topology', 'editflag', 'b', (16, False), False),
     ),
     'META': (
         ('update_method', 'flag', 'e', (0, {0: 'UPDATE_ALWAYS', 1: 'HALFRES', 2: 'FAST', 3: 'NEVER'}), 'UPDATE_ALWAYS'),
@@ -4499,17 +5665,17 @@ FIELD_MAPS = {
         ('settings.quality', 'sim_parms.stepsPerFrame', 'v', None, 5),
         ('settings.time_scale', 'sim_parms.time_scale', 'v', None, 1.0),
         ('settings.vertex_group_shrink', 'sim_parms.vgroup_shrink', 'g', None, ''),
-        ('settings.shrink_min', 'sim_parms.shrink_max', 'v', None, 0.0),
+        ('settings.shrink_min', 'sim_parms.shrink_min', 'v', None, 0.0),
         ('settings.shrink_max', 'sim_parms.shrink_max', 'v', None, 0.0),
         ('settings.voxel_cell_size', 'sim_parms.voxel_cell_size', 'v', None, 0.1),
         ('settings.tension_damping', 'sim_parms.tension_damp', 'v', None, 5.0),
         ('settings.compression_damping', 'sim_parms.compression_damp', 'v', None, 5.0),
         ('settings.shear_damping', 'sim_parms.shear_damp', 'v', None, 5.0),
-        ('settings.tension_stiffness', 'sim_parms.max_tension', 'v', None, 15.0),
+        ('settings.tension_stiffness', 'sim_parms.tension', 'v', None, 15.0),
         ('settings.tension_stiffness_max', 'sim_parms.max_tension', 'v', None, 15.0),
         ('settings.compression_stiffness', 'sim_parms.compression', 'v', None, 15.0),
         ('settings.compression_stiffness_max', 'sim_parms.max_compression', 'v', None, 15.0),
-        ('settings.shear_stiffness', 'sim_parms.max_shear', 'v', None, 5.0),
+        ('settings.shear_stiffness', 'sim_parms.shear', 'v', None, 5.0),
         ('settings.shear_stiffness_max', 'sim_parms.max_shear', 'v', None, 5.0),
         ('settings.sewing_force_max', 'sim_parms.max_sewing', 'v', None, 0.0),
         ('settings.vertex_group_structural_stiffness', 'sim_parms.vgroup_struct', 'g', None, ''),
@@ -4759,7 +5925,6 @@ FIELD_MAPS = {
         ('invert_material_filter', 'influence.flag', 'b', (8, False), False),
         ('invert_material_pass_filter', 'influence.flag', 'b', (32, False), False),
         ('open_influence_panel', 'modifier.layout_panel_open_flag', 'b', (1, False), False),
-        ('segment_active_index', 'segment_active_index', 'v', None, 0),
         ('dash_offset', 'dash_offset', 'v', None, 0),
     ),
     'MOD/GREASE_PENCIL_ENVELOPE': (
@@ -4986,6 +6151,7 @@ FIELD_MAPS = {
         ('subdivision', 'subdiv', 'v', None, 3),
         ('use_keep_shape', 'flag', 'b', (1, False), True),
         ('object', 'object', 'r', None, None),
+        ('outline_material', 'outline_material', 'r', None, None),
     ),
     'MOD/GREASE_PENCIL_SHRINKWRAP': (
         ('tree_node_filter', 'influence.layer_name', 's', None, ''),
@@ -5128,7 +6294,6 @@ FIELD_MAPS = {
         ('use_layer_group_filter', 'influence.flag', 'b', (256, False), False),
         ('open_influence_panel', 'modifier.layout_panel_open_flag', 'b', (1, False), False),
         ('open_custom_range_panel', 'modifier.layout_panel_open_flag', 'b', (2, False), False),
-        ('segment_active_index', 'segment_active_index', 'v', None, 0),
         ('mode', 'mode', 'e', (0, {0: 'NORMAL', 1: 'REVERSE', 2: 'FIX', 3: 'PINGPONG', 4: 'CHAIN'}), 'NORMAL'),
         ('offset', 'offset', 'v', None, 1),
         ('frame_scale', 'frame_scale', 'v', None, 1.0),
@@ -5237,6 +6402,72 @@ FIELD_MAPS = {
         ('vertex_group', 'name', 's', None, ''),
         ('invert_vertex_group', 'flag', 'b', (1, False), False),
         ('strength', 'strength', 'v', None, 1.0),
+    ),
+    'MOD/LINEART': (
+        ('use_custom_camera', 'calculation_flags', 'b', (131072, False), False),
+        ('use_fuzzy_intersections', 'calculation_flags', 'b', (1, False), False),
+        ('use_fuzzy_all', 'calculation_flags', 'b', (2, False), False),
+        ('use_object_instances', 'calculation_flags', 'b', (4, False), True),
+        ('use_edge_overlap', 'calculation_flags', 'b', (8, False), False),
+        ('use_clip_plane_boundaries', 'calculation_flags', 'b', (16, False), True),
+        ('crease_threshold', 'crease_threshold', 'v', None, 2.443461),
+        ('split_angle', 'angle_splitting_threshold', 'v', None, 0.0),
+        ('smooth_tolerance', 'chain_smooth_tolerance', 'v', None, 0.0),
+        ('use_loose_as_contour', 'calculation_flags', 'b', (64, False), False),
+        ('invert_source_vertex_group', 'calculation_flags', 'b', (128, False), False),
+        ('use_output_vertex_group_match_by_name', 'calculation_flags', 'b', (256, False), True),
+        ('use_face_mark', 'calculation_flags', 'b', (512, False), False),
+        ('use_face_mark_invert', 'calculation_flags', 'b', (1024, False), False),
+        ('use_face_mark_boundaries', 'calculation_flags', 'b', (2048, False), False),
+        ('use_face_mark_keep_contour', 'calculation_flags', 'b', (262144, False), True),
+        ('chaining_image_threshold', 'chaining_image_threshold', 'v', None, 0.001),
+        ('use_loose_edge_chain', 'calculation_flags', 'b', (4096, False), False),
+        ('use_geometry_space_chain', 'calculation_flags', 'b', (8192, False), False),
+        ('use_detail_preserve', 'calculation_flags', 'b', (4194304, False), False),
+        ('use_overlap_edge_type_support', 'calculation_flags', 'b', (16384, False), False),
+        ('stroke_depth_offset', 'stroke_depth_offset', 'v', None, 0.05),
+        ('use_offset_towards_custom_camera', 'flags', 'b', (32, False), False),
+        ('source_camera', 'source_camera', 'r', None, None),
+        ('light_contour_object', 'light_contour_object', 'r', None, None),
+        ('source_type', 'source_type', 'e', (0, {0: 'COLLECTION', 1: 'OBJECT', 2: 'SCENE'}), 'COLLECTION'),
+        ('source_object', 'source_object', 'r', None, None),
+        ('use_contour', 'edge_types', 'b', (2, False), True),
+        ('use_loose', 'edge_types', 'b', (32, False), True),
+        ('use_crease', 'edge_types', 'b', (4, False), True),
+        ('use_material', 'edge_types', 'b', (8, False), False),
+        ('use_edge_mark', 'edge_types', 'b', (1, False), True),
+        ('use_intersection', 'edge_types', 'b', (16, False), True),
+        ('use_light_contour', 'edge_types', 'b', (64, False), False),
+        ('use_shadow', 'edge_types', 'b', (256, False), False),
+        ('shadow_region_filtering', 'shadow_selection', 'e', (0, {0: 'NONE', 1: 'ILLUMINATED', 2: 'SHADED', 3: 'ILLUMINATED_ENCLOSED'}), 'NONE'),
+        ('silhouette_filtering', 'silhouette_selection', 'e', (0, {0: 'NONE', 1: 'GROUP', 2: 'INDIVIDUAL'}), 'NONE'),
+        ('use_multiple_levels', 'use_multiple_levels', 'b', (1, False), False),
+        ('level_start', 'level_start', 'v', None, 0),
+        ('level_end', 'level_end', 'v', None, 0),
+        ('target_layer', 'target_layer', 's', None, ''),
+        ('source_vertex_group', 'source_vertex_group', 's', None, ''),
+        ('vertex_group', 'vgname', 's', None, ''),
+        ('is_baked', 'flags', 'b', (8, False), False),
+        ('use_cache', 'flags', 'b', (16, False), False),
+        ('overscan', 'overscan', 'v', None, 0.1),
+        ('radius', 'radius', 'v', None, 0.0025),
+        ('opacity', 'opacity', 'v', None, 1.0),
+        ('use_material_mask', 'mask_switches', 'b', (1, False), False),
+        ('use_material_mask_match', 'mask_switches', 'b', (2, False), False),
+        ('use_material_mask_bits', 'material_mask_bits', 'B', ((1, 2, 4, 8, 16, 32, 64, 128), False), (False, False, False, False, False, False, False, False)),
+        ('use_intersection_match', 'mask_switches', 'b', (4, False), False),
+        ('use_intersection_mask', 'intersection_mask', 'B', ((1, 2, 4, 8, 16, 32, 64, 128), False), (False, False, False, False, False, False, False, False)),
+        ('use_crease_on_smooth', 'calculation_flags', 'b', (32768, False), False),
+        ('use_crease_on_sharp', 'calculation_flags', 'b', (65536, False), True),
+        ('use_image_boundary_trimming', 'calculation_flags', 'b', (1048576, False), False),
+        ('use_back_face_culling', 'calculation_flags', 'b', (524288, False), False),
+        ('shadow_camera_near', 'shadow_camera_near', 'v', None, 0.1),
+        ('shadow_camera_far', 'shadow_camera_far', 'v', None, 200.0),
+        ('shadow_camera_size', 'shadow_camera_size', 'v', None, 200.0),
+        ('use_invert_collection', 'flags', 'b', (64, False), False),
+        ('use_invert_silhouette', 'flags', 'b', (128, False), False),
+        ('source_collection', 'source_collection', 'r', None, None),
+        ('target_material', 'target_material', 'r', None, None),
     ),
     'MOD/MASK': (
         ('mode', 'mode', 'e', (0, {0: 'VERTEX_GROUP', 1: 'ARMATURE'}), 'VERTEX_GROUP'),
@@ -5704,8 +6935,8 @@ FIELD_MAPS = {
     ),
     'NODE/CompositorNodeAlphaOver@4': (
         ('use_premultiply', 'custom1', 'b', (1, False), False),
-        ('premul', 'custom3', 'v', None, 0.0),
         ('premul', 'storage.x', 'v', None, 0.0),
+        ('premul', 'custom3', 'v', None, 0.0),
     ),
     'NODE/CompositorNodeAntiAliasing@4': (
         ('threshold', 'storage.threshold', 'v', None, None),
@@ -5713,9 +6944,9 @@ FIELD_MAPS = {
         ('corner_rounding', 'storage.corner_rounding', 'v', None, 0.25),
     ),
     'NODE/CompositorNodeBilateralblur@4': (
-        ('iterations', 'storage.iter', 'O', 1, None),
-        ('sigma_color', 'storage.sigma_color', 'v', None, 0.3),
-        ('sigma_space', 'storage.sigma_space', 'v', None, 5.0),
+        ('iterations', 'storage.iter', 'v', None, None),
+        ('sigma_color', 'storage.sigma_color', 'v', None, None),
+        ('sigma_space', 'storage.sigma_space', 'v', None, None),
     ),
     'NODE/CompositorNodeBlur@4': (
         ('use_variable_size', 'custom1', 'b', (1, False), False),
@@ -5756,20 +6987,20 @@ FIELD_MAPS = {
     ),
     'NODE/CompositorNodeChannelMatte@4': (
         ('color_space', 'custom1', 'e', (0, {1: 'RGB', 2: 'HSV', 3: 'YUV', 4: 'YCC'}), 'RGB'),
-        ('matte_channel', 'custom2', 'e', (0, {1: 'R', 2: 'G', 3: 'B'}), 'G'),
+        ('matte_channel', 'custom2', 'e', (0, {1: 'R', 2: 'G', 3: 'B'}), None),
         ('limit_method', 'storage.algorithm', 'e', (0, {0: 'SINGLE', 1: 'MAX'}), 'MAX'),
-        ('limit_channel', 'storage.channel', 'e', (0, {1: 'R', 2: 'G', 3: 'B'}), 'R'),
+        ('limit_channel', 'storage.channel', 'e', (0, {1: 'R', 2: 'G', 3: 'B'}), None),
         ('limit_max', 'storage.t1', 'v', None, 1.0),
         ('limit_min', 'storage.t2', 'v', None, 0.0),
     ),
     'NODE/CompositorNodeChromaMatte@4': (
         ('tolerance', 'storage.t1', 'v', None, 0.5235988),
         ('threshold', 'storage.t2', 'v', None, 0.1745329),
-        ('lift', 'custom4', 'v', None, 0.0),
         ('gain', 'storage.fstrength', 'v', None, 1.0),
-        ('shadow_adjust', 'custom3', 'v', None, 0.0),
         ('lift', 'storage.fsize', 'v', None, 0.0),
         ('shadow_adjust', 'storage.t3', 'v', None, 0.0),
+        ('lift', 'custom4', 'v', None, 0.0),
+        ('shadow_adjust', 'custom3', 'v', None, 0.0),
     ),
     'NODE/CompositorNodeColorBalance@4': (
         ('correction_method', 'custom1', 'e', (0, {0: 'LIFT_GAMMA_GAIN', 1: 'OFFSET_POWER_SLOPE', 2: 'WHITEPOINT'}), 'LIFT_GAMMA_GAIN'),
@@ -5784,17 +7015,22 @@ FIELD_MAPS = {
         ('input_tint', 'storage.input_tint', 'v', None, 10.0),
         ('output_temperature', 'storage.output_temperature', 'v', None, 6500.0),
         ('output_tint', 'storage.output_tint', 'v', None, 10.0),
-        ('slope', 'storage.gain', 'v', None, (1.0, 1.0, 1.0)),
     ),
     'NODE/CompositorNodeColorCorrection@4': (
         ('red', 'custom1', 'b', (1, False), True),
         ('green', 'custom1', 'b', (2, False), True),
         ('blue', 'custom1', 'b', (4, False), True),
-        ('master_saturation', 'storage.data.val', 'S', -9.862233e-10, 1.0),
-        ('master_contrast', 'storage.data.val', 'S', -8.707429e-10, 1.0),
-        ('master_gamma', 'storage.data.val', 'S', -9.939627e-10, 1.0),
+        ('midtones_start', 'storage.startmidtones', 'v', None, 0.2),
+        ('midtones_end', 'storage.endmidtones', 'v', None, 0.7),
+        ('master_saturation', 'storage.master.saturation', 'v', None, 1.0),
+        ('master_contrast', 'storage.master.contrast', 'v', None, 1.0),
+        ('master_gamma', 'storage.master.gamma', 'v', None, 1.0),
         ('master_gain', 'storage.master.gain', 'v', None, 1.0),
         ('master_lift', 'storage.master.lift', 'v', None, 0.0),
+        ('shadows_saturation', 'storage.shadows.saturation', 'v', None, 1.0),
+        ('shadows_contrast', 'storage.shadows.contrast', 'v', None, 1.0),
+        ('shadows_gamma', 'storage.shadows.gamma', 'v', None, 1.0),
+        ('shadows_gain', 'storage.shadows.gain', 'v', None, 1.0),
         ('shadows_lift', 'storage.shadows.lift', 'v', None, 0.0),
         ('midtones_saturation', 'storage.midtones.saturation', 'v', None, 1.0),
         ('midtones_contrast', 'storage.midtones.contrast', 'v', None, 1.0),
@@ -5806,15 +7042,6 @@ FIELD_MAPS = {
         ('highlights_gamma', 'storage.highlights.gamma', 'v', None, 1.0),
         ('highlights_gain', 'storage.highlights.gain', 'v', None, 1.0),
         ('highlights_lift', 'storage.highlights.lift', 'v', None, 0.0),
-        ('midtones_start', 'storage.startmidtones', 'v', None, 0.2),
-        ('midtones_end', 'storage.endmidtones', 'v', None, 0.7),
-        ('master_saturation', 'storage.master.saturation', 'v', None, 1.0),
-        ('master_contrast', 'storage.master.contrast', 'v', None, 1.0),
-        ('master_gamma', 'storage.master.gamma', 'v', None, 1.0),
-        ('shadows_saturation', 'storage.shadows.saturation', 'v', None, 1.0),
-        ('shadows_contrast', 'storage.shadows.contrast', 'v', None, 1.0),
-        ('shadows_gamma', 'storage.shadows.gamma', 'v', None, 1.0),
-        ('shadows_gain', 'storage.shadows.gain', 'v', None, 1.0),
     ),
     'NODE/CompositorNodeColorMatte@4': (
         ('color_hue', 'storage.t1', 'v', None, 0.01),
@@ -5823,7 +7050,7 @@ FIELD_MAPS = {
     ),
     'NODE/CompositorNodeColorSpill@4': (
         ('channel', 'custom1', 'e', (0, {1: 'R', 2: 'G', 3: 'B'}), 'G'),
-        ('limit_method', 'custom2', 'e', (0, {0: 'SIMPLE', 1: 'AVERAGE'}), 'SIMPLE'),
+        ('limit_method', 'custom2', 'e', (0, {0: 'SIMPLE', 1: 'AVERAGE'}), None),
         ('limit_channel', 'storage.limchan', 'e', (0, {0: 'R', 1: 'G', 2: 'B'}), 'R'),
         ('ratio', 'storage.limscale', 'v', None, 1.0),
         ('use_unspill', 'storage.unspill', 'b', (1, False), False),
@@ -5845,24 +7072,30 @@ FIELD_MAPS = {
         ('from_color_space', 'storage.from_color_space', 's', None, None),
         ('to_color_space', 'storage.to_color_space', 's', None, None),
     ),
-    'NODE/CompositorNodeCornerPin@4': (
-        ('interpolation', 'custom1', 'e', (0, {0: 'NEAREST', 1: 'BILINEAR', 2: 'BICUBIC', 3: 'ANISOTROPIC'}), 'ANISOTROPIC'),
+    'NODE/CompositorNodeConvertToDisplay': (
+        ('view_settings.look', 'storage.view_settings.look', 's', None, 'None'),
+        ('view_settings.view_transform', 'storage.view_settings.view_transform', 's', None, 'Standard'),
+        ('display_settings.display_device', 'storage.display_settings.display_device', 's', None, 'sRGB'),
+        ('display_settings.emulation', 'storage.display_settings.emulation', 'e', (0, {0: 'AUTO', 1: 'OFF'}), 'AUTO'),
+    ),
+    'NODE/CompositorNodeCornerPin@405': (
+        ('interpolation', 'custom1', 'e', (0, {0: 'NEAREST', 1: 'BILINEAR', 2: 'BICUBIC', 3: 'ANISOTROPIC'}), None),
     ),
     'NODE/CompositorNodeCrop@4': (
         ('use_crop_size', 'custom1', 'b', (1, False), None),
         ('relative', 'custom2', 'b', (1, False), False),
-        ('min_x', 'storage.x1', 'v', None, 0),
+        ('min_x', 'storage.x1', 'v', None, None),
         ('max_x', 'storage.x2', 'v', None, None),
         ('min_y', 'storage.y1', 'v', None, None),
-        ('max_y', 'storage.y2', 'v', None, 0),
-        ('rel_min_x', 'custom3', 'v', None, 0.0),
-        ('rel_max_x', 'custom3', 'v', None, 0.0),
-        ('rel_min_y', 'custom3', 'v', None, 0.0),
-        ('rel_max_y', 'custom3', 'v', None, 0.0),
+        ('max_y', 'storage.y2', 'v', None, None),
         ('rel_min_x', 'storage.fac_x1', 'v', None, 0.0),
         ('rel_max_x', 'storage.fac_x2', 'v', None, 0.0),
         ('rel_min_y', 'storage.fac_y1', 'v', None, 0.0),
         ('rel_max_y', 'storage.fac_y2', 'v', None, 0.0),
+        ('rel_min_x', 'custom3', 'v', None, 0.0),
+        ('rel_max_x', 'custom3', 'v', None, 0.0),
+        ('rel_min_y', 'custom3', 'v', None, 0.0),
+        ('rel_max_y', 'custom3', 'v', None, 0.0),
     ),
     'NODE/CompositorNodeCryptomatteV2': (
         ('source', 'custom1', 'e', (0, {0: 'RENDER', 1: 'IMAGE'}), 'RENDER'),
@@ -5944,21 +7177,20 @@ FIELD_MAPS = {
         ('filter_type', 'custom1', 'e', (0, {0: 'SOFTEN', 1: 'SHARPEN', 2: 'LAPLACE', 3: 'SOBEL', 4: 'PREWITT', 5: 'KIRSCH', 6: 'SHADOW', 7: 'SHARPEN_DIAMOND'}), 'SOFTEN'),
     ),
     'NODE/CompositorNodeFlip@4': (
-        ('axis', 'custom1', 'e', (0, {0: 'X', 1: 'Y', 2: 'XY'}), 'X'),
+        ('axis', 'custom1', 'e', (0, {0: 'X', 1: 'Y', 2: 'XY'}), None),
     ),
     'NODE/CompositorNodeGlare@4': (
         ('glare_type', 'storage.type', 'e', (0, {0: 'SIMPLE_STAR', 1: 'FOG_GLOW', 2: 'STREAKS', 3: 'GHOSTS', 4: 'BLOOM', 5: 'SUN_BEAMS'}), 'STREAKS'),
         ('quality', 'storage.quality', 'e', (0, {0: 'HIGH', 1: 'MEDIUM', 2: 'LOW'}), 'MEDIUM'),
         ('use_rotate_45', 'storage.star_45', 'b', (1, False), True),
-        ('glare_type', 'storage.type', 'e', (0, {0: 'SIMPLE_STAR', 1: 'FOG_GLOW', 2: 'STREAKS', 3: 'GHOSTS', 4: 'BLOOM', 5: 'SUN_BEAMS'}), 'STREAKS'),
         ('iterations', 'storage.iter', 'v', None, 3),
         ('color_modulation', 'storage.colmod', 'v', None, 0.25),
         ('mix', 'storage.mix', 'v', None, 0.0),
-        ('threshold', 'storage.threshold', 'v', None, 1.0),
-        ('streaks', 'storage.angle', 'v', None, 4),
+        ('threshold', 'storage.threshold', 'v', None, None),
+        ('streaks', 'storage.streaks', 'v', None, 4),
         ('angle_offset', 'storage.angle_ofs', 'v', None, 0.0),
         ('fade', 'storage.fade', 'v', None, 0.9),
-        ('size', 'storage.size', 'v', None, 8),
+        ('size', 'storage.size', 'v', None, None),
     ),
     'NODE/CompositorNodeGroup': (
         ('node_tree', 'id', 'r', None, None),
@@ -6034,15 +7266,24 @@ FIELD_MAPS = {
         ('limit_min', 'storage.t2', 'v', None, 0.0),
     ),
     'NODE/CompositorNodeMapRange': (
-        ('use_clamp', 'custom1', 'b', (1, False), False),
+        ('clamp|use_clamp', 'custom1', 'b', (1, False), False),
+        ('clamp|use_clamp', 'custom1', 'b', (1, False), False),
     ),
     'NODE/CompositorNodeMapUV@4': (
         ('alpha', 'custom1', 'v', None, 0),
-        ('filter_type', 'custom2', 'e', (0, {0: 'NEAREST', 3: 'ANISOTROPIC'}), 'ANISOTROPIC'),
+        ('filter_type', 'custom2', 'e', (0, {0: 'NEAREST', 3: 'ANISOTROPIC'}), None),
     ),
     'NODE/CompositorNodeMapValue': (
         ('use_min', 'storage.flag', 'b', (1, False), False),
         ('use_max', 'storage.flag', 'b', (2, False), False),
+    ),
+    'NODE/CompositorNodeMapValue@4': (
+        ('use_min', 'storage.flag', 'b', (1, False), False),
+        ('use_max', 'storage.flag', 'b', (2, False), False),
+        ('offset', 'storage.loc.0+', 'v', None, (0.0,)),
+        ('size', 'storage.size.0+', 'v', None, (1.0,)),
+        ('min', 'storage.min.0+', 'v', None, (0.0,)),
+        ('max', 'storage.max.0+', 'v', None, (1.0,)),
     ),
     'NODE/CompositorNodeMask@4': (
         ('use_feather', 'custom1', 'b', (2, True), True),
@@ -6160,7 +7401,7 @@ FIELD_MAPS = {
         ('mode', 'storage.mode', 'e', (0, {0: 'APPLY', 1: 'REPLACE_ALPHA'}), 'APPLY'),
     ),
     'NODE/CompositorNodeSplit@4': (
-        ('axis', 'custom2', 'e', (0, {0: 'X', 1: 'Y'}), 'X'),
+        ('axis', 'custom2', 'e', (0, {0: 'X', 1: 'Y'}), None),
         ('factor', 'custom1', 'v', None, 50),
     ),
     'NODE/CompositorNodeStabilize@4': (
@@ -6203,7 +7444,7 @@ FIELD_MAPS = {
         ('frame_relative', 'custom2', 'v', None, 0),
     ),
     'NODE/CompositorNodeTransform@4': (
-        ('filter_type', 'custom1', 'e', (0, {0: 'NEAREST', 1: 'BILINEAR', 2: 'BICUBIC'}), 'NEAREST'),
+        ('filter_type', 'custom1', 'e', (0, {0: 'NEAREST', 1: 'BILINEAR', 2: 'BICUBIC'}), None),
     ),
     'NODE/CompositorNodeTranslate@4': (
         ('interpolation', 'storage.interpolation', 'e', (0, {0: ('NEAREST', 'Nearest'), 1: ('BILINEAR', 'Bilinear'), 2: ('BICUBIC', 'Bicubic')}), None),
@@ -6212,18 +7453,21 @@ FIELD_MAPS = {
     ),
     'NODE/CompositorNodeVecBlur@4': (
         ('samples', 'storage.samples', 'v', None, 32),
-        ('speed_min', 'custom1', 'v', None, 0),
-        ('speed_max', 'custom2', 'v', None, 0),
         ('factor', 'storage.fac', 'v', None, 0.25),
-        ('use_curved', 'custom2', 'b', (1, False), False),
         ('speed_min', 'storage.minspeed', 'v', None, 0),
         ('speed_max', 'storage.maxspeed', 'v', None, 0),
         ('use_curved', 'storage.curved', 'b', (1, False), False),
+        ('speed_min', 'custom1', 'v', None, 0),
+        ('speed_max', 'custom2', 'v', None, 0),
+        ('use_curved', 'custom2', 'b', (1, False), False),
     ),
     'NODE/CompositorNodeViewer': (
         ('ui_shortcut', 'custom1', 'v', None, 0),
     ),
     'NODE/CompositorNodeViewer@4': (
+        ('use_alpha', 'custom2', 'b', (1, True), True),
+    ),
+    'NODE/CompositorNodeViewer@405': (
         ('ui_shortcut', 'custom1', 'v', None, 0),
         ('use_alpha', 'custom2', 'b', (1, True), True),
     ),
@@ -6702,6 +7946,10 @@ FIELD_MAPS = {
         ('domain', 'storage.domain', 'e', (0, {-1: 'AUTO', 0: 'POINT', 1: 'EDGE', 2: 'FACE', 3: 'CORNER', 4: 'CURVE', 5: 'INSTANCE', 6: 'LAYER'}), 'AUTO'),
     ),
     'NODE/GeometryNodeViewer@4': (
+        ('domain', 'storage.domain', 'e', (0, {-1: 'AUTO', 0: 'POINT', 1: 'EDGE', 2: 'FACE', 3: 'CORNER', 4: 'CURVE', 5: 'INSTANCE', 6: 'LAYER'}), 'AUTO'),
+        ('data_type', 'storage.data_type', 'e', (0, {10: 'FLOAT', 11: 'INT', 20: 'FLOAT4X4', 47: 'FLOAT_COLOR', 48: 'FLOAT_VECTOR', 50: 'BOOLEAN', 52: 'QUATERNION'}), 'FLOAT'),
+    ),
+    'NODE/GeometryNodeViewer@405': (
         ('ui_shortcut', 'custom1', 'v', None, 0),
         ('domain', 'storage.domain', 'e', (0, {-1: 'AUTO', 0: 'POINT', 1: 'EDGE', 2: 'FACE', 3: 'CORNER', 4: 'CURVE', 5: 'INSTANCE', 6: 'LAYER'}), 'AUTO'),
         ('data_type', 'storage.data_type', 'e', (0, {10: 'FLOAT', 11: 'INT', 20: 'FLOAT4X4', 47: 'FLOAT_COLOR', 48: 'FLOAT_VECTOR', 50: 'BOOLEAN', 52: 'QUATERNION'}), 'FLOAT'),
@@ -6866,6 +8114,46 @@ FIELD_MAPS = {
         ('squash_frequency', 'storage.squash_freq', 'v', None, 2),
         ('offset', 'storage.offset', 'v', None, 0.5),
         ('squash', 'storage.squash', 'v', None, 1.0),
+        ('texture_mapping.vector_type', 'storage.base.tex_mapping.type', 'e', (0, {0: 'POINT', 1: 'TEXTURE', 2: 'VECTOR', 3: 'NORMAL'}), 'POINT'),
+        ('texture_mapping.translation', 'storage.base.tex_mapping.loc', 'v', None, (0.0, 0.0, 0.0)),
+        ('texture_mapping.rotation', 'storage.base.tex_mapping.rot', 'v', None, (0.0, 0.0, 0.0)),
+        ('texture_mapping.scale', 'storage.base.tex_mapping.size', 'v', None, (1.0, 1.0, 1.0)),
+        ('texture_mapping.min', 'storage.base.tex_mapping.min', 'v', None, (0.0, 0.0, 0.0)),
+        ('texture_mapping.max', 'storage.base.tex_mapping.max', 'v', None, (1.0, 1.0, 1.0)),
+        ('texture_mapping.use_min', 'storage.base.tex_mapping.flag', 'b', (5, False), False),
+        ('texture_mapping.use_max', 'storage.base.tex_mapping.flag', 'b', (6, False), False),
+        ('texture_mapping.mapping_x', 'storage.base.tex_mapping.projx', 'e', (0, {0: 'NONE', 1: 'X', 2: 'Y', 3: 'Z'}), 'X'),
+        ('texture_mapping.mapping_y', 'storage.base.tex_mapping.projy', 'e', (0, {0: 'NONE', 1: 'X', 2: 'Y', 3: 'Z'}), 'Y'),
+        ('texture_mapping.mapping_z', 'storage.base.tex_mapping.projz', 'e', (0, {0: 'NONE', 1: 'X', 2: 'Y', 3: 'Z'}), 'Z'),
+        ('texture_mapping.mapping', 'storage.base.tex_mapping.mapping', 'e', (0, {0: 'FLAT', 1: 'CUBE', 2: 'TUBE', 3: 'SPHERE'}), 'FLAT'),
+        ('color_mapping.use_color_ramp', 'storage.base.color_mapping.flag', 'b', (1, False), False),
+        ('color_mapping.brightness', 'storage.base.color_mapping.bright', 'v', None, 1.0),
+        ('color_mapping.contrast', 'storage.base.color_mapping.contrast', 'v', None, 1.0),
+        ('color_mapping.saturation', 'storage.base.color_mapping.saturation', 'v', None, 1.0),
+        ('color_mapping.blend_type', 'storage.base.color_mapping.blend_type', 'e', (0, {0: 'MIX', 1: 'MULTIPLY', 2: 'ADD', 3: 'SUBTRACT', 4: 'DIVIDE', 5: 'DARKEN', 6: 'DIFFERENCE', 7: 'LIGHTEN', 8: 'SCREEN', 9: 'OVERLAY', 10: 'HUE', 11: 'SATURATION', 12: 'VALUE', 13: 'COLOR', 15: 'SOFT_LIGHT', 16: 'LINEAR_LIGHT'}), 'MIX'),
+        ('color_mapping.blend_color', 'storage.base.color_mapping.blend_color', 'v', None, (0.8, 0.8, 0.8)),
+        ('color_mapping.blend_factor', 'storage.base.color_mapping.blend_factor', 'v', None, 0.0),
+    ),
+    'NODE/ShaderNodeTexChecker': (
+        ('texture_mapping.vector_type', 'storage.base.tex_mapping.type', 'e', (0, {0: 'POINT', 1: 'TEXTURE', 2: 'VECTOR', 3: 'NORMAL'}), 'POINT'),
+        ('texture_mapping.translation', 'storage.base.tex_mapping.loc', 'v', None, (0.0, 0.0, 0.0)),
+        ('texture_mapping.rotation', 'storage.base.tex_mapping.rot', 'v', None, (0.0, 0.0, 0.0)),
+        ('texture_mapping.scale', 'storage.base.tex_mapping.size', 'v', None, (1.0, 1.0, 1.0)),
+        ('texture_mapping.min', 'storage.base.tex_mapping.min', 'v', None, (0.0, 0.0, 0.0)),
+        ('texture_mapping.max', 'storage.base.tex_mapping.max', 'v', None, (1.0, 1.0, 1.0)),
+        ('texture_mapping.use_min', 'storage.base.tex_mapping.flag', 'b', (5, False), False),
+        ('texture_mapping.use_max', 'storage.base.tex_mapping.flag', 'b', (6, False), False),
+        ('texture_mapping.mapping_x', 'storage.base.tex_mapping.projx', 'e', (0, {0: 'NONE', 1: 'X', 2: 'Y', 3: 'Z'}), 'X'),
+        ('texture_mapping.mapping_y', 'storage.base.tex_mapping.projy', 'e', (0, {0: 'NONE', 1: 'X', 2: 'Y', 3: 'Z'}), 'Y'),
+        ('texture_mapping.mapping_z', 'storage.base.tex_mapping.projz', 'e', (0, {0: 'NONE', 1: 'X', 2: 'Y', 3: 'Z'}), 'Z'),
+        ('texture_mapping.mapping', 'storage.base.tex_mapping.mapping', 'e', (0, {0: 'FLAT', 1: 'CUBE', 2: 'TUBE', 3: 'SPHERE'}), 'FLAT'),
+        ('color_mapping.use_color_ramp', 'storage.base.color_mapping.flag', 'b', (1, False), False),
+        ('color_mapping.brightness', 'storage.base.color_mapping.bright', 'v', None, 1.0),
+        ('color_mapping.contrast', 'storage.base.color_mapping.contrast', 'v', None, 1.0),
+        ('color_mapping.saturation', 'storage.base.color_mapping.saturation', 'v', None, 1.0),
+        ('color_mapping.blend_type', 'storage.base.color_mapping.blend_type', 'e', (0, {0: 'MIX', 1: 'MULTIPLY', 2: 'ADD', 3: 'SUBTRACT', 4: 'DIVIDE', 5: 'DARKEN', 6: 'DIFFERENCE', 7: 'LIGHTEN', 8: 'SCREEN', 9: 'OVERLAY', 10: 'HUE', 11: 'SATURATION', 12: 'VALUE', 13: 'COLOR', 15: 'SOFT_LIGHT', 16: 'LINEAR_LIGHT'}), 'MIX'),
+        ('color_mapping.blend_color', 'storage.base.color_mapping.blend_color', 'v', None, (0.8, 0.8, 0.8)),
+        ('color_mapping.blend_factor', 'storage.base.color_mapping.blend_factor', 'v', None, 0.0),
     ),
     'NODE/ShaderNodeTexCoord': (
         ('object', 'id', 'r', None, None),
@@ -6875,12 +8163,75 @@ FIELD_MAPS = {
         ('image', 'id', 'r', None, None),
         ('projection', 'storage.projection', 'e', (0, {0: 'EQUIRECTANGULAR', 1: 'MIRROR_BALL'}), 'EQUIRECTANGULAR'),
         ('interpolation', 'storage.interpolation', 'e', (0, {0: 'Linear', 1: 'Closest', 2: 'Cubic', 3: 'Smart'}), 'Linear'),
+        ('image_user.use_auto_refresh', 'storage.iuser.flag', 'b', (1, False), False),
+        ('image_user.use_cyclic', 'storage.iuser.cycl', 'b', (1, False), False),
+        ('image_user.frame_duration', 'storage.iuser.frames', 'v', None, 100),
+        ('image_user.frame_offset', 'storage.iuser.offset', 'v', None, 0),
+        ('image_user.frame_start', 'storage.iuser.sfra', 'v', None, 1),
+        ('image_user.tile', 'storage.iuser.tile', 'v', None, 0),
+        ('texture_mapping.vector_type', 'storage.base.tex_mapping.type', 'e', (0, {0: 'POINT', 1: 'TEXTURE', 2: 'VECTOR', 3: 'NORMAL'}), 'POINT'),
+        ('texture_mapping.translation', 'storage.base.tex_mapping.loc', 'v', None, (0.0, 0.0, 0.0)),
+        ('texture_mapping.rotation', 'storage.base.tex_mapping.rot', 'v', None, (0.0, 0.0, 0.0)),
+        ('texture_mapping.scale', 'storage.base.tex_mapping.size', 'v', None, (1.0, 1.0, 1.0)),
+        ('texture_mapping.min', 'storage.base.tex_mapping.min', 'v', None, (0.0, 0.0, 0.0)),
+        ('texture_mapping.max', 'storage.base.tex_mapping.max', 'v', None, (1.0, 1.0, 1.0)),
+        ('texture_mapping.use_min', 'storage.base.tex_mapping.flag', 'b', (5, False), False),
+        ('texture_mapping.use_max', 'storage.base.tex_mapping.flag', 'b', (6, False), False),
+        ('texture_mapping.mapping_x', 'storage.base.tex_mapping.projx', 'e', (0, {0: 'NONE', 1: 'X', 2: 'Y', 3: 'Z'}), 'X'),
+        ('texture_mapping.mapping_y', 'storage.base.tex_mapping.projy', 'e', (0, {0: 'NONE', 1: 'X', 2: 'Y', 3: 'Z'}), 'Y'),
+        ('texture_mapping.mapping_z', 'storage.base.tex_mapping.projz', 'e', (0, {0: 'NONE', 1: 'X', 2: 'Y', 3: 'Z'}), 'Z'),
+        ('texture_mapping.mapping', 'storage.base.tex_mapping.mapping', 'e', (0, {0: 'FLAT', 1: 'CUBE', 2: 'TUBE', 3: 'SPHERE'}), 'FLAT'),
+        ('color_mapping.use_color_ramp', 'storage.base.color_mapping.flag', 'b', (1, False), False),
+        ('color_mapping.brightness', 'storage.base.color_mapping.bright', 'v', None, 1.0),
+        ('color_mapping.contrast', 'storage.base.color_mapping.contrast', 'v', None, 1.0),
+        ('color_mapping.saturation', 'storage.base.color_mapping.saturation', 'v', None, 1.0),
+        ('color_mapping.blend_type', 'storage.base.color_mapping.blend_type', 'e', (0, {0: 'MIX', 1: 'MULTIPLY', 2: 'ADD', 3: 'SUBTRACT', 4: 'DIVIDE', 5: 'DARKEN', 6: 'DIFFERENCE', 7: 'LIGHTEN', 8: 'SCREEN', 9: 'OVERLAY', 10: 'HUE', 11: 'SATURATION', 12: 'VALUE', 13: 'COLOR', 15: 'SOFT_LIGHT', 16: 'LINEAR_LIGHT'}), 'MIX'),
+        ('color_mapping.blend_color', 'storage.base.color_mapping.blend_color', 'v', None, (0.8, 0.8, 0.8)),
+        ('color_mapping.blend_factor', 'storage.base.color_mapping.blend_factor', 'v', None, 0.0),
     ),
     'NODE/ShaderNodeTexGabor': (
         ('gabor_type', 'storage.type', 'e', (0, {0: '2D', 1: '3D'}), '2D'),
+        ('texture_mapping.vector_type', 'storage.base.tex_mapping.type', 'e', (0, {0: 'POINT', 1: 'TEXTURE', 2: 'VECTOR', 3: 'NORMAL'}), 'POINT'),
+        ('texture_mapping.translation', 'storage.base.tex_mapping.loc', 'v', None, (0.0, 0.0, 0.0)),
+        ('texture_mapping.rotation', 'storage.base.tex_mapping.rot', 'v', None, (0.0, 0.0, 0.0)),
+        ('texture_mapping.scale', 'storage.base.tex_mapping.size', 'v', None, (1.0, 1.0, 1.0)),
+        ('texture_mapping.min', 'storage.base.tex_mapping.min', 'v', None, (0.0, 0.0, 0.0)),
+        ('texture_mapping.max', 'storage.base.tex_mapping.max', 'v', None, (1.0, 1.0, 1.0)),
+        ('texture_mapping.use_min', 'storage.base.tex_mapping.flag', 'b', (5, False), False),
+        ('texture_mapping.use_max', 'storage.base.tex_mapping.flag', 'b', (6, False), False),
+        ('texture_mapping.mapping_x', 'storage.base.tex_mapping.projx', 'e', (0, {0: 'NONE', 1: 'X', 2: 'Y', 3: 'Z'}), 'X'),
+        ('texture_mapping.mapping_y', 'storage.base.tex_mapping.projy', 'e', (0, {0: 'NONE', 1: 'X', 2: 'Y', 3: 'Z'}), 'Y'),
+        ('texture_mapping.mapping_z', 'storage.base.tex_mapping.projz', 'e', (0, {0: 'NONE', 1: 'X', 2: 'Y', 3: 'Z'}), 'Z'),
+        ('texture_mapping.mapping', 'storage.base.tex_mapping.mapping', 'e', (0, {0: 'FLAT', 1: 'CUBE', 2: 'TUBE', 3: 'SPHERE'}), 'FLAT'),
+        ('color_mapping.use_color_ramp', 'storage.base.color_mapping.flag', 'b', (1, False), False),
+        ('color_mapping.brightness', 'storage.base.color_mapping.bright', 'v', None, 1.0),
+        ('color_mapping.contrast', 'storage.base.color_mapping.contrast', 'v', None, 1.0),
+        ('color_mapping.saturation', 'storage.base.color_mapping.saturation', 'v', None, 1.0),
+        ('color_mapping.blend_type', 'storage.base.color_mapping.blend_type', 'e', (0, {0: 'MIX', 1: 'MULTIPLY', 2: 'ADD', 3: 'SUBTRACT', 4: 'DIVIDE', 5: 'DARKEN', 6: 'DIFFERENCE', 7: 'LIGHTEN', 8: 'SCREEN', 9: 'OVERLAY', 10: 'HUE', 11: 'SATURATION', 12: 'VALUE', 13: 'COLOR', 15: 'SOFT_LIGHT', 16: 'LINEAR_LIGHT'}), 'MIX'),
+        ('color_mapping.blend_color', 'storage.base.color_mapping.blend_color', 'v', None, (0.8, 0.8, 0.8)),
+        ('color_mapping.blend_factor', 'storage.base.color_mapping.blend_factor', 'v', None, 0.0),
     ),
     'NODE/ShaderNodeTexGradient': (
         ('gradient_type', 'storage.gradient_type', 'e', (0, {0: 'LINEAR', 1: 'QUADRATIC', 2: 'EASING', 3: 'DIAGONAL', 4: 'RADIAL', 5: 'QUADRATIC_SPHERE', 6: 'SPHERICAL'}), 'LINEAR'),
+        ('texture_mapping.vector_type', 'storage.base.tex_mapping.type', 'e', (0, {0: 'POINT', 1: 'TEXTURE', 2: 'VECTOR', 3: 'NORMAL'}), 'POINT'),
+        ('texture_mapping.translation', 'storage.base.tex_mapping.loc', 'v', None, (0.0, 0.0, 0.0)),
+        ('texture_mapping.rotation', 'storage.base.tex_mapping.rot', 'v', None, (0.0, 0.0, 0.0)),
+        ('texture_mapping.scale', 'storage.base.tex_mapping.size', 'v', None, (1.0, 1.0, 1.0)),
+        ('texture_mapping.min', 'storage.base.tex_mapping.min', 'v', None, (0.0, 0.0, 0.0)),
+        ('texture_mapping.max', 'storage.base.tex_mapping.max', 'v', None, (1.0, 1.0, 1.0)),
+        ('texture_mapping.use_min', 'storage.base.tex_mapping.flag', 'b', (5, False), False),
+        ('texture_mapping.use_max', 'storage.base.tex_mapping.flag', 'b', (6, False), False),
+        ('texture_mapping.mapping_x', 'storage.base.tex_mapping.projx', 'e', (0, {0: 'NONE', 1: 'X', 2: 'Y', 3: 'Z'}), 'X'),
+        ('texture_mapping.mapping_y', 'storage.base.tex_mapping.projy', 'e', (0, {0: 'NONE', 1: 'X', 2: 'Y', 3: 'Z'}), 'Y'),
+        ('texture_mapping.mapping_z', 'storage.base.tex_mapping.projz', 'e', (0, {0: 'NONE', 1: 'X', 2: 'Y', 3: 'Z'}), 'Z'),
+        ('texture_mapping.mapping', 'storage.base.tex_mapping.mapping', 'e', (0, {0: 'FLAT', 1: 'CUBE', 2: 'TUBE', 3: 'SPHERE'}), 'FLAT'),
+        ('color_mapping.use_color_ramp', 'storage.base.color_mapping.flag', 'b', (1, False), False),
+        ('color_mapping.brightness', 'storage.base.color_mapping.bright', 'v', None, 1.0),
+        ('color_mapping.contrast', 'storage.base.color_mapping.contrast', 'v', None, 1.0),
+        ('color_mapping.saturation', 'storage.base.color_mapping.saturation', 'v', None, 1.0),
+        ('color_mapping.blend_type', 'storage.base.color_mapping.blend_type', 'e', (0, {0: 'MIX', 1: 'MULTIPLY', 2: 'ADD', 3: 'SUBTRACT', 4: 'DIVIDE', 5: 'DARKEN', 6: 'DIFFERENCE', 7: 'LIGHTEN', 8: 'SCREEN', 9: 'OVERLAY', 10: 'HUE', 11: 'SATURATION', 12: 'VALUE', 13: 'COLOR', 15: 'SOFT_LIGHT', 16: 'LINEAR_LIGHT'}), 'MIX'),
+        ('color_mapping.blend_color', 'storage.base.color_mapping.blend_color', 'v', None, (0.8, 0.8, 0.8)),
+        ('color_mapping.blend_factor', 'storage.base.color_mapping.blend_factor', 'v', None, 0.0),
     ),
     'NODE/ShaderNodeTexIES': (
         ('ies', 'id', 'r', None, None),
@@ -6892,14 +8243,77 @@ FIELD_MAPS = {
         ('interpolation', 'storage.interpolation', 'e', (0, {0: 'Linear', 1: 'Closest', 2: 'Cubic', 3: 'Smart'}), 'Linear'),
         ('projection_blend', 'storage.projection_blend', 'v', None, 0.0),
         ('extension', 'storage.extension', 'e', (0, {0: 'REPEAT', 1: 'EXTEND', 2: 'CLIP', 3: 'MIRROR'}), 'REPEAT'),
+        ('image_user.use_auto_refresh', 'storage.iuser.flag', 'b', (1, False), False),
+        ('image_user.use_cyclic', 'storage.iuser.cycl', 'b', (1, False), False),
+        ('image_user.frame_duration', 'storage.iuser.frames', 'v', None, 100),
+        ('image_user.frame_offset', 'storage.iuser.offset', 'v', None, 0),
+        ('image_user.frame_start', 'storage.iuser.sfra', 'v', None, 1),
+        ('image_user.tile', 'storage.iuser.tile', 'v', None, 0),
+        ('texture_mapping.vector_type', 'storage.base.tex_mapping.type', 'e', (0, {0: 'POINT', 1: 'TEXTURE', 2: 'VECTOR', 3: 'NORMAL'}), 'POINT'),
+        ('texture_mapping.translation', 'storage.base.tex_mapping.loc', 'v', None, (0.0, 0.0, 0.0)),
+        ('texture_mapping.rotation', 'storage.base.tex_mapping.rot', 'v', None, (0.0, 0.0, 0.0)),
+        ('texture_mapping.scale', 'storage.base.tex_mapping.size', 'v', None, (1.0, 1.0, 1.0)),
+        ('texture_mapping.min', 'storage.base.tex_mapping.min', 'v', None, (0.0, 0.0, 0.0)),
+        ('texture_mapping.max', 'storage.base.tex_mapping.max', 'v', None, (1.0, 1.0, 1.0)),
+        ('texture_mapping.use_min', 'storage.base.tex_mapping.flag', 'b', (5, False), False),
+        ('texture_mapping.use_max', 'storage.base.tex_mapping.flag', 'b', (6, False), False),
+        ('texture_mapping.mapping_x', 'storage.base.tex_mapping.projx', 'e', (0, {0: 'NONE', 1: 'X', 2: 'Y', 3: 'Z'}), 'X'),
+        ('texture_mapping.mapping_y', 'storage.base.tex_mapping.projy', 'e', (0, {0: 'NONE', 1: 'X', 2: 'Y', 3: 'Z'}), 'Y'),
+        ('texture_mapping.mapping_z', 'storage.base.tex_mapping.projz', 'e', (0, {0: 'NONE', 1: 'X', 2: 'Y', 3: 'Z'}), 'Z'),
+        ('texture_mapping.mapping', 'storage.base.tex_mapping.mapping', 'e', (0, {0: 'FLAT', 1: 'CUBE', 2: 'TUBE', 3: 'SPHERE'}), 'FLAT'),
+        ('color_mapping.use_color_ramp', 'storage.base.color_mapping.flag', 'b', (1, False), False),
+        ('color_mapping.brightness', 'storage.base.color_mapping.bright', 'v', None, 1.0),
+        ('color_mapping.contrast', 'storage.base.color_mapping.contrast', 'v', None, 1.0),
+        ('color_mapping.saturation', 'storage.base.color_mapping.saturation', 'v', None, 1.0),
+        ('color_mapping.blend_type', 'storage.base.color_mapping.blend_type', 'e', (0, {0: 'MIX', 1: 'MULTIPLY', 2: 'ADD', 3: 'SUBTRACT', 4: 'DIVIDE', 5: 'DARKEN', 6: 'DIFFERENCE', 7: 'LIGHTEN', 8: 'SCREEN', 9: 'OVERLAY', 10: 'HUE', 11: 'SATURATION', 12: 'VALUE', 13: 'COLOR', 15: 'SOFT_LIGHT', 16: 'LINEAR_LIGHT'}), 'MIX'),
+        ('color_mapping.blend_color', 'storage.base.color_mapping.blend_color', 'v', None, (0.8, 0.8, 0.8)),
+        ('color_mapping.blend_factor', 'storage.base.color_mapping.blend_factor', 'v', None, 0.0),
     ),
     'NODE/ShaderNodeTexMagic': (
         ('turbulence_depth', 'storage.depth', 'v', None, 2),
+        ('texture_mapping.vector_type', 'storage.base.tex_mapping.type', 'e', (0, {0: 'POINT', 1: 'TEXTURE', 2: 'VECTOR', 3: 'NORMAL'}), 'POINT'),
+        ('texture_mapping.translation', 'storage.base.tex_mapping.loc', 'v', None, (0.0, 0.0, 0.0)),
+        ('texture_mapping.rotation', 'storage.base.tex_mapping.rot', 'v', None, (0.0, 0.0, 0.0)),
+        ('texture_mapping.scale', 'storage.base.tex_mapping.size', 'v', None, (1.0, 1.0, 1.0)),
+        ('texture_mapping.min', 'storage.base.tex_mapping.min', 'v', None, (0.0, 0.0, 0.0)),
+        ('texture_mapping.max', 'storage.base.tex_mapping.max', 'v', None, (1.0, 1.0, 1.0)),
+        ('texture_mapping.use_min', 'storage.base.tex_mapping.flag', 'b', (5, False), False),
+        ('texture_mapping.use_max', 'storage.base.tex_mapping.flag', 'b', (6, False), False),
+        ('texture_mapping.mapping_x', 'storage.base.tex_mapping.projx', 'e', (0, {0: 'NONE', 1: 'X', 2: 'Y', 3: 'Z'}), 'X'),
+        ('texture_mapping.mapping_y', 'storage.base.tex_mapping.projy', 'e', (0, {0: 'NONE', 1: 'X', 2: 'Y', 3: 'Z'}), 'Y'),
+        ('texture_mapping.mapping_z', 'storage.base.tex_mapping.projz', 'e', (0, {0: 'NONE', 1: 'X', 2: 'Y', 3: 'Z'}), 'Z'),
+        ('texture_mapping.mapping', 'storage.base.tex_mapping.mapping', 'e', (0, {0: 'FLAT', 1: 'CUBE', 2: 'TUBE', 3: 'SPHERE'}), 'FLAT'),
+        ('color_mapping.use_color_ramp', 'storage.base.color_mapping.flag', 'b', (1, False), False),
+        ('color_mapping.brightness', 'storage.base.color_mapping.bright', 'v', None, 1.0),
+        ('color_mapping.contrast', 'storage.base.color_mapping.contrast', 'v', None, 1.0),
+        ('color_mapping.saturation', 'storage.base.color_mapping.saturation', 'v', None, 1.0),
+        ('color_mapping.blend_type', 'storage.base.color_mapping.blend_type', 'e', (0, {0: 'MIX', 1: 'MULTIPLY', 2: 'ADD', 3: 'SUBTRACT', 4: 'DIVIDE', 5: 'DARKEN', 6: 'DIFFERENCE', 7: 'LIGHTEN', 8: 'SCREEN', 9: 'OVERLAY', 10: 'HUE', 11: 'SATURATION', 12: 'VALUE', 13: 'COLOR', 15: 'SOFT_LIGHT', 16: 'LINEAR_LIGHT'}), 'MIX'),
+        ('color_mapping.blend_color', 'storage.base.color_mapping.blend_color', 'v', None, (0.8, 0.8, 0.8)),
+        ('color_mapping.blend_factor', 'storage.base.color_mapping.blend_factor', 'v', None, 0.0),
     ),
     'NODE/ShaderNodeTexNoise': (
         ('noise_dimensions', 'storage.dimensions', 'e', (0, {1: '1D', 2: '2D', 3: '3D', 4: '4D'}), '3D'),
         ('noise_type', 'storage.type', 'e', (0, {0: 'MULTIFRACTAL', 1: 'FBM', 2: 'HYBRID_MULTIFRACTAL', 3: 'RIDGED_MULTIFRACTAL', 4: 'HETERO_TERRAIN'}), 'FBM'),
         ('normalize', 'storage.normalize', 'b', (1, False), True),
+        ('texture_mapping.vector_type', 'storage.base.tex_mapping.type', 'e', (0, {0: 'POINT', 1: 'TEXTURE', 2: 'VECTOR', 3: 'NORMAL'}), 'POINT'),
+        ('texture_mapping.translation', 'storage.base.tex_mapping.loc', 'v', None, (0.0, 0.0, 0.0)),
+        ('texture_mapping.rotation', 'storage.base.tex_mapping.rot', 'v', None, (0.0, 0.0, 0.0)),
+        ('texture_mapping.scale', 'storage.base.tex_mapping.size', 'v', None, (1.0, 1.0, 1.0)),
+        ('texture_mapping.min', 'storage.base.tex_mapping.min', 'v', None, (0.0, 0.0, 0.0)),
+        ('texture_mapping.max', 'storage.base.tex_mapping.max', 'v', None, (1.0, 1.0, 1.0)),
+        ('texture_mapping.use_min', 'storage.base.tex_mapping.flag', 'b', (5, False), False),
+        ('texture_mapping.use_max', 'storage.base.tex_mapping.flag', 'b', (6, False), False),
+        ('texture_mapping.mapping_x', 'storage.base.tex_mapping.projx', 'e', (0, {0: 'NONE', 1: 'X', 2: 'Y', 3: 'Z'}), 'X'),
+        ('texture_mapping.mapping_y', 'storage.base.tex_mapping.projy', 'e', (0, {0: 'NONE', 1: 'X', 2: 'Y', 3: 'Z'}), 'Y'),
+        ('texture_mapping.mapping_z', 'storage.base.tex_mapping.projz', 'e', (0, {0: 'NONE', 1: 'X', 2: 'Y', 3: 'Z'}), 'Z'),
+        ('texture_mapping.mapping', 'storage.base.tex_mapping.mapping', 'e', (0, {0: 'FLAT', 1: 'CUBE', 2: 'TUBE', 3: 'SPHERE'}), 'FLAT'),
+        ('color_mapping.use_color_ramp', 'storage.base.color_mapping.flag', 'b', (1, False), False),
+        ('color_mapping.brightness', 'storage.base.color_mapping.bright', 'v', None, 1.0),
+        ('color_mapping.contrast', 'storage.base.color_mapping.contrast', 'v', None, 1.0),
+        ('color_mapping.saturation', 'storage.base.color_mapping.saturation', 'v', None, 1.0),
+        ('color_mapping.blend_type', 'storage.base.color_mapping.blend_type', 'e', (0, {0: 'MIX', 1: 'MULTIPLY', 2: 'ADD', 3: 'SUBTRACT', 4: 'DIVIDE', 5: 'DARKEN', 6: 'DIFFERENCE', 7: 'LIGHTEN', 8: 'SCREEN', 9: 'OVERLAY', 10: 'HUE', 11: 'SATURATION', 12: 'VALUE', 13: 'COLOR', 15: 'SOFT_LIGHT', 16: 'LINEAR_LIGHT'}), 'MIX'),
+        ('color_mapping.blend_color', 'storage.base.color_mapping.blend_color', 'v', None, (0.8, 0.8, 0.8)),
+        ('color_mapping.blend_factor', 'storage.base.color_mapping.blend_factor', 'v', None, 0.0),
     ),
     'NODE/ShaderNodeTexPointDensity': (
         ('object', 'id', 'r', None, None),
@@ -6926,6 +8340,25 @@ FIELD_MAPS = {
         ('sun_direction', 'storage.sun_direction', 'v', None, (0.0, 0.0, 1.0)),
         ('turbidity', 'storage.turbidity', 'v', None, 2.2),
         ('ground_albedo', 'storage.ground_albedo', 'v', None, 0.3),
+        ('texture_mapping.vector_type', 'storage.base.tex_mapping.type', 'e', (0, {0: 'POINT', 1: 'TEXTURE', 2: 'VECTOR', 3: 'NORMAL'}), 'POINT'),
+        ('texture_mapping.translation', 'storage.base.tex_mapping.loc', 'v', None, (0.0, 0.0, 0.0)),
+        ('texture_mapping.rotation', 'storage.base.tex_mapping.rot', 'v', None, (0.0, 0.0, 0.0)),
+        ('texture_mapping.scale', 'storage.base.tex_mapping.size', 'v', None, (1.0, 1.0, 1.0)),
+        ('texture_mapping.min', 'storage.base.tex_mapping.min', 'v', None, (0.0, 0.0, 0.0)),
+        ('texture_mapping.max', 'storage.base.tex_mapping.max', 'v', None, (1.0, 1.0, 1.0)),
+        ('texture_mapping.use_min', 'storage.base.tex_mapping.flag', 'b', (5, False), False),
+        ('texture_mapping.use_max', 'storage.base.tex_mapping.flag', 'b', (6, False), False),
+        ('texture_mapping.mapping_x', 'storage.base.tex_mapping.projx', 'e', (0, {0: 'NONE', 1: 'X', 2: 'Y', 3: 'Z'}), 'X'),
+        ('texture_mapping.mapping_y', 'storage.base.tex_mapping.projy', 'e', (0, {0: 'NONE', 1: 'X', 2: 'Y', 3: 'Z'}), 'Y'),
+        ('texture_mapping.mapping_z', 'storage.base.tex_mapping.projz', 'e', (0, {0: 'NONE', 1: 'X', 2: 'Y', 3: 'Z'}), 'Z'),
+        ('texture_mapping.mapping', 'storage.base.tex_mapping.mapping', 'e', (0, {0: 'FLAT', 1: 'CUBE', 2: 'TUBE', 3: 'SPHERE'}), 'FLAT'),
+        ('color_mapping.use_color_ramp', 'storage.base.color_mapping.flag', 'b', (1, False), False),
+        ('color_mapping.brightness', 'storage.base.color_mapping.bright', 'v', None, 1.0),
+        ('color_mapping.contrast', 'storage.base.color_mapping.contrast', 'v', None, 1.0),
+        ('color_mapping.saturation', 'storage.base.color_mapping.saturation', 'v', None, 1.0),
+        ('color_mapping.blend_type', 'storage.base.color_mapping.blend_type', 'e', (0, {0: 'MIX', 1: 'MULTIPLY', 2: 'ADD', 3: 'SUBTRACT', 4: 'DIVIDE', 5: 'DARKEN', 6: 'DIFFERENCE', 7: 'LIGHTEN', 8: 'SCREEN', 9: 'OVERLAY', 10: 'HUE', 11: 'SATURATION', 12: 'VALUE', 13: 'COLOR', 15: 'SOFT_LIGHT', 16: 'LINEAR_LIGHT'}), 'MIX'),
+        ('color_mapping.blend_color', 'storage.base.color_mapping.blend_color', 'v', None, (0.8, 0.8, 0.8)),
+        ('color_mapping.blend_factor', 'storage.base.color_mapping.blend_factor', 'v', None, 0.0),
     ),
     'NODE/ShaderNodeTexSky@4': (
         ('sky_type', 'storage.sky_model', 'e', (0, {0: 'PREETHAM', 1: 'HOSEK_WILKIE', 2: ('SINGLE_SCATTERING', 'NISHITA'), 3: 'MULTIPLE_SCATTERING'}), None),
@@ -6940,19 +8373,76 @@ FIELD_MAPS = {
         ('sun_direction', 'storage.sun_direction', 'v', None, (0.0, 0.0, 1.0)),
         ('turbidity', 'storage.turbidity', 'v', None, 2.2),
         ('ground_albedo', 'storage.ground_albedo', 'v', None, 0.3),
-        ('dust_density', 'storage.dust_density', 'v', None, 1.0),
+        ('texture_mapping.vector_type', 'storage.base.tex_mapping.type', 'e', (0, {0: 'POINT', 1: 'TEXTURE', 2: 'VECTOR', 3: 'NORMAL'}), 'POINT'),
+        ('texture_mapping.translation', 'storage.base.tex_mapping.loc', 'v', None, (0.0, 0.0, 0.0)),
+        ('texture_mapping.rotation', 'storage.base.tex_mapping.rot', 'v', None, (0.0, 0.0, 0.0)),
+        ('texture_mapping.scale', 'storage.base.tex_mapping.size', 'v', None, (1.0, 1.0, 1.0)),
+        ('texture_mapping.min', 'storage.base.tex_mapping.min', 'v', None, (0.0, 0.0, 0.0)),
+        ('texture_mapping.max', 'storage.base.tex_mapping.max', 'v', None, (1.0, 1.0, 1.0)),
+        ('texture_mapping.use_min', 'storage.base.tex_mapping.flag', 'b', (5, False), False),
+        ('texture_mapping.use_max', 'storage.base.tex_mapping.flag', 'b', (6, False), False),
+        ('texture_mapping.mapping_x', 'storage.base.tex_mapping.projx', 'e', (0, {0: 'NONE', 1: 'X', 2: 'Y', 3: 'Z'}), 'X'),
+        ('texture_mapping.mapping_y', 'storage.base.tex_mapping.projy', 'e', (0, {0: 'NONE', 1: 'X', 2: 'Y', 3: 'Z'}), 'Y'),
+        ('texture_mapping.mapping_z', 'storage.base.tex_mapping.projz', 'e', (0, {0: 'NONE', 1: 'X', 2: 'Y', 3: 'Z'}), 'Z'),
+        ('texture_mapping.mapping', 'storage.base.tex_mapping.mapping', 'e', (0, {0: 'FLAT', 1: 'CUBE', 2: 'TUBE', 3: 'SPHERE'}), 'FLAT'),
+        ('color_mapping.use_color_ramp', 'storage.base.color_mapping.flag', 'b', (1, False), False),
+        ('color_mapping.brightness', 'storage.base.color_mapping.bright', 'v', None, 1.0),
+        ('color_mapping.contrast', 'storage.base.color_mapping.contrast', 'v', None, 1.0),
+        ('color_mapping.saturation', 'storage.base.color_mapping.saturation', 'v', None, 1.0),
+        ('color_mapping.blend_type', 'storage.base.color_mapping.blend_type', 'e', (0, {0: 'MIX', 1: 'MULTIPLY', 2: 'ADD', 3: 'SUBTRACT', 4: 'DIVIDE', 5: 'DARKEN', 6: 'DIFFERENCE', 7: 'LIGHTEN', 8: 'SCREEN', 9: 'OVERLAY', 10: 'HUE', 11: 'SATURATION', 12: 'VALUE', 13: 'COLOR', 15: 'SOFT_LIGHT', 16: 'LINEAR_LIGHT'}), 'MIX'),
+        ('color_mapping.blend_color', 'storage.base.color_mapping.blend_color', 'v', None, (0.8, 0.8, 0.8)),
+        ('color_mapping.blend_factor', 'storage.base.color_mapping.blend_factor', 'v', None, 0.0),
+        ('aerosol_density|dust_density', 'storage.dust_density', 'v', None, 1.0),
     ),
     'NODE/ShaderNodeTexVoronoi': (
         ('voronoi_dimensions', 'storage.dimensions', 'e', (0, {1: '1D', 2: '2D', 3: '3D', 4: '4D'}), '3D'),
         ('distance', 'storage.distance', 'e', (0, {0: 'EUCLIDEAN', 1: 'MANHATTAN', 2: 'CHEBYCHEV', 3: 'MINKOWSKI'}), 'EUCLIDEAN'),
         ('feature', 'storage.feature', 'e', (0, {0: 'F1', 1: 'F2', 2: 'SMOOTH_F1', 3: 'DISTANCE_TO_EDGE', 4: 'N_SPHERE_RADIUS'}), 'F1'),
         ('normalize', 'storage.normalize', 'b', (1, False), False),
+        ('texture_mapping.vector_type', 'storage.base.tex_mapping.type', 'e', (0, {0: 'POINT', 1: 'TEXTURE', 2: 'VECTOR', 3: 'NORMAL'}), 'POINT'),
+        ('texture_mapping.translation', 'storage.base.tex_mapping.loc', 'v', None, (0.0, 0.0, 0.0)),
+        ('texture_mapping.rotation', 'storage.base.tex_mapping.rot', 'v', None, (0.0, 0.0, 0.0)),
+        ('texture_mapping.scale', 'storage.base.tex_mapping.size', 'v', None, (1.0, 1.0, 1.0)),
+        ('texture_mapping.min', 'storage.base.tex_mapping.min', 'v', None, (0.0, 0.0, 0.0)),
+        ('texture_mapping.max', 'storage.base.tex_mapping.max', 'v', None, (1.0, 1.0, 1.0)),
+        ('texture_mapping.use_min', 'storage.base.tex_mapping.flag', 'b', (5, False), False),
+        ('texture_mapping.use_max', 'storage.base.tex_mapping.flag', 'b', (6, False), False),
+        ('texture_mapping.mapping_x', 'storage.base.tex_mapping.projx', 'e', (0, {0: 'NONE', 1: 'X', 2: 'Y', 3: 'Z'}), 'X'),
+        ('texture_mapping.mapping_y', 'storage.base.tex_mapping.projy', 'e', (0, {0: 'NONE', 1: 'X', 2: 'Y', 3: 'Z'}), 'Y'),
+        ('texture_mapping.mapping_z', 'storage.base.tex_mapping.projz', 'e', (0, {0: 'NONE', 1: 'X', 2: 'Y', 3: 'Z'}), 'Z'),
+        ('texture_mapping.mapping', 'storage.base.tex_mapping.mapping', 'e', (0, {0: 'FLAT', 1: 'CUBE', 2: 'TUBE', 3: 'SPHERE'}), 'FLAT'),
+        ('color_mapping.use_color_ramp', 'storage.base.color_mapping.flag', 'b', (1, False), False),
+        ('color_mapping.brightness', 'storage.base.color_mapping.bright', 'v', None, 1.0),
+        ('color_mapping.contrast', 'storage.base.color_mapping.contrast', 'v', None, 1.0),
+        ('color_mapping.saturation', 'storage.base.color_mapping.saturation', 'v', None, 1.0),
+        ('color_mapping.blend_type', 'storage.base.color_mapping.blend_type', 'e', (0, {0: 'MIX', 1: 'MULTIPLY', 2: 'ADD', 3: 'SUBTRACT', 4: 'DIVIDE', 5: 'DARKEN', 6: 'DIFFERENCE', 7: 'LIGHTEN', 8: 'SCREEN', 9: 'OVERLAY', 10: 'HUE', 11: 'SATURATION', 12: 'VALUE', 13: 'COLOR', 15: 'SOFT_LIGHT', 16: 'LINEAR_LIGHT'}), 'MIX'),
+        ('color_mapping.blend_color', 'storage.base.color_mapping.blend_color', 'v', None, (0.8, 0.8, 0.8)),
+        ('color_mapping.blend_factor', 'storage.base.color_mapping.blend_factor', 'v', None, 0.0),
     ),
     'NODE/ShaderNodeTexWave': (
         ('wave_type', 'storage.wave_type', 'e', (0, {0: 'BANDS', 1: 'RINGS'}), 'BANDS'),
         ('bands_direction', 'storage.bands_direction', 'e', (0, {0: 'X', 1: 'Y', 2: 'Z', 3: 'DIAGONAL'}), 'X'),
         ('rings_direction', 'storage.rings_direction', 'e', (0, {0: 'X', 1: 'Y', 2: 'Z', 3: 'SPHERICAL'}), 'X'),
         ('wave_profile', 'storage.wave_profile', 'e', (0, {0: 'SIN', 1: 'SAW', 2: 'TRI'}), 'SIN'),
+        ('texture_mapping.vector_type', 'storage.base.tex_mapping.type', 'e', (0, {0: 'POINT', 1: 'TEXTURE', 2: 'VECTOR', 3: 'NORMAL'}), 'POINT'),
+        ('texture_mapping.translation', 'storage.base.tex_mapping.loc', 'v', None, (0.0, 0.0, 0.0)),
+        ('texture_mapping.rotation', 'storage.base.tex_mapping.rot', 'v', None, (0.0, 0.0, 0.0)),
+        ('texture_mapping.scale', 'storage.base.tex_mapping.size', 'v', None, (1.0, 1.0, 1.0)),
+        ('texture_mapping.min', 'storage.base.tex_mapping.min', 'v', None, (0.0, 0.0, 0.0)),
+        ('texture_mapping.max', 'storage.base.tex_mapping.max', 'v', None, (1.0, 1.0, 1.0)),
+        ('texture_mapping.use_min', 'storage.base.tex_mapping.flag', 'b', (5, False), False),
+        ('texture_mapping.use_max', 'storage.base.tex_mapping.flag', 'b', (6, False), False),
+        ('texture_mapping.mapping_x', 'storage.base.tex_mapping.projx', 'e', (0, {0: 'NONE', 1: 'X', 2: 'Y', 3: 'Z'}), 'X'),
+        ('texture_mapping.mapping_y', 'storage.base.tex_mapping.projy', 'e', (0, {0: 'NONE', 1: 'X', 2: 'Y', 3: 'Z'}), 'Y'),
+        ('texture_mapping.mapping_z', 'storage.base.tex_mapping.projz', 'e', (0, {0: 'NONE', 1: 'X', 2: 'Y', 3: 'Z'}), 'Z'),
+        ('texture_mapping.mapping', 'storage.base.tex_mapping.mapping', 'e', (0, {0: 'FLAT', 1: 'CUBE', 2: 'TUBE', 3: 'SPHERE'}), 'FLAT'),
+        ('color_mapping.use_color_ramp', 'storage.base.color_mapping.flag', 'b', (1, False), False),
+        ('color_mapping.brightness', 'storage.base.color_mapping.bright', 'v', None, 1.0),
+        ('color_mapping.contrast', 'storage.base.color_mapping.contrast', 'v', None, 1.0),
+        ('color_mapping.saturation', 'storage.base.color_mapping.saturation', 'v', None, 1.0),
+        ('color_mapping.blend_type', 'storage.base.color_mapping.blend_type', 'e', (0, {0: 'MIX', 1: 'MULTIPLY', 2: 'ADD', 3: 'SUBTRACT', 4: 'DIVIDE', 5: 'DARKEN', 6: 'DIFFERENCE', 7: 'LIGHTEN', 8: 'SCREEN', 9: 'OVERLAY', 10: 'HUE', 11: 'SATURATION', 12: 'VALUE', 13: 'COLOR', 15: 'SOFT_LIGHT', 16: 'LINEAR_LIGHT'}), 'MIX'),
+        ('color_mapping.blend_color', 'storage.base.color_mapping.blend_color', 'v', None, (0.8, 0.8, 0.8)),
+        ('color_mapping.blend_factor', 'storage.base.color_mapping.blend_factor', 'v', None, 0.0),
     ),
     'NODE/ShaderNodeTexWhiteNoise': (
         ('noise_dimensions', 'custom1', 'e', (0, {1: '1D', 2: '2D', 3: '3D', 4: '4D'}), '3D'),
@@ -6991,12 +8481,56 @@ FIELD_MAPS = {
     'NODE/ShaderNodeWireframe': (
         ('use_pixel_size', 'custom1', 'b', (1, False), False),
     ),
+    'NODE/TextureNodeBricks': (
+        ('offset', 'custom3', 'v', None, 0.5),
+        ('offset_frequency', 'custom1', 'v', None, 0),
+        ('squash', 'custom4', 'v', None, 1.0),
+        ('squash_frequency', 'custom2', 'v', None, 0),
+    ),
+    'NODE/TextureNodeCombineColor': (
+        ('mode', 'custom1', 'e', (0, {0: 'RGB', 1: 'HSV', 2: 'HSL'}), 'RGB'),
+    ),
+    'NODE/TextureNodeCurveTime@4': (
+        ('frame_start', 'custom1', 'v', None, 1),
+        ('frame_end', 'custom2', 'v', None, 250),
+    ),
+    'NODE/TextureNodeGroup': (
+        ('node_tree', 'id', 'r', None, None),
+    ),
+    'NODE/TextureNodeImage': (
+        ('image', 'id', 'r', None, None),
+        ('image_user.use_auto_refresh', 'storage.flag', 'b', (1, False), True),
+        ('image_user.use_cyclic', 'storage.cycl', 'b', (1, False), False),
+        ('image_user.frame_duration', 'storage.frames', 'v', None, 0),
+        ('image_user.frame_offset', 'storage.offset', 'v', None, 0),
+        ('image_user.frame_start', 'storage.sfra', 'v', None, 1),
+        ('image_user.tile', 'storage.tile', 'v', None, 0),
+    ),
+    'NODE/TextureNodeMath': (
+        ('operation', 'custom1', 'e', (0, {0: 'ADD', 1: 'SUBTRACT', 2: 'MULTIPLY', 3: 'DIVIDE', 4: 'SINE', 5: 'COSINE', 6: 'TANGENT', 7: 'ARCSINE', 8: 'ARCCOSINE', 9: 'ARCTANGENT', 10: 'POWER', 11: 'LOGARITHM', 12: 'MINIMUM', 13: 'MAXIMUM', 14: 'ROUND', 15: 'LESS_THAN', 16: 'GREATER_THAN', 17: 'MODULO', 18: 'ABSOLUTE', 19: 'ARCTAN2', 20: 'FLOOR', 21: 'CEIL', 22: 'FRACT', 23: 'SQRT', 24: 'INVERSE_SQRT', 25: 'SIGN', 26: 'EXPONENT', 27: 'RADIANS', 28: 'DEGREES', 29: 'SINH', 30: 'COSH', 31: 'TANH', 32: 'TRUNC', 33: 'SNAP', 34: 'WRAP', 35: 'COMPARE', 36: 'MULTIPLY_ADD', 37: 'PINGPONG', 38: 'SMOOTH_MIN', 39: 'SMOOTH_MAX', 40: 'FLOORED_MODULO'}), 'ADD'),
+        ('use_clamp', 'custom2', 'b', (1, False), False),
+    ),
+    'NODE/TextureNodeMixRGB': (
+        ('blend_type', 'custom1', 'e', (0, {0: 'MIX', 1: 'ADD', 2: 'MULTIPLY', 3: 'SUBTRACT', 4: 'SCREEN', 5: 'DIVIDE', 6: 'DIFFERENCE', 7: 'DARKEN', 8: 'LIGHTEN', 9: 'OVERLAY', 10: 'DODGE', 11: 'BURN', 12: 'HUE', 13: 'SATURATION', 14: 'VALUE', 15: 'COLOR', 16: 'SOFT_LIGHT', 17: 'LINEAR_LIGHT', 18: 'EXCLUSION'}), 'MIX'),
+        ('use_alpha', 'custom2', 'b', (1, False), False),
+        ('use_clamp', 'custom2', 'b', (2, False), False),
+    ),
+    'NODE/TextureNodeSeparateColor': (
+        ('mode', 'custom1', 'e', (0, {0: 'RGB', 1: 'HSV', 2: 'HSL'}), 'RGB'),
+    ),
+    'NODE/TextureNodeTexture': (
+        ('texture', 'id', 'r', None, None),
+        ('node_output', 'custom1', 'v', None, 0),
+    ),
     'OBJECT': (
+        ('use_camera_lock_parent', 'transflag', 'b', (1, False), False),
         ('track_axis', 'trackflag', 'e', (0, {0: 'POS_X', 1: 'POS_Y', 2: 'POS_Z', 3: 'NEG_X', 4: 'NEG_Y', 5: 'NEG_Z'}), 'POS_Y'),
         ('up_axis', 'upflag', 'e', (0, {0: 'X', 1: 'Y', 2: 'Z'}), 'Z'),
         ('delta_rotation_quaternion', 'dquat', 'v', None, (1.0, 0.0, 0.0, 0.0)),
         ('lock_location', 'protectflag', 'B', ((1, 2, 4), False), (False, False, False)),
         ('lock_rotation', 'protectflag', 'B', ((8, 16, 32), False), (False, False, False)),
+        ('lock_rotation_w', 'protectflag', 'b', (512, False), False),
+        ('lock_rotations_4d', 'protectflag', 'b', (1024, False), True),
         ('lock_scale', 'protectflag', 'B', ((64, 128, 256), False), (False, False, False)),
         ('empty_display_type', 'empty_drawtype', 'e', (0, {1: 'ARROWS', 2: 'PLAIN_AXES', 3: 'CIRCLE', 4: 'SINGLE_ARROW', 5: 'CUBE', 6: 'SPHERE', 7: 'CONE', 8: 'IMAGE'}), 'PLAIN_AXES'),
         ('empty_display_size', 'empty_drawsize', 'v', None, 1.0),
@@ -7004,11 +8538,18 @@ FIELD_MAPS = {
         ('empty_image_depth', 'empty_image_depth', 'e', (0, {0: 'DEFAULT', 1: 'FRONT', 2: 'BACK'}), 'DEFAULT'),
         ('show_empty_image_perspective', 'empty_image_visibility_flag', 'b', (1, True), True),
         ('show_empty_image_orthographic', 'empty_image_visibility_flag', 'b', (2, True), True),
+        ('show_empty_image_only_axis_aligned', 'empty_image_visibility_flag', 'b', (16, False), False),
         ('use_empty_image_alpha', 'empty_image_flag', 'b', (1, False), False),
         ('empty_image_side', 'empty_image_visibility_flag', 'e', (12, {0: 'DOUBLE_SIDED', 4: 'FRONT', 8: 'BACK'}), 'DOUBLE_SIDED'),
+        ('add_rest_position_attribute', 'modifier_flag', 'b', (1, False), False),
         ('pass_index', 'index', 'v', None, 0),
         ('color', 'col', 'v', None, (1.0, 1.0, 1.0, 1.0)),
+        ('use_simulation_cache', 'flag', 'b', (2048, False), True),
         ('hide_select', 'restrictflag', 'b', (2, False), False),
+        ('hide_probe_volume', 'restrictflag', 'b', (2048, False), False),
+        ('hide_probe_sphere', 'restrictflag', 'b', (4096, False), False),
+        ('hide_probe_plane', 'restrictflag', 'b', (8192, False), False),
+        ('hide_surface_pick', 'restrictflag', 'b', (16384, False), False),
         ('show_instancer_for_render', 'duplicator_visibility_flag', 'b', (2, False), True),
         ('show_instancer_for_viewport', 'duplicator_visibility_flag', 'b', (1, False), True),
         ('visible_camera', 'restrictflag', 'b', (8, True), True),
@@ -7034,6 +8575,13 @@ FIELD_MAPS = {
         ('show_all_edges', 'dtx', 'b', (256, False), False),
         ('show_transparent', 'dtx', 'b', (128, False), False),
         ('show_in_front', 'dtx', 'b', (64, False), False),
+        ('show_only_shape_key', 'shapeflag', 'b', (1, False), False),
+        ('use_shape_key_edit_mode', 'shapeflag', 'b', (4, False), False),
+        ('shadow_terminator_normal_offset', 'shadow_terminator_normal_offset', 'v', None, 0.0),
+        ('shadow_terminator_geometry_offset', 'shadow_terminator_geometry_offset', 'v', None, 0.1),
+        ('shadow_terminator_shading_offset', 'shadow_terminator_shading_offset', 'v', None, 0.0),
+        ('display.show_shadows', 'dtx', 'b', (512, True), True),
+        ('lightgroup', 'lightgroup.name', 's', None, ''),
     ),
     'PARTICLES': (
         ('active_texture_index', 'texact', 'v', None, 0),
@@ -7337,10 +8885,17 @@ FIELD_MAPS = {
     ),
     'SCENE': (
         ('frame_step', 'r.frame_step', 'v', None, 1),
+        ('time_jump_unit', 'r.time_jump_unit', 'e', (0, {0: 'FRAME', 1: 'SECOND'}), 'SECOND'),
+        ('time_jump_delta', 'r.time_jump_delta', 'v', None, 1.0),
+        ('lock_frame_selection_to_range', 'r.flag', 'b', (2, False), False),
         ('use_preview_range', 'r.flag', 'b', (1, False), False),
         ('frame_preview_start', 'r.psfra', 'v', None, 0),
         ('frame_preview_end', 'r.pefra', 'v', None, 0),
         ('show_subframe', 'r.flag', 'b', (8, False), False),
+        ('show_keys_from_selected_only', 'flag', 'b', (16, True), True),
+        ('use_custom_simulation_range', 'flag', 'b', (64, False), False),
+        ('simulation_frame_start', 'simulation_frame_start', 'v', None, 1),
+        ('simulation_frame_end', 'simulation_frame_end', 'v', None, 250),
         ('sync_mode', 'audio.flag', 'e', (2, {0: 'NONE', 2: 'AUDIO_SYNC'}), None),
         ('gravity', 'physics_settings.gravity', 'v', None, (0.0, 0.0, -9.81)),
         ('use_gravity', 'physics_settings.flag', 'b', (1, False), True),
@@ -7514,7 +9069,97 @@ FIELD_MAPS = {
         ('eevee.overscan_size', 'eevee.overscan', 'v', None, 3.0),
         ('eevee.use_raytracing', 'eevee.flag', 'b', (16384, False), False),
         ('eevee.shadow_resolution_scale', 'eevee.shadow_resolution_scale', 'v', None, 1.0),
+        ('render.image_settings.view_settings.look', 'r.im_format.view_settings.look', 's', None, 'None'),
+        ('render.image_settings.view_settings.view_transform', 'r.im_format.view_settings.view_transform', 's', None, None),
+        ('render.image_settings.view_settings.exposure', 'r.im_format.view_settings.exposure', 'v', None, 0.0),
+        ('render.image_settings.view_settings.gamma', 'r.im_format.view_settings.gamma', 'v', None, 1.0),
+        ('render.image_settings.view_settings.use_curve_mapping', 'r.im_format.view_settings.flag', 'b', (1, False), False),
+        ('render.image_settings.view_settings.white_balance_temperature', 'r.im_format.view_settings.temperature', 'v', None, 0.0),
+        ('render.image_settings.view_settings.white_balance_tint', 'r.im_format.view_settings.tint', 'v', None, 0.0),
+        ('render.image_settings.display_settings.display_device', 'r.im_format.display_settings.display_device', 's', None, 'sRGB'),
+        ('render.image_settings.display_settings.emulation', 'r.im_format.display_settings.emulation', 'e', (0, {0: 'AUTO', 1: 'OFF'}), 'AUTO'),
+        ('render.image_settings.stereo_3d_format.display_mode', 'r.im_format.stereo3d_format.display_mode', 'e', (0, {0: 'ANAGLYPH', 1: 'INTERLACE', 3: 'SIDEBYSIDE', 4: 'TOPBOTTOM'}), 'ANAGLYPH'),
+        ('render.image_settings.stereo_3d_format.anaglyph_type', 'r.im_format.stereo3d_format.anaglyph_type', 'e', (0, {0: 'RED_CYAN', 1: 'GREEN_MAGENTA', 2: 'YELLOW_BLUE'}), 'RED_CYAN'),
+        ('render.image_settings.stereo_3d_format.interlace_type', 'r.im_format.stereo3d_format.interlace_type', 'e', (0, {0: 'ROW_INTERLEAVED', 1: 'COLUMN_INTERLEAVED', 2: 'CHECKERBOARD_INTERLEAVED'}), 'ROW_INTERLEAVED'),
+        ('render.image_settings.stereo_3d_format.use_interlace_swap', 'r.im_format.stereo3d_format.flag', 'b', (1, False), False),
+        ('render.image_settings.stereo_3d_format.use_sidebyside_crosseyed', 'r.im_format.stereo3d_format.flag', 'b', (2, False), False),
+        ('render.image_settings.stereo_3d_format.use_squeezed_frame', 'r.im_format.stereo3d_format.flag', 'b', (4, False), False),
+        ('render.ffmpeg.format', 'r.ffcodecdata.type', 'e', (0, {0: 'MPEG1', 1: 'MPEG2', 2: 'MPEG4', 3: 'AVI', 4: 'QUICKTIME', 5: 'DV', 8: 'FLASH', 9: 'MKV', 10: 'OGG', 12: 'WEBM'}), 'MPEG1'),
+        ('render.ffmpeg.codec', 'r.ffcodecdata.codec', 'e', (0, {0: 'NONE', 1: 'MPEG1', 2: 'MPEG2', 12: 'MPEG4', 21: 'FLASH', 24: 'DV', 25: 'HUFFYUV', 27: 'H264', 30: 'THEORA', 33: 'FFV1', 55: 'QTRLE', 61: 'PNG', 99: 'DNXHD', 147: 'PRORES', 167: 'WEBM', 173: 'H265', 226: 'AV1'}), 'NONE'),
+        ('render.ffmpeg.video_bitrate', 'r.ffcodecdata.video_bitrate', 'v', None, 0),
+        ('render.ffmpeg.minrate', 'r.ffcodecdata.rc_min_rate', 'v', None, 0),
+        ('render.ffmpeg.maxrate', 'r.ffcodecdata.rc_max_rate', 'v', None, 0),
+        ('render.ffmpeg.muxrate', 'r.ffcodecdata.mux_rate', 'v', None, 0),
+        ('render.ffmpeg.gopsize', 'r.ffcodecdata.gop_size', 'v', None, 0),
+        ('render.ffmpeg.max_b_frames', 'r.ffcodecdata.max_b_frames', 'v', None, 0),
+        ('render.ffmpeg.use_max_b_frames', 'r.ffcodecdata.flags', 'b', (8, False), False),
+        ('render.ffmpeg.buffersize', 'r.ffcodecdata.rc_buffer_size', 'v', None, 0),
+        ('render.ffmpeg.packetsize', 'r.ffcodecdata.mux_packet_size', 'v', None, 0),
+        ('render.ffmpeg.constant_rate_factor', 'r.ffcodecdata.constant_rate_factor', 'e', (0, {-1: 'NONE', 0: 'LOSSLESS', 17: 'PERC_LOSSLESS', 20: 'HIGH', 23: 'MEDIUM', 26: 'LOW', 29: 'VERYLOW', 32: 'LOWEST'}), None),
+        ('render.ffmpeg.ffmpeg_preset', 'r.ffcodecdata.ffmpeg_preset', 'e', (0, {0: '', 10: 'GOOD', 11: 'BEST', 12: 'REALTIME'}), None),
+        ('render.ffmpeg.ffmpeg_prores_profile', 'r.ffcodecdata.ffmpeg_prores_profile', 'e', (0, {0: '422_PROXY', 1: '422_LT', 2: '422_STD', 3: '422_HQ', 4: '4444', 5: '4444_XQ'}), '422_PROXY'),
+        ('render.ffmpeg.use_autosplit', 'r.ffcodecdata.flags', 'b', (2, False), False),
+        ('render.ffmpeg.use_lossless_output', 'r.ffcodecdata.flags', 'b', (4, False), False),
+        ('render.ffmpeg.audio_codec', 'r.ffcodecdata.audio_codec', 'e', (0, {0: 'NONE', 65536: 'PCM', 86016: 'MP2', 86017: 'MP3', 86018: 'AAC', 86019: 'AC3', 86021: 'VORBIS', 86028: 'FLAC', 86076: 'OPUS'}), 'NONE'),
+        ('render.ffmpeg.audio_bitrate', 'r.ffcodecdata.audio_bitrate', 'v', None, 192),
+        ('render.ffmpeg.audio_volume', 'r.ffcodecdata.audio_volume', 'v', None, 1.0),
+        ('render.ffmpeg.audio_mixrate', 'r.ffcodecdata.audio_mixrate', 'v', None, 48000),
+        ('render.ffmpeg.audio_channels', 'r.ffcodecdata.audio_channels', 'e', (0, {1: 'MONO', 2: 'STEREO', 4: 'SURROUND4', 6: 'SURROUND51', 8: 'SURROUND71'}), 'STEREO'),
+        ('render.bake.cage_object', 'r.bake.cage_object', 'r', None, None),
+        ('render.bake.width', 'r.bake.width', 'v', None, 512),
+        ('render.bake.height', 'r.bake.height', 'v', None, 512),
+        ('render.bake.margin', 'r.bake.margin', 'v', None, 16),
+        ('render.bake.margin_type', 'r.bake.margin_type', 'e', (0, {0: 'ADJACENT_FACES', 1: 'EXTEND'}), 'ADJACENT_FACES'),
+        ('render.bake.max_ray_distance', 'r.bake.max_ray_distance', 'v', None, 0.0),
+        ('render.bake.cage_extrusion', 'r.bake.cage_extrusion', 'v', None, 0.0),
+        ('render.bake.normal_space', 'r.bake.normal_space', 'e', (1, {0: 'OBJECT', 1: 'TANGENT'}), 'TANGENT'),
+        ('render.bake.normal_r', 'r.bake.normal_swizzle.0', 'e', (0, {0: 'POS_X', 1: 'POS_Y', 2: 'POS_Z', 3: 'NEG_X', 4: 'NEG_Y', 5: 'NEG_Z'}), 'POS_X'),
+        ('render.bake.normal_g', 'r.bake.normal_swizzle.1', 'e', (0, {0: 'POS_X', 1: 'POS_Y', 2: 'POS_Z', 3: 'NEG_X', 4: 'NEG_Y', 5: 'NEG_Z'}), 'POS_Y'),
+        ('render.bake.normal_b', 'r.bake.normal_swizzle.2', 'e', (0, {0: 'POS_X', 1: 'POS_Y', 2: 'POS_Z', 3: 'NEG_X', 4: 'NEG_Y', 5: 'NEG_Z'}), 'POS_Z'),
+        ('render.bake.target', 'r.bake.target', 'e', (0, {0: 'IMAGE_TEXTURES', 1: 'VERTEX_COLORS'}), 'IMAGE_TEXTURES'),
+        ('render.bake.save_mode', 'r.bake.save_mode', 'e', (0, {0: 'INTERNAL', 1: 'EXTERNAL'}), 'INTERNAL'),
+        ('render.bake.view_from', 'r.bake.view_from', 'e', (0, {0: 'ABOVE_SURFACE', 1: 'ACTIVE_CAMERA'}), 'ABOVE_SURFACE'),
+        ('render.bake.use_selected_to_active', 'r.bake.flag', 'b', (4, False), False),
+        ('render.bake.use_clear', 'r.bake.flag', 'b', (1, False), True),
+        ('render.bake.use_split_materials', 'r.bake.flag', 'b', (512, False), False),
+        ('render.bake.use_automatic_name', 'r.bake.flag', 'b', (1024, False), False),
+        ('render.bake.use_cage', 'r.bake.flag', 'b', (256, False), False),
+        ('render.bake.use_pass_emit', 'r.bake.pass_filter', 'b', (2, False), True),
+        ('render.bake.use_pass_direct', 'r.bake.pass_filter', 'b', (64, False), True),
+        ('render.bake.use_pass_indirect', 'r.bake.pass_filter', 'b', (128, False), True),
+        ('render.bake.use_pass_color', 'r.bake.pass_filter', 'b', (256, False), True),
+        ('render.bake.use_pass_diffuse', 'r.bake.pass_filter', 'b', (4, False), True),
+        ('render.bake.use_pass_glossy', 'r.bake.pass_filter', 'b', (8, False), True),
+        ('render.bake.use_pass_transmission', 'r.bake.pass_filter', 'b', (16, False), True),
+        ('render.bake.displacement_space', 'r.bake.displacement_space', 'e', (1, {0: 'OBJECT', 1: 'TANGENT'}), 'OBJECT'),
+        ('safe_areas.title', 'safe_areas.title', 'v', None, (0.1, 0.05)),
+        ('safe_areas.action', 'safe_areas.action', 'v', None, (0.035, 0.035)),
+        ('safe_areas.title_center', 'safe_areas.title_center', 'v', None, (0.175, 0.05)),
+        ('safe_areas.action_center', 'safe_areas.action_center', 'v', None, (0.15, 0.05)),
+        ('display.light_direction', 'display.light_direction', 'v', None, (0.5773503, 0.5773503, 0.5773503)),
+        ('display.shadow_shift', 'display.shadow_shift', 'v', None, 0.1),
+        ('display.shadow_focus', 'display.shadow_focus', 'v', None, 0.0),
+        ('display.matcap_ssao_distance', 'display.matcap_ssao_distance', 'v', None, 0.2),
+        ('display.matcap_ssao_attenuation', 'display.matcap_ssao_attenuation', 'v', None, 1.0),
+        ('display.matcap_ssao_samples', 'display.matcap_ssao_samples', 'v', None, 16),
+        ('display.render_aa', 'display.render_aa', 'e', (0, {0: 'OFF', 1: 'FXAA', 5: '5', 8: '8', 11: '11', 16: '16', 32: '32'}), '8'),
+        ('display.viewport_aa', 'display.viewport_aa', 'e', (0, {0: 'OFF', 1: 'FXAA', 5: '5', 8: '8', 11: '11', 16: '16', 32: '32'}), 'FXAA'),
+        ('grease_pencil_settings.antialias_threshold', 'grease_pencil_settings.smaa_threshold', 'v', None, 1.0),
+        ('grease_pencil_settings.antialias_threshold_render', 'grease_pencil_settings.smaa_threshold_render', 'v', None, None),
+        ('grease_pencil_settings.aa_samples', 'grease_pencil_settings.aa_samples', 'v', None, None),
+        ('grease_pencil_settings.motion_blur_steps', 'grease_pencil_settings.motion_blur_steps', 'v', None, 8),
+        ('hydra.export_method', 'hydra.export_method', 'e', (0, {0: 'HYDRA', 1: 'USD'}), 'HYDRA'),
         ('render.border_min_x', 'r.border.xmin', 'v', None, 0.0),
+    ),
+    'SCENE@405': (
+        ('view_settings.use_white_balance', 'view_settings.flag', 'b', (4, False), False),
+        ('eevee.use_fast_gi', 'eevee.flag', 'b', (268435456, False), None),
+        ('render.image_settings.view_settings.use_white_balance', 'r.im_format.view_settings.flag', 'b', (4, False), False),
+    ),
+    'SCENE@500': (
+        ('render.image_settings.use_exr_interleave', 'r.im_format.exr_flag', 'b', (1, True), False),
+        ('render.bake.use_multires', 'r.bake.flag', 'b', (16, False), False),
+        ('render.bake.use_lores_mesh', 'r.bake.flag', 'b', (32, False), False),
     ),
     'SOFTBODY': (
         ('friction', 'soft.mediafrict', 'v', None, 0.5),
@@ -7587,6 +9232,7 @@ FIELD_MAPS = {
         ('cone_volume_outer', 'cone_volume_outer', 'v', None, 1.0),
         ('volume', 'volume', 'v', None, 1.0),
         ('pitch', 'pitch', 'v', None, 1.0),
+        ('distance_max', 'distance_max', 'v', None, 3.402823e+38),
     ),
     'SPLINE': (
         ('tilt_interpolation', 'tilt_interp', 'e', (0, {0: 'LINEAR', 1: 'CARDINAL', 2: 'BSPLINE', 3: 'EASE'}), 'LINEAR'),
@@ -7773,6 +9419,17 @@ FIELD_MAPS = {
         ('eevee.use_pass_bloom', 'eevee.render_passes', 'b', (1, False), False),
         ('eevee.use_pass_transparent', 'eevee.render_passes', 'b', (1048576, False), False),
         ('eevee.ambient_occlusion_distance', 'eevee.ambient_occlusion_distance', 'v', None, 10.0),
+        ('freestyle_settings.mode', 'freestyle_config.mode', 'e', (0, {1: 'SCRIPT', 2: 'EDITOR'}), 'EDITOR'),
+        ('freestyle_settings.use_culling', 'freestyle_config.flags', 'b', (32, False), False),
+        ('freestyle_settings.use_suggestive_contours', 'freestyle_config.flags', 'b', (1, False), False),
+        ('freestyle_settings.use_ridges_and_valleys', 'freestyle_config.flags', 'b', (2, False), False),
+        ('freestyle_settings.use_material_boundaries', 'freestyle_config.flags', 'b', (4, False), False),
+        ('freestyle_settings.use_smoothness', 'freestyle_config.flags', 'b', (8, False), False),
+        ('freestyle_settings.use_view_map_cache', 'freestyle_config.flags', 'b', (64, False), False),
+        ('freestyle_settings.as_render_pass', 'freestyle_config.flags', 'b', (128, False), False),
+        ('freestyle_settings.sphere_radius', 'freestyle_config.sphere_radius', 'v', None, 0.1),
+        ('freestyle_settings.kr_derivative_epsilon', 'freestyle_config.dkr_epsilon', 'v', None, 0.0),
+        ('freestyle_settings.crease_angle', 'freestyle_config.crease_angle', 'v', None, 2.346246),
     ),
     'VOLUME': (
         ('is_sequence', 'is_sequence', 'b', (1, False), False),
@@ -7814,6 +9471,7 @@ FIELD_MAPS = {
         ('mist_settings.falloff', 'mistype', 'e', (0, {0: 'QUADRATIC', 1: 'LINEAR', 2: 'INVERSE_QUADRATIC'}), 'QUADRATIC'),
         ('light_settings.ao_factor', 'aoenergy', 'v', None, 1.0),
         ('light_settings.distance', 'aodist', 'v', None, 10.0),
+        ('lightgroup', 'lightgroup.name', 's', None, ''),
     ),
 }
 # END GENERATED FIELD MAPS
@@ -7855,7 +9513,8 @@ def _stored_value(struct_obj, path):
                 return v
         return None
     if "+" in path:
-        vals = tuple(_stored_value(struct_obj, p) for p in path.split("+"))
+        vals = tuple(_stored_value(struct_obj, p) for p in path.split("+")
+                     if p)
         return None if None in vals else vals
     cur = struct_obj
     for part in path.split("."):
@@ -7915,6 +9574,15 @@ def _mapped_value(raw, kind, arg):
     return None
 
 
+def point_cache(cache):
+    """Frames of a physics simulation, as settings of `point_cache`."""
+    return [(f"point_cache.{attr}", int_val(safe_get(cache, field)))
+            for attr, field, default in (
+                ("frame_end", "endframe", 250), ("frame_start", "startframe", 1),
+                ("frame_step", "step", 1))
+            if int_val(safe_get(cache, field)) not in (0, default)]
+
+
 def texture_space(data):
     """Own texture space of a mesh, curve or metaball: the base of
     "Generated" coordinates. Without one Blender computes it."""
@@ -7954,7 +9622,7 @@ def read_mapped(key, struct_obj, groups=()):
                    and 0 < raw <= len(groups) else None)
         else:
             val = _mapped_value(raw, kind, arg)
-        if val is None:
+        if val is None or kind == "e" and val == "":
             continue
         done.add(attr)
         if default is not None and _same_value(val, default):
@@ -7985,7 +9653,10 @@ def _cycles(owner, group, props):
         if prop is None or prop.is_readonly:  # removed in this version
             continue
         if prop.type == 'ENUM':
-            value = next((i.identifier for i in prop.enum_items if i.value == value), None)
+            names = {i.value: i.identifier for i in prop.enum_items} or {  # listed only at runtime
+                'sampling_pattern': {0: 'SOBOL_BURLEY', 1: 'TABULATED_SOBOL', 2: 'BLUE_NOISE', 5: 'AUTOMATIC'},
+            }.get(name, {0: 'AUTO', 2: 'OPTIX', 4: 'OPENIMAGEDENOISE'})
+            value = names.get(value)
             if value is None:
                 continue
         try:
@@ -8027,6 +9698,24 @@ def _layers(mesh, active_uv='', render_uv='', active_color='', render_color=''):
         colors.active_color_name = active_color
     if render_color in colors:
         colors.render_color_index = colors.find(render_color)
+''',
+    "_spline": '''
+def _spline(spline, points, handles=None, **more):
+    """Points of a spline, for Bezier curves with the left and the right
+    handle; more values per point."""
+    data = spline.bezier_points if handles else spline.points
+    if len(data) < len(points):
+        data.add(len(points) - len(data))
+    for p, co in zip(data, points):
+        if handles:
+            p.co, p.handle_left, p.handle_right = co[:3], co[3:6], co[6:]
+        else:
+            p.co = (*co, 1)[:4]
+    if handles:
+        for i, p in enumerate(data):
+            p.handle_left_type, p.handle_right_type = handles[i % len(handles)]
+    for name, values in more.items():
+        data.foreach_set(name, values)
 ''',
     "_grid": '''
 def _grid(curve, rows, columns):
@@ -8197,41 +9886,47 @@ def _set(owner, props):
         for name in parents:
             target = getattr(target, name, None)
         attr = next((a for a in attr.split('|') if hasattr(target, a)), attr)
-        if attr == 'media_type' and not hasattr(target, attr):
+        if attr == 'media_type' and not hasattr(target, attr) or _as_input(target, attr, value):
             continue  # since Blender 5.0
         for v in value if isinstance(value, list) else [value]:
             try:
+                if attr == 'flip_axis' and isinstance(
+                        getattr(target, attr), set):  # up to Blender 4.2
+                    v = {a for a, on in zip('XYZ', v) if on}
                 setattr(target, attr, v)
                 break
             except Exception as e:
                 error = e
         else:
-            if not _as_input(target, attr, value):
-                print(f'Not set: {owner!r}.{path} = {value!r} ({error})')
+            print(f'Not set: {owner!r}.{path} = {value!r} ({error})')
+
+# Settings that are inputs since Blender 4.5 or 5.0, for the nodes used here
+_SETTINGS = {}
 
 def _as_input(node, attr, value):
-    """Many node settings became inputs in Blender 5.0."""
-    if hasattr(node, attr):
+    rules = _SETTINGS.get(getattr(node, 'bl_idname', ''), {}).get(attr)
+    if not rules or bpy.app.version < (4, 5):
         return False
-    def plain(text):
-        return text.upper().replace(' ', '_').replace('-', '_')
-    for s in getattr(node, 'inputs', ()):
-        if not isinstance(value, str):
-            if plain(s.name) in (attr.upper(), attr.upper().removeprefix('USE_')):
-                try:
-                    s.default_value = value
-                    return True
-                except TypeError:
-                    pass
-        elif s.type == 'MENU' and attr.upper().endswith(plain(s.name)):
-            try:
-                s.default_value = '?'
-            except TypeError as e:  # the message lists the entries
-                for name in str(e).split('not found in')[-1].split("'")[1::2]:
-                    if plain(name) == value:
-                        s.default_value = name
-                        return True
-    return False
+    for name, how in rules:
+        socket = next((s for s in node.inputs if s.identifier == name), None)
+        if not hasattr(socket, 'default_value'):  # still a setting only
+            return False
+        old = socket.default_value
+        if isinstance(how, dict):
+            for v in value if isinstance(value, list) else [value]:
+                if v in how:
+                    socket.default_value = how[v]
+                    break
+        elif isinstance(how, float):
+            socket.default_value = value * how if isinstance(old, float) else [value * how] * len(old)
+        elif how[0] == '.':  # x, y or z
+            old[int(how[1])] = value
+        else:
+            socket.default_value = {
+                '=': lambda: value, '!': lambda: not value, '-': lambda: old - value,
+                '+': lambda: (*value, 1), '+ceil': lambda: old + int(-(-value // 1)),
+                'on': lambda: True, '1+': lambda: 1 + value, '1-': lambda: min(1, 1 + value)}[how]()
+    return True
 ''',
     "_new": '''
 def _new(collection, *args, **kwargs):
@@ -8287,11 +9982,18 @@ _RENAMED = {
 }
 
 def _node(tree, idname, name, location, props):
+    folder = props.pop('base_path', None)
     if not hasattr(bpy.types, idname) or idname in _RENAMED and bpy.app.version >= (5, 0):
-        idname, mode = _RENAMED.get(idname, (idname, None))
+        idname, mode = _RENAMED.get(idname, (idname.replace('GeometryNode', 'Node'), None))
         props = {'mode': mode, **props} if mode else props
     node = _new(tree.nodes, idname)
     _set(node, {'name': name, 'location': location, **props})
+    if folder is not None and node and hasattr(node, 'base_path'):
+        node.base_path = folder
+    elif folder is not None and node:  # File Output since Blender 5.0
+        path, sep, name = folder.rpartition('/')
+        layers = node.format.file_format == 'OPEN_EXR_MULTILAYER'
+        node.directory, node.file_name = (path + sep, name) if layers else (folder.rstrip('/') + '/', '')
     return node
 ''',
     "_sock": '''
@@ -8314,9 +10016,31 @@ def _inputs(node, values, sockets='inputs'):
     for key, value in values.items() if node else ():
         s = _sock(getattr(node, sockets), key)
         try:
+            old = getattr(s, 'default_value', None)
+            if hasattr(old, '__len__') and not isinstance(old, str):  # other shape before Blender 5.0
+                if isinstance(value, (int, float)):  # Blur: a factor
+                    value = [value * x if s.name == 'Size' else value for x in old]
+                elif len(value) != len(old):
+                    value = [*value, 0, 0][:len(old)]
             s.default_value = value
         except Exception as e:
             print(f'Not set: {node.name}.{sockets}[{key!r}] = {value!r} ({e})')
+''',
+    "_gamma": '''
+def _gamma(tree, node):
+    """Color Balance (Lift/Gamma/Gain) worked with gamma 2.2 before Blender 5.0."""
+    if bpy.app.version < (5, 0) or not node:
+        return
+    before = [link.from_socket for link in tree.links if link.to_socket == node.inputs['Image']]
+    after = [link.to_socket for link in tree.links if link.from_socket == node.outputs[0]]
+    for gamma, sources, targets in ((1 / 2.2, before, [node.inputs['Image']]), (2.2, [node.outputs[0]] if after else [], after)):
+        if sources:
+            extra = tree.nodes.new('ShaderNodeGamma')
+            extra.location = node.location
+            extra.inputs['Gamma'].default_value = gamma
+            tree.links.new(sources[0], extra.inputs['Color'])
+            for target in targets:
+                tree.links.new(extra.outputs[0], target)
 ''',
     "_items": '''
 def _items(node, name, rows):
@@ -8350,6 +10074,13 @@ def _link(tree, node_a, output, node_b, input):
             tree.links.new(a, b)
         else:
             print(f'Not linked: {node_a.name}[{output!r}] -> {node_b.name}[{input!r}]')
+''',
+    "_hide": '''
+def _hide(node, sockets, keys):
+    for key in keys if node else ():
+        socket = _sock(getattr(node, sockets), key)
+        if socket:
+            socket.hide = True
 ''',
     "_panel": '''
 def _panel(tree, name, description, closed, parent=None):
@@ -8434,7 +10165,8 @@ def _ramp(owner, stops, color_mode, interpolation, hue_interpolation):
 ''',
     "_curves": '''
 def _curves(owner, curves, props=(), attr='mapping'):
-    mapping = getattr(owner, attr, None)
+    mapping = next((m for m in (getattr(owner, a, None) for a in (
+        attr, 'curve', 'falloff_curve')) if m), None)
     if mapping is None:
         return
     for key, value in dict(props).items():
@@ -8460,6 +10192,160 @@ def _profile(profile, points):
     for p, (x, y, first, second) in zip(profile.points, points):
         p.location, p.handle_type_1, p.handle_type_2 = (x, y), first, second
     profile.update()
+''',
+    "_no_nodes": '''
+def _no_nodes(block):
+    """Material or world with its nodes switched off. Since Blender 5.0 they
+    are always on: build the plain look with nodes, as Blender does."""
+    block.use_nodes = False
+    if not block.use_nodes:
+        return
+    nodes, links = block.node_tree.nodes, block.node_tree.links
+    for node in nodes:
+        if hasattr(node, 'is_active_output'):
+            node.is_active_output = False
+    def add(shader, output, target, values):
+        shader, output = nodes.new(shader), nodes.new(output)
+        for name, value in values.items():
+            shader.inputs[name].default_value = value
+        links.new(shader.outputs[0], output.inputs['Surface'])
+        output.target, output.is_active_output = target, True
+    if isinstance(block, bpy.types.World):
+        add('ShaderNodeBackground', 'ShaderNodeOutputWorld', 'ALL', {'Color': (*block.color, 1)})
+        return
+    add('ShaderNodeBsdfPrincipled', 'ShaderNodeOutputMaterial', 'EEVEE', {
+        'Base Color': block.diffuse_color, 'Metallic': block.metallic, 'Roughness': block.roughness})
+    add('ShaderNodeBsdfDiffuse', 'ShaderNodeOutputMaterial', 'CYCLES', {'Color': block.diffuse_color})
+''',
+    "_frame": '''
+def _frame(layer, number, kind='KEYFRAME', sizes=(), shared=None):
+    """New frame of a Grease Pencil layer with strokes of these sizes, or one
+    that shows the drawing of another frame."""
+    if shared is not None:
+        frame = layer.frames.copy(shared, number, instance_drawing=True)
+    else:
+        frame = layer.frames.new(number)
+    frame.keyframe_type = kind
+    if sizes:
+        frame.drawing.add_strokes(sizes)
+    return frame.drawing
+''',
+    "_groups": '''
+def _groups(data, names):
+    """Vertex groups of Grease Pencil data; only objects can add them."""
+    obj = bpy.data.objects.new('groups', data)
+    for name in names:
+        if name not in obj.vertex_groups:
+            obj.vertex_groups.new(name=name)
+    bpy.data.objects.remove(obj)
+''',
+    "_masks": '''
+def _masks(data, layer, rows):
+    """Masks of a Grease Pencil layer: name, 1 = hidden + 2 = inverted."""
+    if hasattr(layer, 'info'):  # up to Blender 4.2
+        for name, _flag in rows:
+            layer.mask_layers.add(data.layers[name])
+    else:
+        obj = bpy.data.objects.new('masks', data)
+        state = _begin(obj)
+        locks = [row.lock for row in data.layers]
+        active, data.layers.active = data.layers.active, layer
+        for name, _flag in rows:
+            bpy.ops.grease_pencil.layer_mask_add(name=name)
+        data.layers.active = active
+        for row, lock in zip(data.layers, locks):  # "Autolock Inactive Layers"
+            row.lock = lock
+        _end(obj, state)
+        bpy.data.objects.remove(obj)
+    for mask, (name, flag) in zip(layer.mask_layers, rows):
+        mask.hide, mask.invert = bool(flag & 1), bool(flag & 2)
+''',
+    "_strokes": '''
+def _strokes(layer, number, kind, pixels, strokes):
+    """Frame of a file up to Blender 4.2; newer versions store the strokes as
+    curves with attributes."""
+    frame = layer.frames.new(number)
+    frame.keyframe_type = kind
+    if hasattr(frame, 'strokes'):
+        for props, points, weights in strokes:
+            stroke = frame.strokes.new()
+            stroke.points.add(len(points['co']) // 3)
+            for name, values in points.items():
+                stroke.points.foreach_set(name, values)
+            _set(stroke, props)
+            for group, point, weight in weights:
+                stroke.points.weight_set(vertex_group_index=group, point_index=point, weight=weight)
+        return
+    strokes = [s for s in strokes if s[1].get('co')]
+    if not strokes:
+        return
+    drawing, sizes = frame.drawing, [len(p['co']) // 3 for _, p, _ in strokes]
+    drawing.add_strokes(sizes)
+    drawing.set_types(type='POLY')
+    def add(name, kind, domain, default, get):
+        values = [v for s, n in zip(strokes, sizes) for v in get(s[0], s[1], n)]
+        if default is None or any(v != default for v in values):
+            _attribute(drawing, name, kind, domain, values)
+    def curve(name, kind, default, old, convert=lambda v: v, start=None):
+        first = default if start is None else start
+        add(name, kind, 'CURVE', default, lambda s, p, n: [convert(s.get(old, first))])
+    add('position', 'FLOAT_VECTOR', 'POINT', None, lambda s, p, n: p['co'])
+    add('radius', 'FLOAT', 'POINT', None, lambda s, p, n: [
+        max(v, 0) * s['line_width'] * pixels / 2000 for v in p.get('pressure', [1] * n)])
+    add('opacity', 'FLOAT', 'POINT', None, lambda s, p, n: p.get('strength', [1] * n))
+    add('delta_time', 'FLOAT', 'POINT', 0, lambda s, p, n: p.get('time', [0] * n))
+    add('rotation', 'FLOAT', 'POINT', 0, lambda s, p, n: p.get('uv_rotation', [0] * n))
+    add('vertex_color', 'FLOAT_COLOR', 'POINT', 0, lambda s, p, n: p.get('vertex_color', [0] * 4 * n))
+    add('fill_color', 'FLOAT_COLOR', 'CURVE', 0, lambda s, p, n: s.get('vertex_color_fill', [0] * 4))
+    curve('material_index', 'INT', None, 'material_index', start=0)
+    curve('cyclic', 'BOOLEAN', False, 'use_cyclic')
+    caps = {'ROUND': 0, 'FLAT': 1}
+    curve('start_cap', 'INT8', 0, 'start_cap_mode', lambda v: caps.get(v, 0))
+    curve('end_cap', 'INT8', 0, 'end_cap_mode', lambda v: caps.get(v, 0))
+    curve('softness', 'FLOAT', 0, 'hardness', lambda v: 1 - v, 1)
+    curve('aspect_ratio', 'FLOAT', 1, 'aspect', lambda v: v[0] / (v[1] or 1), (1, 1))
+    offset, groups = 0, {}
+    for (_props, _points, weights), size in zip(strokes, sizes):
+        for group, point, weight in weights:
+            groups.setdefault(group, ([], []))[0].append(offset + point)
+            groups[group][1].append(weight)
+        offset += size
+    obj = bpy.data.objects.new('groups', layer.id_data)
+    names = [g.name for g in obj.vertex_groups]
+    bpy.data.objects.remove(obj)
+    for group, (points, weights) in groups.items():
+        if group < len(names):
+            drawing.set_vertex_weights(names[group], points, weights)
+    drawing.tag_positions_changed()
+''',
+    "_gp_modifier": '''
+def _gp_modifier(obj, name, kind):
+    """Grease Pencil modifier of a file up to Blender 4.2."""
+    if hasattr(obj, 'grease_pencil_modifiers'):
+        return obj.grease_pencil_modifiers.new(name, kind)
+    kind = {'GP_THICK': 'GP_THICKNESS', 'SHRINKWRAP': 'GP_SHRINKWRAP',
+            'GP_WEIGHT_ANGLE': 'GP_VERTEX_WEIGHT_ANGLE',
+            'GP_WEIGHT_PROXIMITY': 'GP_VERTEX_WEIGHT_PROXIMITY'}.get(kind, kind)
+    return _new(obj.modifiers, name, kind.replace('GP_', 'GREASE_PENCIL_')
+                if kind != 'GP_LINEART' else 'LINEART')
+''',
+    "_segments": '''
+def _segments(obj, modifier, operator, rows):
+    """List of segments of a Grease Pencil modifier; a new one has one."""
+    if modifier is None:
+        return
+    try:
+        with bpy.context.temp_override(object=obj, active_object=obj):
+            while len(modifier.segments) < len(rows):
+                if hasattr(obj, 'grease_pencil_modifiers'):  # up to Blender 4.2
+                    old = {'DASH': 'segment_add', 'TIME': 'time_segment_add'}
+                    getattr(bpy.ops.gpencil, old[modifier.type[3:]])(modifier=modifier.name)
+                else:
+                    getattr(bpy.ops.object, operator)(modifier=modifier.name)
+    except RuntimeError as e:
+        print("Not added: segments of", obj.name, modifier.name, e)
+    for segment, row in zip(modifier.segments, rows):
+        _set(segment, row)
 ''',
     "_bind": '''
 def _bind(obj, name, operator):
@@ -8508,10 +10394,14 @@ def _edge_data(mesh, name, values):
 def _attribute(mesh, name, kind, domain, values):
     try:
         layer = mesh.attributes.get(name) or mesh.attributes.new(name, kind, domain)
-        if values:
-            layer.data.foreach_set('vector' if kind in ('FLOAT2', 'FLOAT_VECTOR') else 'value', values)
+        if kind == 'BYTE_COLOR':
+            for item, *color in zip(layer.data, *[iter(values)] * 4):
+                item.color_srgb = [c / 255 for c in color]
+        elif values:
+            layer.data.foreach_set({'FLOAT2': 'vector', 'FLOAT_VECTOR': 'vector',
+                                    'FLOAT_COLOR': 'color'}.get(kind, 'value'), values)
     except Exception as e:
-        print(f'Not created: attribute {mesh.name}.{name} ({e})')
+        print(f"Not created: attribute {getattr(mesh, 'name', '')}.{name} ({e})")
 ''',
     "_begin": '''
 def _begin(obj):
@@ -8644,7 +10534,9 @@ def _driver(owner, path, index, kind, expression, use_self, variables, curve_dat
 }
 # What each helper needs besides itself
 SCRIPT_HELPER_NEEDS = {
-    "_node": ("_new", "_set"), "_items": ("_set",), "_file_slots": ("_set",), "_interface": ("_set",), "_image": ("_set",), "_inputs": ("_sock",), "_link": ("_sock",),
+    "_node": ("_new", "_set"), "_items": ("_set",), "_file_slots": ("_set",), "_interface": ("_set",), "_image": ("_set",), "_inputs": ("_sock",), "_link": ("_sock",), "_hide": ("_sock",), "_segments": ("_set",),
+    "_masks": ("_begin", "_end"), "_strokes": ("_set", "_attribute"),
+    "_gp_modifier": ("_new",),
     "_driver": ("_set", "_fill_curve", "_modifiers"), "_modifiers": ("_set",),
     "_keys": ("_fill_curve", "_modifiers", "_set", "_use_action"),
     "_nla": ("_set", "_use_action"), "_field": ("_begin", "_end", "_set"),
@@ -8667,6 +10559,7 @@ SOCKETS_RENAMED = {
     "CompositorNodeLevels": ({}, {"Std Dev": "Standard Deviation"}),
     "CompositorNodeRGB": ({}, {"RGBA": "Color"}),
     "CompositorNodeRotate": ({"Degr": "Angle"}, {}),
+    "CompositorNodeSplit": ({"Factor": "Position"}, {}),
     "CompositorNodeZcombine": (
         {"Image": "A", "Z": "Depth A", "Image_001": "B", "Z_001": "Depth B"},
         {"Image": "Result", "Z": "Depth"}),
@@ -8677,13 +10570,18 @@ SOCKETS_RENAMED = {
 for _names in ("R G B", "H S V", "Y Cb Cr", "Y U V"):
     _kind = "".join(n[0] for n in _names.split())
     _parts = dict(zip(_names.split(), ("Red", "Green", "Blue")))
-    SOCKETS_RENAMED[f"CompositorNodeSep{_kind}A"] = ({}, _parts)
-    SOCKETS_RENAMED[f"CompositorNodeComb{_kind}A"] = (_parts, {})
     if _kind in ("RGB", "HSV"):
         SOCKETS_RENAMED[f"ShaderNodeSeparate{_kind}"] = (
             {"Image": "Color"}, _parts)
         SOCKETS_RENAMED[f"ShaderNodeCombine{_kind}"] = (
             _parts, {"Image": "Color"})
+    _parts = {**_parts, "A": "Alpha"}
+    SOCKETS_RENAMED[f"CompositorNodeSep{_kind}A"] = ({}, _parts)
+    SOCKETS_RENAMED[f"CompositorNodeComb{_kind}A"] = (_parts, {})
+# Inputs that older files do not have, and what they did without them
+NEW_INPUTS = {"ShaderNodeBump": ("Filter Width", 1),
+              "CompositorNodeCornerPin": ("Interpolation", "Anisotropic"),
+              "CompositorNodeDisplace": ("Interpolation", "Anisotropic")}
 SOCKETS_BY_POSITION = {"ShaderNodeGroup", "GeometryNodeGroup",
                        "CompositorNodeGroup",
                        "NodeGroupInput", "NodeGroupOutput"}
@@ -8787,11 +10685,21 @@ CURVE_MAPS = {
                ("view_settings.use_curve_mapping", (True,))),),
 }
 CURVE_MAPS.update({
+    "GPMOD/GP_" + kind: ((
+        "custom_curve", "curve_intensity", ("use_custom_curve", (True,))),)
+    for kind in ("COLOR", "NOISE", "OPACITY", "SMOOTH", "TINT")})
+CURVE_MAPS["GPMOD/GP_THICK"] = ((
+    "custom_curve", "curve_thickness", ("use_custom_curve", (True,))),)
+CURVE_MAPS["GPMOD/GP_HOOK"] = ((
+    "custom_curve", "curfalloff", ("falloff_type", ("CURVE",))),)
+CURVE_MAPS.update({
     "MOD/GREASE_PENCIL_" + kind: ((
         "custom_curve", "influence.custom_curve",
         ("use_custom_curve", (True,))),)
-    for kind in ("COLOR", "HOOK", "NOISE", "OPACITY", "SMOOTH", "THICKNESS",
-                 "TINT")})
+    for kind in ("COLOR", "NOISE", "OPACITY", "SMOOTH", "THICKNESS", "TINT")})
+CURVE_MAPS["MOD/GREASE_PENCIL_HOOK"] = tuple(
+    ("custom_curve", "influence.custom_curve", switch) for switch in (
+        ("falloff_type", ("CURVE",)), ("use_custom_curve", (True,))))
 # Modifiers that store how the mesh is attached to a target: DNA fields that
 # show it and the operator that does it again
 BINDINGS = {
@@ -8803,10 +10711,68 @@ BINDINGS = {
 # Modifiers with parts that are not converted
 INCOMPLETE_MODIFIERS = {
     "DYNAMIC_PAINT": "the settings of canvas and brush",
-    "GREASE_PENCIL_DASH": "the list of segments",
-    "GREASE_PENCIL_TIME": "the list of segments",
-    "GREASE_PENCIL_TINT": "the color ramp",
 }
+# Grease Pencil: stored numbers, and names that changed with Blender 4.3
+GP_KEY_TYPES = {0: "KEYFRAME", 1: "EXTREME", 2: "BREAKDOWN", 3: "JITTER",
+                4: "MOVING_HOLD", 5: "GENERATED"}
+GP_CURVE_TYPES = {0: "CATMULL_ROM", 1: "POLY", 2: "BEZIER", 3: "NURBS"}
+GP_OLD_DATA = {
+    "use_stroke_edit_mode", "use_onion_skinning", "stroke_thickness_space",
+    "pixel_factor", "edit_curve_resolution", "use_adaptive_curve_resolution",
+    "curve_edit_threshold", "curve_edit_corner_angle", "use_multiedit",
+    "use_curve_edit", "edit_line_color", "use_ghosts_always", "zdepth_offset"}
+GP_OLD_LAYER = {
+    "thickness", "vertex_paint_opacity", "line_change", "lock_material",
+    "use_solo_mode", "show_points", "show_in_front", "parent_type"}
+GP_LAYER_RENAMED = {"location": "translation|location",
+                    "use_mask_layer": "use_masks|use_mask_layer"}
+GP_OLD_MODIFIERS = {
+    "layer": "tree_node_filter|layer_filter|layer",
+    "material": "material_filter|material",
+    "layer_pass": "layer_pass_filter|layer_pass",
+    "pass_index": "material_pass_filter|pass_index",
+    "vertex_group": "vertex_group_name|vertex_group",
+    "invert_layers": "invert_layer_filter|invert_layers",
+    "invert_materials": "invert_material_filter|invert_materials",
+    "invert_material_pass":
+        "invert_material_pass_filter|invert_material_pass",
+    "invert_vertex": "invert_vertex_group|invert_vertex",
+    "invert_layer_pass": "invert_layer_pass_filter|invert_layer_pass",
+    "random_offset": "stroke_location|random_offset",
+    "random_rotation": "stroke_rotation|random_rotation",
+    "random_scale": "stroke_scale|random_scale",
+    "modify_color": "color_mode|modify_color",
+    "vertex_mode": "color_mode|vertex_mode",
+    "tint_type": "tint_mode|tint_type",
+    "hardness": "hardness_factor|hardness",
+    "use_weight_factor": "use_weight_as_factor|use_weight_factor",
+    "use_normalized_thickness":
+        "use_uniform_thickness|use_normalized_thickness",
+    "use_normalized_opacity": "use_uniform_opacity|use_normalized_opacity",
+}
+# The same settings in newer versions: {old: (new, function of the value)}
+GP_NEW_SETTINGS = {
+    "layer_pass": ("use_layer_pass_filter", bool),
+    "pass_index": ("use_material_pass_filter", bool),
+    "thickness": ("radius", lambda v: v / 2000),
+}
+# Lists of segments: (operator that adds one, enum of the mode, the fields:
+# RNA name, DNA name, default)
+SEGMENT_MODIFIERS = {
+    "GREASE_PENCIL_DASH": ("grease_pencil_dash_modifier_segment_add", (
+        ("name", "name", None), ("dash", "dash", 2), ("gap", "gap", 1),
+        ("radius", "radius", 1.0), ("opacity", "opacity", 1.0),
+        ("material_index", "mat_nr", -1), ("use_cyclic", "flag", False))),
+    "GREASE_PENCIL_TIME": ("grease_pencil_time_modifier_segment_add", (
+        ("name", "name", None), ("segment_start", "segment_start", None),
+        ("segment_end", "segment_end", None),
+        ("segment_repeat", "segment_repeat", None),
+        ("segment_mode", "segment_mode", {
+            0: "NORMAL", 1: "REVERSE", 2: "PINGPONG"}))),
+}
+SEGMENT_MODIFIERS.update({
+    "GP_DASH": SEGMENT_MODIFIERS["GREASE_PENCIL_DASH"],
+    "GP_TIME": SEGMENT_MODIFIERS["GREASE_PENCIL_TIME"]})
 # DNA struct -> bpy.data collection, for references between data-blocks
 DATA_COLLECTIONS = {
     "Object": "objects", "Collection": "collections", "Image": "images",
@@ -8820,7 +10786,9 @@ DATA_COLLECTIONS = {
 }
 # Properties that decide which values others accept are set first.
 SET_FIRST = {k: i for i, k in enumerate((
-    "dimensions", "data_type", "fluid_type", "render.use_preview_range", "display_settings.display_device",
+    "max_x", "min_y", "iterations",  # others are added in Blender 5.0
+    "dimensions", "data_type", "fluid_type", "render.use_preview_range",
+    "display_settings.display_device",
     "view_settings.view_transform", "render.image_settings.media_type",
     "render.image_settings.file_format", "format.media_type",
     "format.file_format"))}
@@ -8832,6 +10800,10 @@ VALUE_IN_OUTPUT_NODES = {
 KNOWN_NODE_TYPES |= {"NodeFrame", "NodeReroute", "NodeGroupInput",
                      "NodeGroupOutput", "ShaderNodeGroup", "GeometryNodeGroup",
                      "CompositorNodeGroup"}
+
+
+def _hidden(sock):
+    return bool(int_val(safe_get(sock, "flag")) & 2)
 
 
 def modifier_bpy_type(class_name):
@@ -8859,9 +10831,6 @@ class Reader:
         self.endian = bf.header.endian.value  # '<' or '>'
         self.ptr_size = 8 if bf.header.arch.value == "Q" else 4
         self.ptr_fmt = self.endian + ("Q" if self.ptr_size == 8 else "I")
-        self.addr_map = {}
-        for blk, off in bf.blocks:
-            self.addr_map[blk.addr] = (blk, off)
         # All blocks per address in file order (for v1 files, where address IDs
         # are assigned anew per ID and can therefore occur several times)
         self.addr_multi = {}
@@ -8872,10 +10841,9 @@ class Reader:
         ov = self.overrides.get(ptr)
         if ov is not None:
             return ov
-        ent = self.addr_map.get(ptr)
-        if not ent:
+        blk, off = self.bf._find_block(ptr, getattr(ptr, "near", None))
+        if blk is None:
             return None, None
-        blk, off = ent
         try:
             return blk, self.bf._read_block(blk, off)
         except Exception:
@@ -8919,14 +10887,16 @@ class Reader:
             o = i * self.ptr_size
             if o + self.ptr_size > len(data):
                 break
-            out.append(struct.unpack_from(self.ptr_fmt, data, o)[0])
+            value = struct.unpack_from(self.ptr_fmt, data, o)[0]
+            near = getattr(ptr, "near", 0)
+            out.append(pointer(value, near) if value and near else value)
         return out
 
     def obj_from_addr(self, ptr):
         if not ptr:
             return None
         try:
-            r = self.bf._from_address(ptr)
+            r = self.bf._from_address(ptr, getattr(ptr, "near", None))
             return r
         except Exception:
             return None
@@ -8970,6 +10940,16 @@ def listbase_items(lb, max_items=1000000):
     if lb is None:
         return []
     return walk_linked(safe_get(lb, "first"), max_items)
+
+
+def linked_by(lb, head):
+    """Items of a list whose link to the next one is in a nested struct."""
+    out, seen, cur = [], set(), safe_get(lb, "first")
+    while cur is not None and id(cur) not in seen:
+        seen.add(id(cur))
+        out.append(cur)
+        cur = safe_get(safe_get(cur, head), "next")
+    return out
 
 
 def simple_scalar(v):
@@ -9355,7 +11335,7 @@ class BlendExporter:
                 "was saved by a newer Blender version. Open it in Blender "
                 "and save it again.") from e
         v = self.bf.header.version
-        self.version_str = f"{v.major}.{v.minor}.{v.rev}"
+        self.version_str = f"{v.major}.{v.minor}"
         self.version = v.major * 100 + v.minor
         self.reader = Reader(self.bf)
 
@@ -9646,6 +11626,8 @@ class BlendExporter:
         The array is found with the file anchor (block offset of the object),
         because address IDs occur several times in v1 files. The tuple of the
         parser is used only if that fails."""
+        if safe_get(ast, "dna_attributes_num") == 0:
+            return [], None  # the address is not valid then
         ptr_arr = ptr_of(ast, "dna_attributes")
         anchor = getattr(obj, "_blk_off", None)
         if ptr_arr:
@@ -9701,7 +11683,7 @@ class BlendExporter:
         if not entries:
             return []
         dom_map = {"vdata": 0, "edata": 1, "pdata": 2, "ldata": 3, "fdata": 2,
-                   "point_data": 0, "curve_data": 4}
+                   "point_data": 0, "curve_data": 4, "layers_data": 6}
         want = dom_map.get(domain)
         is_mesh = safe_get(obj, "totvert") is not None
         counts = {0: int_val(safe_get(obj, "totvert"))
@@ -9709,11 +11691,12 @@ class BlendExporter:
                   1: int_val(safe_get(obj, "totedge")),
                   2: int_val(safe_get(obj, "totpoly")),
                   3: int_val(safe_get(obj, "totloop")),
-                  4: int_val(safe_get(obj, "curve_size"))}
+                  4: int_val(safe_get(obj, "curve_size")),
+                  6: int_val(safe_get(obj, "layer_count"))}
         out = []
         for e in entries:
             adom = e[2]
-            if (is_mesh or want in (0, 4)) and want is not None \
+            if (is_mesh or want in (0, 4, 6)) and want is not None \
                     and adom != want:
                 continue
             out.append(self._make_attr_layer(e, counts.get(adom, 0), arr_off))
@@ -9791,7 +11774,34 @@ class BlendExporter:
         return [tuple(round(c, 6) for c in vals[i:i + 4])
                 for i in range(0, len(vals), 4)], "f"
 
-    def _extract_vertex_groups(self, mesh, totvert):
+    def _read_weights(self, raw, count):
+        """[[(group number, weight)]] per point of a block of MDeformVert."""
+        weights = [[] for _ in range(count)]
+        stride = len(raw) // count
+        ps = self.reader.ptr_size
+        if stride < ps + 8:
+            return weights
+        for i in range(count):
+            o = i * stride
+            dw = struct.unpack_from(self.reader.ptr_fmt, raw, o)[0]
+            totw = struct.unpack_from(self.reader.endian + "i", raw, o + ps)[0]
+            if not dw or not (0 < totw <= 128):
+                continue
+            blk2, raw2 = self.reader.block_bytes(dw)
+            if not raw2:
+                continue
+            lst = []
+            for j in range(totw):
+                if (j + 1) * 8 > len(raw2):
+                    break
+                nr, w = struct.unpack_from(self.reader.endian + "if", raw2, j * 8)
+                if 0 <= nr <= 100000 and w != 0.0:
+                    lst.append((nr, w))
+            if lst:
+                weights[i] = lst
+        return weights
+
+    def _extract_vertex_groups(self, mesh, totvert, field="vdata"):
         """Names and weights of the vertex groups (CD_MDEFORMVERT / old)."""
         names = []
         for vg in listbase_items(safe_get(mesh, "vertex_group_names")):
@@ -9815,7 +11825,7 @@ class BlendExporter:
         if not weights:
             return names, weights
         dvert_ptr = 0
-        for lay in self._cd_layers(mesh, "vdata"):
+        for lay in self._cd_layers(mesh, field):
             if int_val(safe_get(lay, "type")) == 2:  # CD_MDEFORMVERT
                 dvert_ptr = self._layer_data_ptr(lay)
                 break
@@ -9826,29 +11836,7 @@ class BlendExporter:
         blk, raw = self.reader.block_bytes(dvert_ptr)
         if not raw or len(raw) < 4 * totvert:
             return names, weights
-        stride = len(raw) // totvert
-        ps = self.reader.ptr_size
-        if stride < ps + 8:
-            return names, weights
-        for i in range(totvert):
-            o = i * stride
-            dw = struct.unpack_from(self.reader.ptr_fmt, raw, o)[0]
-            totw = struct.unpack_from(self.reader.endian + "i", raw, o + ps)[0]
-            if not dw or not (0 < totw <= 128):
-                continue
-            blk2, raw2 = self.reader.block_bytes(dw)
-            if not raw2:
-                continue
-            lst = []
-            for j in range(totw):
-                if (j + 1) * 8 > len(raw2):
-                    break
-                nr, w = struct.unpack_from(self.reader.endian + "if", raw2, j * 8)
-                if 0 <= nr <= 100000 and w != 0.0:
-                    lst.append((nr, w))
-            if lst:
-                weights[i] = lst
-        return names, weights
+        return names, self._read_weights(raw, totvert)
 
     def _extract_shape_keys(self, mesh, verts):
         """Shape keys: name, special value and only the changed coordinates."""
@@ -10070,26 +12058,33 @@ class BlendExporter:
         other function reads."""
         kinds = {10: ("FLOAT", "f", 1), 11: ("INT", "i", 1),
                  48: ("FLOAT_VECTOR", "f", 3), 49: ("FLOAT2", "f", 2),
-                 50: ("BOOLEAN", "?", 1), 45: ("INT8", "b", 1)}
-        storage = {0: 50, 1: 45, 3: 11, 5: 10, 6: 49, 7: 48}
+                 50: ("BOOLEAN", "?", 1), 45: ("INT8", "b", 1),
+                 46: ("INT32_2D", "i", 2), 52: ("QUATERNION", "f", 4)}
+        storage = {0: 50, 1: 45, 3: 11, 4: 46, 5: 10, 6: 49, 7: 48, 9: 17,
+                   10: 47, 11: 52}
+        is_mesh = safe_get(mesh, "totvert") is not None
+        if not is_mesh:  # meshes: see _extract_colors
+            kinds.update({47: ("FLOAT_COLOR", "f", 4),
+                          17: ("BYTE_COLOR", "B", 4)})
         out = []
         for lay in self._cd_layers(mesh, domain):
             name = cstr(safe_get(lay, "name"))
             if name == ".uv_seam":  # until Blender 4.5
                 name = "uv_seam"
-            if not name or name[0] == "." or name in (
-                    "position", "material_index", "sharp_face"):
+            if not name or name[0] == "." or name == "position" \
+                    or is_mesh and name in ("material_index", "sharp_face"):
                 continue
             code = int_val(safe_get(lay, "type"))
             if isinstance(lay, _AttrLayer):
                 if code == 2:
                     continue
                 code = storage.get(lay.data_type, -lay.data_type)
-            if code in (2, 17, 47, -9, -10) or (code == 49 and domain == "ldata"):
+            if code == 2 or is_mesh and code in (17, 47) \
+                    or code == 49 and domain == "ldata":
                 continue  # vertex groups, colors, UV maps: read elsewhere
             if code not in kinds:
                 if isinstance(lay, _AttrLayer) or code >= 42:
-                    self.warn(f"Mesh '{obj_name(mesh)}': attribute '{name}' "
+                    self.warn(f"'{obj_name(mesh)}': attribute '{name}' "
                               "has a type that is not exported.")
                 continue
             kind, char, dim = kinds[code]
@@ -10140,7 +12135,7 @@ class BlendExporter:
             "shape_keys": [], "color_attributes": [],
             "edges": None, "attributes": [],
             "key_action": None, "key_drivers": [], "key_nla": [],
-            "active": self._active_layers(mesh), "fields": texture_space(mesh),
+            "active": self._active_layers(mesh), "fields": read_mapped("MESH", mesh) + texture_space(mesh),
             "idprops": self.extract_idprops(safe_get(mesh, "id")),
             "fake_user": has_fake_user(mesh),
         }
@@ -10471,6 +12466,8 @@ class BlendExporter:
                             "h2": int_val(safe_get(k, "h2")),
                             "radius": safe_get(k, "radius"),
                             "tilt": safe_get(k, "tilt"),
+                            "weight": safe_get(k, "weight"),
+                            "hide": int_val(safe_get(k, "hide")),
                         })
             else:
                 bp = safe_get(sp, "bp")
@@ -10482,6 +12479,8 @@ class BlendExporter:
                             "co": tuple(vec[:4]) if vec else (0, 0, 0, 1),
                             "radius": safe_get(k, "radius"),
                             "tilt": safe_get(k, "tilt"),
+                            "weight": safe_get(k, "weight"),
+                            "hide": int_val(safe_get(k, "hide")),
                         })
                 else:
                     sinfo["kind"] = SPLINE_TYPE_MAP.get(sinfo["type_int"], "POLY")
@@ -10587,141 +12586,164 @@ class BlendExporter:
             return float(v) if stype == 0 else v
         return simple_scalar(v)
 
+    def _gp_drawing(self, gp, drawing):
+        """Strokes of one drawing: sizes, attributes and vertex weights."""
+        geo = safe_get(drawing, "geometry")
+        points = int_val(safe_get(geo, "point_size"))
+        count = int_val(safe_get(geo, "curve_size"))
+        raw = self.reader.block_bytes(ptr_of(geo, "curve_offsets"))[1] \
+            if count and ptr_of(geo, "curve_offsets") else None
+        offsets = struct.unpack(self.reader.endian + "%di" % (count + 1),
+                                raw[:4 * (count + 1)]) if raw else (0,)
+        proxy = type("_Geometry", (), {
+            "id": safe_get(gp, "id"), "_blk_off": getattr(geo, "_blk_off", None),
+            "totpoint": points, "curve_size": count,
+            "attribute_storage": safe_get(geo, "attribute_storage"),
+            "point_data": safe_get(geo, "point_data"),
+            "curve_data": safe_get(geo, "curve_data"),
+            "vertex_group_names": safe_get(geo, "vertex_group_names")})()
+        positions, attrs = self._cloud_attributes(
+            proxy, "point_data", points, "POINT")
+        attrs = [("POINT", "position", "FLOAT_VECTOR",
+                  [c for p in positions for c in p])] + attrs \
+            + self._cloud_attributes(proxy, "curve_data", count, "CURVE")[1]
+        names, weights = self._extract_vertex_groups(
+            proxy, points, "point_data") if safe_get(
+                proxy.vertex_group_names, "first") is not None else ((), ())
+        groups = {}
+        for i, row in enumerate(weights):
+            for nr, weight in row:
+                if nr < len(names):
+                    groups.setdefault(names[nr], ([], []))[0].append(i)
+                    groups[names[nr]][1].append(weight)
+        return {"sizes": [b - a for a, b in zip(offsets, offsets[1:])],
+                "attributes": attrs, "groups": groups}
+
+    def _gp_old_stroke(self, stroke):
+        """(settings, {point setting: values}, [(group, point, weight)]) of a
+        stroke up to Blender 4.2."""
+        total = int_val(safe_get(stroke, "totpoints"))
+        points = {}
+        ptr = ptr_of(stroke, "points")
+        raw = self.reader.block_bytes(ptr)[1] if total and ptr else None
+        offs, size = self._sdna_field_offsets("bGPDspoint")
+        if raw and offs and len(raw) >= total * size:
+            for attr, field, dim, default in (
+                    ("co", "x", 3, None), ("pressure", "pressure", 1, 1.0),
+                    ("strength", "strength", 1, 1.0), ("time", "time", 1, 0.0),
+                    ("uv_factor", "uv_fac", 1, 0.0),
+                    ("uv_rotation", "uv_rot", 1, 0.0),
+                    ("uv_fill", "uv_fill", 2, 0.0),
+                    ("vertex_color", "vert_color", 4, 0.0)):
+                if field not in offs:
+                    continue
+                fmt = self.reader.endian + "%df" % dim
+                values = [v for i in range(total) for v in struct.unpack_from(
+                    fmt, raw, i * size + offs[field])]
+                if default is None or any(v != default for v in values):
+                    points[attr] = values
+        weights = []
+        ptr = ptr_of(stroke, "dvert")
+        raw = self.reader.block_bytes(ptr)[1] if total and ptr else None
+        for i, row in enumerate(self._read_weights(raw, total) if raw else ()):
+            weights += [(nr, i, weight) for nr, weight in row]
+        fields = read_mapped("GPSTROKE2", stroke)
+        if not any(k == "line_width" for k, _v in fields):
+            fields.append(("line_width", int_val(safe_get(stroke, "thickness"))))
+        return fields, points, weights
+
     def extract_grease_pencil(self, gp):
-        """Read Grease Pencil data: v3 (Blender >= 5.0, CurvesGeometry in
-        drawings) and v2 (bGPdata with lists of layers, frames, strokes)."""
+        """Read Grease Pencil data: the current kind (Blender >= 4.3, drawings
+        with curve geometry) and the old one (layers, frames, strokes)."""
         name = obj_name(gp) or "GreasePencil"
-        info = {"name": name, "version": 3, "layers": [], "drawings": [],
-                "materials": []}
-        arr_ptr = ptr_of(gp, "drawing_array")
-        if arr_ptr:
-            # ---- v3 ----
-            info["version"] = 3
-            arr_size = int_val(safe_get(gp, "drawing_array_size"), 0)
-            for _a in self.reader.decode_ptr_array(arr_ptr, arr_size):
-                _drw = self.reader.obj_from_addr(_a)
-                _geo = safe_get(_drw, "geometry") if _drw is not None else None
-                _pts = []
-                _matidx = None
-                _strokes = []
-                if _geo is not None:
-                    _psize = int_val(safe_get(_geo, "point_size"), 0)
-                    _csize = int_val(safe_get(_geo, "curve_size"), 0)
-                    for _lay in self._cd_layers(_geo, "point_data"):
-                        if cstr(safe_get(_lay, "name")) == "position":
-                            _pts = self._decode_float_layer(
-                                self._layer_data_ptr(_lay), _psize) or []
-                    for _lay in self._cd_layers(_geo, "curve_data"):
-                        if cstr(safe_get(_lay, "name")) == "material_index":
-                            _matidx = self._decode_int_layer(
-                                self._layer_data_ptr(_lay), _csize)
-                    _offp = ptr_of(_geo, "curve_offsets")
-                    _offs = []
-                    if _offp:
-                        _offs = self._decode_int_layer(_offp, _csize + 1,
-                                                       stride=4) or []
-                    if len(_offs) >= 2:
-                        _strokes = [max(0, _offs[i + 1] - _offs[i])
-                                    for i in range(len(_offs) - 1)]
-                    elif _psize:
-                        _strokes = [_psize]
-                info["drawings"].append({
-                    "points": [tuple(p[:3]) for p in _pts],
-                    "strokes": _strokes,
-                    "material_index": _matidx,
-                })
-            _matp = ptr_of(gp, "material_array")
-            _matsz = int_val(safe_get(gp, "material_array_size"), 0)
-            if _matp and _matsz:
-                for _mp in self.reader.decode_ptr_array(_matp, _matsz):
-                    info["materials"].append(
-                        self.reader.name_from_ptr(_mp) if _mp else None)
-
-            def _walk_layer_node(_node, _depth=0):
-                if _node is None or _depth > 8:
-                    return
-                _fs = safe_get(_node, "frames_storage")
-                if _fs is not None:
-                    _base = safe_get(_node, "base")
-                    _lname = cstr(safe_get(_base, "name")) or "Layer"
-                    _frames = []
-                    _sz = int_val(safe_get(_fs, "size"), 0)
-                    _kp = ptr_of(_fs, "keys")
-                    _vp = ptr_of(_fs, "values")
-                    if _sz and _kp and _vp:
-                        _keys = self._decode_int_layer(_kp, _sz, stride=4) or []
-                        # values is an array of GreasePencilFrame structs
-                        # (drawing_index = first int field), not of pointers.
-                        _dis = []
-                        _blk, _raw = self.reader.block_bytes(_vp)
-                        if _raw:
-                            _stride = max(4, len(_raw) // _sz)
-                            for _i in range(_sz):
-                                try:
-                                    _dis.append(struct.unpack_from(
-                                        self.reader.endian + "i", _raw,
-                                        _i * _stride)[0])
-                                except Exception:
-                                    _dis.append(-1)
-                        for _i, _k in enumerate(_keys):
-                            _di = _dis[_i] if _i < len(_dis) else -1
-                            _frames.append((int(_k), int(_di)))
-                    info["layers"].append({"name": _lname, "frames": _frames})
-                else:
-                    for _ch in listbase_items(safe_get(_node, "children")):
-                        _walk_layer_node(_ch, _depth + 1)
-
-            _root = safe_get(gp, "root_group_ptr")
-            if _root is not None:
-                _walk_layer_node(_root)
-                # The root group itself makes no layer entry (only its
-                # children); if the root is a layer, it falls through.
-            if not info["layers"] and info["drawings"]:
-                info["layers"] = [{"name": "Layer",
-                                   "frames": [(1, 0)]}]
-        else:
-            # ---- v2 (old) ----
-            info["version"] = 2
-            _matp = ptr_of(gp, "mat")
-            _totcol = int_val(safe_get(gp, "totcol"), 0)
-            if _matp and _totcol:
-                for _mp in self.reader.decode_ptr_array(_matp, _totcol):
-                    info["materials"].append(
-                        self.reader.name_from_ptr(_mp) if _mp else None)
-            for _lay in listbase_items(safe_get(gp, "layers")):
-                _lname = cstr(safe_get(_lay, "info")) or "Layer"
-                _frames = []
-                for _fr in listbase_items(safe_get(_lay, "frames")):
-                    _fno = int_val(safe_get(_fr, "framenum"), 1)
-                    _strokes = []
-                    for _st in listbase_items(safe_get(_fr, "strokes")):
-                        _tot = int_val(safe_get(_st, "totpoints"), 0)
-                        _pts = []
-                        _prs = []
-                        _pp = ptr_of(_st, "points")
-                        if _pp and _tot:
-                            _blk, _raw = self.reader.block_bytes(_pp)
-                            if _raw:
-                                _stride = max(4, len(_raw) // _tot)
-                                for _i in range(_tot):
-                                    _o = _i * _stride
-                                    try:
-                                        _x, _y, _z, _pr = struct.unpack_from(
-                                            self.reader.endian + "ffff",
-                                            _raw, _o)
-                                    except Exception:
-                                        break
-                                    _pts.append((_x, _y, _z))
-                                    _prs.append(_pr)
-                        _strokes.append({
-                            "points": _pts,
-                            "pressure": _prs,
-                            "mat_nr": int_val(safe_get(_st, "mat_nr"), 0),
-                        })
-                    _frames.append({"frame": _fno, "strokes": _strokes})
-                info["layers"].append({"name": _lname, "frames_v2": _frames})
+        if name in self.gp_data:
+            return self.gp_data[name]
+        old = type(gp).__name__ == "bGPdata"
+        info = {"name": name, "old": old, "layers": [], "drawings": [],
+                "fields": read_mapped("GPDATA2" if old else "GPDATA", gp),
+                "fake_user": has_fake_user(gp), "anim": self._extract_anim(gp),
+                "idprops": self.extract_idprops(safe_get(gp, "id")),
+                "vertex_groups": [cstr(safe_get(g, "name")) for g in
+                                  listbase_items(safe_get(gp, "vertex_group_names"))],
+                "attributes": []}
+        array, size = ("mat", "totcol") if old else (
+            "material_array", "material_array_size" if safe_get(
+                gp, "material_array_size") is not None else "material_array_num")
+        info["materials"] = [
+            self.reader.name_from_ptr(p) if p else None
+            for p in self.reader.decode_ptr_array(
+                ptr_of(gp, array), int_val(safe_get(gp, size)))]
         self.gp_data[name] = info
+        if old:
+            for lay in listbase_items(safe_get(gp, "layers")):
+                fields = read_mapped("GPLAYER2", lay)
+                inverse = safe_get(lay, "inverse")
+                if safe_get(lay, "parent") is not None:
+                    kind = int_val(safe_get(lay, "partype"))
+                    fields += [("parent_type", "BONE" if kind == 7 else
+                                "ARMATURE" if kind == 4 else "OBJECT")]
+                    if kind == 7:
+                        fields += [("parent_bone", cstr(safe_get(lay, "parsubstr")))]
+                info["layers"].append({
+                    "name": cstr(safe_get(lay, "info")) or "Layer",
+                    "kind": "layer", "parent": None, "fields": fields,
+                    "inverse": inverse if safe_get(lay, "parent") is not None
+                    else None,
+                    "masks": self._gp_masks(lay, "mask_layers", "name"),
+                    "frames": [
+                        (int_val(safe_get(fr, "framenum")),
+                         int_val(safe_get(fr, "key_type")),
+                         [self._gp_old_stroke(st) for st in
+                          listbase_items(safe_get(fr, "strokes"))])
+                        for fr in listbase_items(safe_get(lay, "frames"))]})
+            return info
+        for ptr in self.reader.decode_ptr_array(
+                ptr_of(gp, "drawing_array"),
+                int_val(safe_get(gp, "drawing_array_size"))):
+            drawing = self.reader.obj_from_addr(ptr)
+            if drawing is not None and safe_get(drawing, "geometry") is None:
+                self.warn(f"Grease Pencil '{name}': a drawing that belongs to "
+                          "another file is not exported.")
+            info["drawings"].append(self._gp_drawing(gp, drawing))
+
+        def walk(group, parent):
+            for node in linked_by(safe_get(group, "children"), "base"):
+                base = safe_get(node, "base")
+                frames = safe_get(node, "frames_storage")
+                row = {"name": cstr(safe_get(base, "name")) or "Layer",
+                       "kind": "group" if frames is None else "layer",
+                       "parent": parent, "fields": read_mapped(
+                           "GPGROUP" if frames is None else "GPLAYER", node)}
+                info["layers"].append(row)
+                if frames is None:
+                    walk(node, len(info["layers"]) - 1)
+                    continue
+                row["masks"] = self._gp_masks(node, "masks", "layer_name")
+                size = int_val(safe_get(frames, "size"))
+                keys = self._decode_int_layer(
+                    ptr_of(frames, "keys"), size, stride=4) if size else ()
+                raw = self.reader.block_bytes(ptr_of(frames, "values"))[1] \
+                    if size else None
+                offs, step = self._sdna_field_offsets("GreasePencilFrame")
+                row["frames"] = [
+                    (int(key), raw[i * step + offs["type"]],
+                     struct.unpack_from(self.reader.endian + "i", raw,
+                                        i * step + offs["drawing_index"])[0])
+                    for i, key in enumerate(keys or ())] if raw and offs else []
+        walk(safe_get(gp, "root_group_ptr"), None)
+        count = sum(row["kind"] == "layer" for row in info["layers"])
+        info["attributes"] = self._cloud_attributes(type("_Layers", (), {
+            "id": safe_get(gp, "id"), "_blk_off": getattr(gp, "_blk_off", None),
+            "layer_count": count,
+            "attribute_storage": safe_get(gp, "attribute_storage"),
+            "layers_data": safe_get(gp, "layers_data")})(),
+            "layers_data", count, "LAYER")[1]
         return info
+
+    @staticmethod
+    def _gp_masks(layer, field, name):
+        return [(cstr(safe_get(m, name)), int_val(safe_get(m, "flag")) & 3)
+                for m in listbase_items(safe_get(layer, field))]
 
     def _collect_node_groups(self):
         """Read every node group that a material, world, light, modifier or
@@ -10731,6 +12753,7 @@ class BlendExporter:
         trees = [m["nodetree"] for m in self.materials.values()]
         trees += [w["nodetree"] for w in self.worlds.values()]
         trees += [lamp["nodetree"] for lamp in self.lamps.values()]
+        trees += [tex["nodetree"] for tex in self.textures.values()]
         for info in self.objects_info:
             for mod in info.get("modifiers", []):
                 wanted.append((mod.get("refs") or {}).get("node_group"))
@@ -10798,6 +12821,8 @@ class BlendExporter:
             props["use_clip"] = False
         if not flag & 16:
             props["extend"] = "HORIZONTAL"
+        if int_val(safe_get(mapping, "tone")) == 2:
+            props["tone"] = "FILMLIKE"
         clip = safe_get(mapping, "clipr")
         for i, axis in enumerate("xy"):
             for end, default in (("min", 0.0), ("max", 1.0)):
@@ -10828,13 +12853,97 @@ class BlendExporter:
                         self._curve_mapping_props(found)))
         return out
 
+    def _extract_gp_modifiers(self, obj, groups):
+        """Modifiers of Grease Pencil objects up to Blender 4.2."""
+        out = []
+        for cur in linked_by(safe_get(obj, "greasepencil_modifiers"), "modifier"):
+            base = safe_get(cur, "modifier")
+            cls = type(cur).__name__
+            name = cstr(safe_get(base, "name"))
+            key = DNA_CLASS_TYPES.get(cls, "")
+            if not key.startswith("GPMOD/"):
+                self.warn(f"Object '{obj_name(obj)}': the modifier '{name}' "
+                          f"({cls}) is not exported.")
+                continue
+            kind = key[6:]
+            stored = read_mapped(key, cur, groups)
+            extra = {"curves": self._curve_maps(key, cur), "new": [
+                (GP_NEW_SETTINGS[k][0], GP_NEW_SETTINGS[k][1](v))
+                for k, v in stored if k in GP_NEW_SETTINGS
+                and (k != "thickness" or kind == "GP_LINEART")]}
+            if kind == "GP_THICK":  # pixels, now a radius; other default
+                extra["new"].append(
+                    ("thickness", int_val(safe_get(cur, "thickness")) / 2000))
+            alias = dict(GP_OLD_MODIFIERS)
+            if kind == "GP_OPACITY":
+                alias["factor"] = "color_factor|factor"
+            only = {"GP_MIRROR": ("use_clip",),
+                    "GP_LINEART": ("thickness",),
+                    "GP_THICK": ("thickness",),
+                    "GP_TEXTURE": ("vertex_group", "invert_vertex")}.get(kind, ())
+            extra["old"] = [(k, v) for k, v in stored if k in only]
+            fields = [(alias.get(k, k), v) for k, v in stored if k not in only]
+            for attr, field in (("material", "material"),
+                                ("target_material", "target_material"),
+                                ("outline_material", "outline_material")):
+                target = safe_get(cur, field)
+                if target is not None and obj_name(target):
+                    fields.append((GP_OLD_MODIFIERS.get(attr, attr),
+                                   DataRef("Material", obj_name(target))))
+            source = safe_get(cur, "source_collection")
+            if source is not None:
+                fields.append(("source_collection",
+                               DataRef("Collection", obj_name(source))))
+            if kind == "GP_TINT" and int_val(safe_get(cur, "type")) == 1:
+                extra["ramp"] = self._extract_colorband(safe_get(cur, "colorband"))
+            if kind == "GP_HOOK":
+                extra["inverse"] = safe_get(cur, "parentinv")
+            if kind in SEGMENT_MODIFIERS:
+                extra["segments"] = self._modifier_segments(kind, cur)
+            out.append({"name": name, "class": cls, "bpy_type": kind,
+                        "old": True, "props": {}, "refs": {}, "extra": extra,
+                        "fields": fields, "inputs": {}})
+        return out
+
+    @staticmethod
+    def _extract_effects(obj):
+        """Visual effects of Grease Pencil objects: [(name, type, fields)]."""
+        out = []
+        for cur in linked_by(safe_get(obj, "shader_fx"), "shaderfx"):
+            key = DNA_CLASS_TYPES.get(type(cur).__name__, "")
+            if key.startswith("FX/"):
+                out.append((cstr(safe_get(safe_get(cur, "shaderfx"), "name")),
+                            key[3:], read_mapped(key, cur)))
+        return out
+
+    @staticmethod
+    def _modifier_segments(kind, modifier):
+        rows = as_list(safe_get(modifier, "segments_array")
+                       or safe_get(modifier, "segments"))
+        return [{
+            attr: bool(int_val(raw)) if default is False
+            else default.get(int_val(raw), "NORMAL")
+            if isinstance(default, dict) else cstr(raw)
+            if isinstance(raw, bytes) else raw
+            for attr, field, default in SEGMENT_MODIFIERS[kind][1]
+            for raw in [safe_get(row, field)] if raw is not None}
+            for row in rows[:int_val(safe_get(modifier, "segments_num"))
+                            or int_val(safe_get(modifier, "segments_len"))]]
+
     @staticmethod
     def _bevel_profile(profile):
         kinds = {1: "AUTO", 2: "VECTOR", 3: "ALIGN", 5: "FREE", 0: "FREE"}
+        flag = int_val(safe_get(profile, "flag"))
+        preset = int_val(safe_get(profile, "preset"))
+        props = [("preset", ("LINE", "SUPPORTS", "CORNICE", "CROWN", "STEPS")[
+            preset])] if 0 < preset < 5 else []
+        props += [(name, True) for name, bit in (
+            ("use_sample_straight_edges", 4), ("use_sample_even_lengths", 8))
+            if flag & bit]
         return [(safe_get(p, "x"), safe_get(p, "y"),
                  kinds.get(int_val(safe_get(p, "h1")), "AUTO"),
                  kinds.get(int_val(safe_get(p, "h2")), "AUTO"))
-                for p in as_list(safe_get(profile, "path"))]
+                for p in as_list(safe_get(profile, "path"))], props
 
     def extract_nodetree(self, tree):
         result = {"nodes": [], "links": [],
@@ -10868,8 +12977,10 @@ class BlendExporter:
             }
             key = "NODE/" + ninfo["idname"]
             compositor = ninfo["idname"].startswith("CompositorNode")
-            if self.version < 500 and key + "@4" in FIELD_MAPS:
-                key += "@4"
+            older = [n for n in (405, 4) if self.version >= n
+                     and f"{key}@{n}" in FIELD_MAPS]
+            if self.version < 500 and older:
+                key += f"@{older[0]}"
             elif ninfo["idname"] == "CompositorNodeComposite" and \
                     self.version >= 500:
                 ninfo["skip"] = True  # only there for older versions
@@ -10885,7 +12996,7 @@ class BlendExporter:
                     "name": cstr(safe_get(sock, "name")),
                     "identifier": cstr(safe_get(sock, "identifier")),
                     "type": int_val(safe_get(sock, "type")),
-                    "default": dv,
+                    "default": dv, "hide": _hidden(sock),
                     "menu": int_val(safe_get(safe_get(
                         sock, "default_value"), "value"), None)
                     if int_val(safe_get(sock, "type")) == 15 else None,
@@ -10897,7 +13008,7 @@ class BlendExporter:
                 ninfo["outputs"].append({
                     "name": cstr(safe_get(sock, "name")),
                     "identifier": cstr(safe_get(sock, "identifier")),
-                    "default": dv,
+                    "default": dv, "hide": _hidden(sock),
                 })
             ref = data_ref(safe_get(node, "id"))
             if ref is not None and ref.cls in ("NodeTree", "bNodeTree"):
@@ -11010,9 +13121,31 @@ class BlendExporter:
         idname = ninfo["idname"]
         if idname == "CompositorNodeRLayers":
             ninfo["view_layer"] = int_val(safe_get(node, "custom1"))
-        elif idname == "CompositorNodeCryptomatteV2":
-            names = [cstr(safe_get(e, "name")) for e in listbase_items(
-                safe_get(storage, "entries"))]
+        elif idname == "CompositorNodeColorBalance" and self.version < 405:
+            # setting the values of one method changes those of the other
+            fields = dict(ninfo["fields"])
+            names = [("offset", "power", "slope"), ("lift", "gamma", "gain")]
+            if fields.get("correction_method") == "OFFSET_POWER_SLOPE":
+                names.reverse()
+            last = {k: fields.pop(k, (1.0,) * 3 if k != "offset"
+                                  else (0.0,) * 3) for k in names[1]}
+            ninfo["fields"] = [*fields.items(), *last.items()]
+        elif idname == "CompositorNodeChannelMatte" and self.version < 500:
+            # the names of the channels depend on the color space
+            names = {"HSV": "HSV", "YUV": "YGV", "YCC": ("Y", "CB", "CR")}.get(
+                dict(ninfo["fields"]).get("color_space"), "RGB")
+            ninfo["fields"] = [
+                (k, names["RGB".index(v)] if k in (
+                    "matte_channel", "limit_channel") else v)
+                for k, v in ninfo["fields"]]
+        elif idname in ("CompositorNodeCryptomatteV2",
+                        "CompositorNodeCryptomatte"):
+            # an entry without a name is known by its number only
+            names = [cstr(safe_get(e, "name"))
+                     or "<%.9g>" % (safe_get(e, "encoded_hash") or 0.0)
+                     for e in listbase_items(safe_get(storage, "entries"))]
+            ninfo["fields"] = [f for f in ninfo["fields"]
+                               if f != ("layer_name", "")]
             if any(names):
                 ninfo["fields"].append(("matte_id", ",".join(names)))
         elif idname == "CompositorNodeOutputFile" and "items" not in ninfo:
@@ -11210,6 +13343,8 @@ class BlendExporter:
             "nodetree": {"nodes": [], "links": []},
             "idprops": self.extract_idprops(safe_get(mat, "id")),
             "fields": read_mapped("MATERIAL", mat),
+            "gp_style": None if safe_get(mat, "gp_style") is None
+            else read_mapped("GPSTYLE", safe_get(mat, "gp_style")),
             "fake_user": has_fake_user(mat),
             "anim": self._extract_anim(mat),
         }
@@ -11237,6 +13372,7 @@ class BlendExporter:
             "color": _rgb,
             "fields": [],
             "nodetree": self.extract_nodetree(safe_get(lamp, "nodetree")),
+            "use_nodes": safe_get(lamp, "use_nodes"),
             "anim": self._extract_anim(lamp), "fake_user": has_fake_user(lamp),
             "idprops": self.extract_idprops(safe_get(lamp, "id")),
         }
@@ -11389,7 +13525,11 @@ class BlendExporter:
     def extract_texture(self, tex):
         kind = TEXTURE_TYPE_MAP.get(int_val(safe_get(tex, "type")), "NONE")
         ramp = safe_get(tex, "coba")
+        nodes = safe_get(tex, "nodetree") \
+            if self.options.get("include_nodes", True) else None
         self.textures[obj_name(tex)] = {
+            "nodetree": self.extract_nodetree(nodes),
+            "use_nodes": int_val(safe_get(tex, "use_nodes")),
             "type": kind, "fields": read_mapped("TEXTURE/" + kind, tex),
             "ramp": self._extract_colorband(ramp) if ramp is not None and
             int_val(safe_get(tex, "flag")) & 1 else None,
@@ -11862,12 +14002,19 @@ class BlendExporter:
             kind = modifier_bpy_type(cls)
             fields = read_mapped("MOD/" + kind, cur, groups)
             extra = {}
+            material = safe_get(safe_get(cur, "influence"), "material")
+            if material is not None and obj_name(material):
+                fields.append(("material_filter",
+                               DataRef("Material", obj_name(material))))
             if kind == "CLOTH":
                 extra["rest_key"] = int_val(_stored_value(
                     cur, "sim_parms.shapekey_rest"))
+                fields += point_cache(safe_get(cur, "point_cache"))
             if kind == "SOFT_BODY":
                 fields += [("settings." + k, v)
                            for k, v in read_mapped("SOFTBODY", obj, groups)]
+                fields += point_cache(_stored_value(
+                    obj, "soft.shared.ptcache|soft.pointcache"))
             elif kind == "COLLISION":
                 extra["collision"] = read_mapped("COLLISION", obj)
             elif kind == "FLUID":
@@ -11881,7 +14028,8 @@ class BlendExporter:
                 extra["particles"] = {
                     "name": cstr(safe_get(system, "name")),
                     "settings": obj_name(safe_get(system, "part")),
-                    "fields": read_mapped("PARTICLESYSTEM", system, groups)}
+                    "fields": read_mapped("PARTICLESYSTEM", system, groups)
+                    + point_cache(safe_get(system, "pointcache"))}
                 if int_val(safe_get(system, "flag")) & 64:
                     self.warn(f"Object '{obj_name(obj)}': the combed hair of "
                               f"'{extra['particles']['name']}' is not "
@@ -11904,6 +14052,12 @@ class BlendExporter:
                             sys.byteorder == "little"):
                         numbers.byteswap()
                     extra["vertices"] = numbers.tolist()
+            elif kind == "GREASE_PENCIL_TINT" and int_val(
+                    safe_get(cur, "tint_mode")) == 1:
+                extra["ramp"] = self._extract_colorband(
+                    safe_get(cur, "color_ramp"))
+            elif kind in SEGMENT_MODIFIERS:
+                extra["segments"] = self._modifier_segments(kind, cur)
             elif kind in INCOMPLETE_MODIFIERS:
                 self.warn(f"Object '{obj_name(obj)}': "
                           f"{INCOMPLETE_MODIFIERS[kind]} of the modifier "
@@ -11929,7 +14083,7 @@ class BlendExporter:
                 "inputs": inputs,
             })
             cur = safe_get(base, "next")
-        return mods
+        return mods + self._extract_gp_modifiers(obj, groups)
 
     def extract_constraints(self, obj):
         cons = []
@@ -12178,10 +14332,12 @@ class BlendExporter:
         if self.options.get("include_animation", True):
             info["modifiers"] = self.extract_modifiers(obj)
             info["constraints"] = self.extract_constraints(obj)
+            info["effects"] = self._extract_effects(obj)
         else:
             # Modifiers are no animation: always keep them
             info["modifiers"] = self.extract_modifiers(obj)
             info["constraints"] = self.extract_constraints(obj)
+            info["effects"] = self._extract_effects(obj)
 
         # Read the data-block
         if data_obj is not None:
@@ -12241,6 +14397,8 @@ class BlendExporter:
                     info["pose"] = _pd_all
             except Exception as e:
                 self.warn(f"Object '{name}': the pose could not be read: {e}")
+        if int_val(safe_get(obj, "shapenr")) > 1:
+            info["active_key"] = int_val(safe_get(obj, "shapenr")) - 1
         # Vertex groups per object (before 4.0: Object.defbase; newer files
         # store them in the mesh, where they are read)
         if data_cls == "Mesh" and data_obj is not None:
@@ -12322,6 +14480,12 @@ class BlendExporter:
             out += [("use_preview_range", True),
                     ("frame_preview_start", int_val(safe_get(render, "psfra"))),
                     ("frame_preview_end", int_val(safe_get(render, "pefra")))]
+        if int_val(safe_get(sc, "flag")) & 8 and not int_val(
+                _stored_value(sc, "audio.flag")) & 2:
+            out.append(("sync_mode", "FRAME_DROP"))
+        if int_val(safe_get(render, "mode")) & 1 << 19:
+            out += [("render.threads_mode", "FIXED"),
+                    ("render.threads", int_val(safe_get(render, "threads"), 1))]
         cursor = safe_get(sc, "cursor")
         place = safe_get(cursor, "location")
         if isinstance(place, tuple) and any(place):
@@ -12389,6 +14553,8 @@ class BlendExporter:
                 if _rw is not None:
                     try:
                         self.rigid_world = simple_props(_rw) or None
+                        self.rigid_cache = point_cache(_stored_value(
+                            _rw, "shared.pointcache|pointcache"))
                     except Exception as e:
                         self.warn(f"The rigid body world could not be read: {e}")
             self.scenes_info.append({
@@ -12409,7 +14575,10 @@ class BlendExporter:
                     # name of the same view before Blender 2.80
                     (k, "Standard" if v == "Default" and
                      k.endswith("view_transform") else v)
-                    for k, v in read_mapped("SCENE", sc)]
+                    for key in ["SCENE"] + [
+                        k for k in FIELD_MAPS if k.startswith("SCENE@")
+                        and self.version >= int(k[6:])]
+                    for k, v in read_mapped(key, sc)]
                 + self._scene_extras(sc, r),
                 "curves": self._curve_maps("SCENE", sc),
                 "root": self._scene_root(sc),
@@ -12432,6 +14601,7 @@ class BlendExporter:
             wname = obj_name(w) or "World"
             self.worlds[wname] = {
                 "name": wname, "fields": read_mapped("WORLD", w),
+                "use_nodes": safe_get(w, "use_nodes"),
                 "fake_user": has_fake_user(w), "anim": self._extract_anim(w),
                 "idprops": self.extract_idprops(safe_get(w, "id")),
                 "nodetree": self.extract_nodetree(safe_get(w, "nodetree"))
@@ -12616,6 +14786,7 @@ class BlendExporter:
         self._animated = []  # (variable, animation) of all data-blocks
         self._actions_done = {}
         self._bindings = []  # modifiers to bind when everything exists
+        self._settings = {}  # rules of SETTING_INPUTS for the nodes used
         self._late = []    # settings that refer to blocks created later
         self._ready = {"Image", "NodeTree", "bNodeTree"}
         self._obj_vars = {}
@@ -12683,6 +14854,7 @@ class BlendExporter:
         self._gen_grease_pencils(body)
         self._gen_objects(body)
         self._ready.add("Object")
+        self._gen_texture_nodes(body)
         self._gen_particles(body)
         self._gen_armature_bones(body)
         self._gen_modifiers_constraints(body)
@@ -12838,9 +15010,16 @@ class BlendExporter:
                     info["diffuse_color"], (0.8, 0.8, 0.8, 1.0)):
                 ap(f"{mv}.diffuse_color = {vec_repr(info['diffuse_color'], 4)}")
             self._emit_set(ap, mv, info["fields"], f"Material '{name}'")
+            if info["gp_style"] is not None:
+                ap(f"bpy.data.materials.create_gpencil_data({mv})")
+                self._emit_set(ap, f"{mv}.grease_pencil", info["gp_style"],
+                               f"Material '{name}'")
             self._emit_block(ap, mv, info)
             if info["nodetree"].get("nodes"):
                 self._gen_node_tree(L, info["nodetree"], f"nt_m{mi}", f"m{mi}", mv)
+            if info["use_nodes"] is False and self.version < 500 \
+                    and info["gp_style"] is None:
+                ap(f"_no_nodes({mv})")
             self._emit_idprops(ap, mv, info.get("idprops"))
             ap("")
 
@@ -12852,6 +15031,14 @@ class BlendExporter:
             used.update(SCRIPT_HELPER_NEEDS.get(h, ()))
         for name, code in SCRIPT_HELPERS.items():
             if name in used:
+                if name == "_set" and self._settings:
+                    code = code.replace("_SETTINGS = {}", "\n".join(
+                        ["_SETTINGS = {"] + [
+                            f"    {k!r}: {{\n" + "".join(
+                                f"        {a!r}: {v!r},\n"
+                                for a, v in rules.items()) + "    },"
+                            for k, rules in sorted(self._settings.items())]
+                        + ["}"]))
                 for line in code.strip("\n").split("\n"):
                     L.append(line)
                 L.append("")
@@ -12891,7 +15078,7 @@ class BlendExporter:
         """[(key, value)] -> (settable now, settable at the end) with values
         as code. References that cannot be resolved are reported."""
         now, later = [], []
-        for key, v in items:
+        for key, v in sorted(items, key=lambda f: SET_FIRST.get(f[0], 99)):
             if isinstance(v, DataRef):
                 code, ready = self._ref_code(v)
                 if code is None:
@@ -12924,7 +15111,7 @@ class BlendExporter:
         """`head` + comma separated items + `tail`, wrapped."""
         lines, cur = [], ""
         for item in items:
-            if len(cur) + len(item) > 104:
+            if cur and len(cur) + len(item) > 104:
                 lines.append(cur)
                 cur = ""
             cur += item + ", "
@@ -12939,7 +15126,6 @@ class BlendExporter:
 
     def _emit_set(self, ap, var, fields, what="", indent=""):
         """Write a _set() call for mapped fields (see read_mapped)."""
-        fields = sorted(fields, key=lambda f: SET_FIRST.get(f[0], 99))
         now, later = self._split_refs(fields, what or var)
         if now:
             for line in self._call_lines(f"_set({var}, ", now):
@@ -13027,6 +15213,19 @@ class BlendExporter:
             fields = list(node.get("fields") or [])
             if node.get("group"):
                 fields.append(("node_tree", DataRef("NodeTree", node["group"])))
+            inputs = SETTING_INPUTS.get(idname, {}) if self.version < 500 else {}
+            if self.version >= 405:  # settings without a use since then
+                fields = [f for f in fields if inputs.get(f[0]) != ()]
+            used = {k: inputs[k] for k, _v in fields if k in inputs}
+            if idname == "CompositorNodeGlare" and self.version < 405 \
+                    and "size" in used:  # pixels, now a part of the image
+                pixels = max(max(sc["res_x"], sc["res_y"])
+                             for sc in self.scenes_info)
+                used["size"] = (("Size", {
+                    n: float("%.4g" % ((2 ** n + 1) / pixels))
+                    for n in range(1, 10)}),)
+            if used:
+                self._settings.setdefault(idname, {}).update(used)
             now, later = self._split_refs(fields, what)
             loc = vec_repr(tuple(node.get("location") or (0, 0))[:2])
             for line in self._call_lines(
@@ -13040,6 +15239,12 @@ class BlendExporter:
             if node.get("curves"):
                 self._emit_curve_map(ap, nv, node["curves"],
                                      node.get("curve_props"))
+            new, value = NEW_INPUTS.get(idname, ("", None))
+            if new and self.version < 500 and not any(
+                    s["identifier"] == new for s in node["inputs"]) and \
+                    "interpolation" not in dict(fields):
+                ap(f"if {nv} and {new!r} in {nv}.inputs:  # newer Blender")
+                ap(f"    {nv}.inputs[{new!r}].default_value = {value!r}")
             for rna, rows, _ids in node.get("items", ()):
                 self._emit_items(
                     zones.append, f"_items({nv}, {rna!r}, [",
@@ -13095,6 +15300,17 @@ class BlendExporter:
                 (fv, fnode), (tv, tnode) = nodes[fn], nodes[tn]
                 ap(f"_link({ntv}, {fv}, {self._socket_key(fnode, 'outputs', fi)!r}, "
                    f"{tv}, {self._socket_key(tnode, 'inputs', ti)!r})")
+        for nv, node in nodes.values():
+            if node["idname"] == "CompositorNodeColorBalance" and \
+                    self.version < 500 and dict(node["fields"]).get(
+                        "correction_method", "LIFT_GAMMA_GAIN") == "LIFT_GAMMA_GAIN":
+                ap(f"_gamma({ntv}, {nv})")
+        for nv, node in nodes.values():  # linked sockets cannot be hidden
+            for sockets in ("inputs", "outputs"):
+                keys = [self._socket_key(node, sockets, i)
+                        for i, s in enumerate(node[sockets]) if s.get("hide")]
+                if keys:
+                    ap(f"_hide({nv}, {sockets!r}, {keys!r})")
         ap("")
 
     def _gen_node_groups_create(self, L):
@@ -13144,6 +15360,14 @@ class BlendExporter:
                     ap(f"_interface(group_{gi}, {sock['name']!r}, {in_out!r}, "
                        f"{stype!r}{tail})")
         ap("")
+
+    def _gen_texture_nodes(self, L):
+        for ti, info in enumerate(self.textures.values()):
+            if info["nodetree"]["nodes"]:
+                self._gen_node_tree(L, info["nodetree"], f"nt_t{ti}", f"t{ti}",
+                                    f"tex_{ti}")
+                if not info["use_nodes"]:
+                    L.append(f"tex_{ti}.use_nodes = False")
 
     def _gen_node_groups_fill(self, L):
         for gi, tree in enumerate(self.node_groups.values()):
@@ -13909,40 +16133,37 @@ class BlendExporter:
                 else:
                     ap(f"_sp = {cv}.splines.new(type={stype!r})")
                 pts = sp.get("points", [])
-                if sp.get("kind") == "BEZIER" and pts:
-                    ap(f"_sp.bezier_points.add({len(pts) - 1})")
-                    for pi, p in enumerate(pts):
-                        ap(f"_bp = _sp.bezier_points[{pi}]")
-                        ap(f"_bp.co = {vec_repr(p['co'], 3)}")
-                        ap(f"_bp.handle_left = {vec_repr(p['hl'], 3)}")
-                        ap(f"_bp.handle_right = {vec_repr(p['hr'], 3)}")
-                        h1 = HANDLE_MAP.get(p.get("h1"))
-                        h2 = HANDLE_MAP.get(p.get("h2"))
-                        if h1:
-                            ap(f"_bp.handle_left_type = {h1!r}")
-                        if h2:
-                            ap(f"_bp.handle_right_type = {h2!r}")
-                        if p.get("radius") not in (None, 1, 1.0):
-                            ap(f"_bp.radius = {fnum(p['radius'])}")
-                        if p.get("tilt"):
-                            ap(f"_bp.tilt = {fnum(p['tilt'])}")
-                elif pts:
-                    if not grid:
-                        ap(f"_sp.points.add({len(pts) - 1})")
-                    for pi, p in enumerate(pts):
-                        co = p["co"]
-                        co4 = tuple(co[:3]) + (float(co[3]) if len(co) > 3 else 1.0,)
-                        ap(f"_sp.points[{pi}].co = {vec_repr(co4, 4)}")
-                        if p.get("radius") not in (None, 1, 1.0):
-                            ap(f"_sp.points[{pi}].radius = {fnum(p['radius'])}")
-                        if p.get("tilt"):
-                            ap(f"_sp.points[{pi}].tilt = {fnum(p['tilt'])}")
+                if pts:
+                    self._emit_spline_points(ap, sp)
                 if sp["mat_nr"]:
                     ap(f"_sp.material_index = {sp['mat_nr']}")
                 # after the points: the order is limited by their number
-                self._emit_set(ap, "_sp", sp["fields"], f"Curve '{name}'")
+                self._emit_set(ap, "_sp", [
+                    f for f in sp["fields"] if sp["kind"] != "BEZIER"
+                    or not f[0].startswith("order_")], f"Curve '{name}'")
             self._emit_idprops(ap, cv, info.get("idprops"))
             ap("")
+
+    def _emit_spline_points(self, ap, sp):
+        pts, tail = sp["points"], []
+        if sp["kind"] == "BEZIER":
+            rows = [vec_repr(p["co"] + p["hl"] + p["hr"]) for p in pts]
+            types = [(HANDLE_MAP.get(p["h1"], "FREE"),
+                      HANDLE_MAP.get(p["h2"], "FREE")) for p in pts]
+            tail.append(f"handles={types[:1] if len(set(types)) == 1 else types!r}")
+        else:
+            rows = [vec_repr(p["co"][:3] if len(p["co"]) < 4
+                             or p["co"][3] == 1 else p["co"]) for p in pts]
+        for name, key, default in (
+                ("radius", "radius", 1.0), ("tilt", "tilt", 0.0),
+                ("weight_softbody", "weight", 0.0), ("hide", "hide", 0)):
+            values = [default if p.get(key) is None else p[key] for p in pts]
+            if any(v != default for v in values):
+                tail.append(name + "=[" + ", ".join(
+                    repr(bool(int_val(v))) if name == "hide" else fnum(v)
+                    for v in values) + "]")
+        self._emit_items(ap, "_spline(_sp, [", rows,
+                         "".join(["]"] + [", " + t for t in tail]) + ")")
 
     # -- Lights and cameras (own method: also needed without curves) ----------
     def _gen_lamps_cameras(self, L):
@@ -13958,6 +16179,8 @@ class BlendExporter:
             self._emit_block(ap, lv, info)
             if info["nodetree"].get("nodes"):
                 self._gen_node_tree(L, info["nodetree"], f"nt_l{li}", f"l{li}", lv)
+                if info["use_nodes"] == 0:
+                    ap(f"{lv}.use_nodes = False")
             self._emit_idprops(ap, lv, info.get("idprops"))
             ap("")
         for ci2, (name, info) in enumerate(self.cameras.items()):
@@ -14117,61 +16340,119 @@ class BlendExporter:
         ap("# --- Grease Pencil ---")
         for gi, (name, info) in enumerate(self.gp_data.items()):
             gv = f"gp_{gi}"
-            ap(f"{gv} = bpy.data.grease_pencils.new(name={name!r})")
-            for _mi, _mn in enumerate(info.get("materials", [])):
-                if _mn:
-                    ap(f"if {_mn!r} in bpy.data.materials: "
-                       f"{gv}.materials.append(bpy.data.materials[{_mn!r}])")
-                else:
-                    ap(f"{gv}.materials.append(bpy.data.materials.new(name=''))")
-            if info.get("version") == 3:
-                for li, layer in enumerate(info.get("layers", [])):
-                    lv = f"_gpl_{gi}_{li}"
-                    ap(f"{lv} = {gv}.layers.new({layer['name']!r})")
-                    for fi, (_fno, _didx) in enumerate(layer.get("frames", [])):
-                        _drawings = info.get("drawings", [])
-                        if _didx < 0 or _didx >= len(_drawings):
-                            continue
-                        _drw = _drawings[_didx]
-                        if not _drw.get("strokes"):
-                            continue
-                        fv = f"_gpf_{gi}_{li}_{fi}"
-                        dv = f"_gpd_{gi}_{li}_{fi}"
-                        ap(f"{fv} = {lv}.frames.new({int(_fno)})")
-                        ap(f"{dv} = {fv}.drawing")
-                        ap("try:")
-                        ap(f"    {dv}.add_strokes({list(_drw['strokes'])!r})")
-                        _flat = [c for _p in _drw.get("points", [])
-                                 for c in _p]
-                        ap(f"    _pos = {_flat!r}")
-                        ap(f"    {dv}.attributes['position'].data.foreach_set('vector', _pos)")
-                        _mi = _drw.get("material_index")
-                        if _mi and any(int(v) for v in _mi):
-                            ap(f"    if 'material_index' in {dv}.attributes:")
-                            ap(f"        {dv}.attributes['material_index'].data.foreach_set('value', {list(_mi)!r})")
-                        ap("except Exception: pass")
-            else:
-                for li, layer in enumerate(info.get("layers", [])):
-                    lv = f"_gpl_{gi}_{li}"
-                    ap(f"{lv} = {gv}.layers.new({layer['name']!r})")
-                    for _fr in layer.get("frames_v2", []):
-                        ap("try:")
-                        ap(f"    _fr = {lv}.frames.new({int(_fr['frame'])})")
-                        for _st in _fr.get("strokes", []):
-                            _pts = _st.get("points", [])
-                            if not _pts:
-                                continue
-                            ap("    _st = _fr.strokes.new()")
-                            ap(f"    _st.points.add({len(_pts)})")
-                            for _pi, _p in enumerate(_pts):
-                                ap(f"    _st.points[{_pi}].co = {vec_repr(_p, 3)}")
-                                _prs = _st.get("pressure", [])
-                                if _pi < len(_prs) and abs(_prs[_pi] - 1.0) > 1e-6:
-                                    ap(f"    _st.points[{_pi}].pressure = {fnum(_prs[_pi])}")
-                            if _st.get("mat_nr"):
-                                ap(f"    _st.material_index = {int(_st['mat_nr'])}")
-                        ap("except Exception: pass")
+            what = f"Grease Pencil '{name}'"
+            # Blender 4.3 to 4.5: `grease_pencils` holds the annotations
+            ap(f"{gv} = getattr(bpy.data, 'grease_pencils_v3', "
+               f"bpy.data.grease_pencils).new({name!r})")
+            self._emit_block(ap, gv, info)
+            self._emit_slots(ap, gv, info["materials"])
+            now = [f for f in info["fields"] if f[0] not in GP_OLD_DATA]
+            self._emit_set(ap, gv, now, what)
+            if len(now) < len(info["fields"]):
+                ap(f"if hasattr({gv}, 'pixel_factor'):")
+                self._emit_set(ap, gv, [f for f in info["fields"]
+                                        if f[0] in GP_OLD_DATA], what, "    ")
+            if info["vertex_groups"]:
+                ap(f"_groups({gv}, {info['vertex_groups']!r})")
+            pixels = dict(info["fields"]).get("pixel_factor", 1.0)
+            for li, layer in enumerate(info["layers"]):
+                lv = layer["var"] = f"gp_{gi}_{li}"
+                parent = "" if layer["parent"] is None else \
+                    info["layers"][layer["parent"]]["var"]
+                what_layer = f"{what}, layer '{layer['name']}'"
+                if layer["kind"] == "group":
+                    ap(f"{lv} = {gv}.layer_groups.new({layer['name']!r}"
+                       + (f", parent_group={parent}" if parent else "") + ")")
+                    self._emit_set(ap, lv, layer["fields"], what_layer)
+                    continue
+                ap(f"{lv} = {gv}.layers.new({layer['name']!r}, set_active=False"
+                   + (f", layer_group={parent}" if parent else "") + ")")
+                if info["old"]:
+                    self._gen_old_layer(ap, lv, layer, what_layer, pixels)
+                    continue
+                self._emit_set(ap, lv, layer["fields"], what_layer)
+                shown = {}
+                for number, kind, index in layer["frames"]:
+                    draw = info["drawings"][index] if \
+                        0 <= index < len(info["drawings"]) else {}
+                    kind = GP_KEY_TYPES.get(kind, "KEYFRAME")
+                    tail = f", {kind!r}" if kind != "KEYFRAME" else ""
+                    if draw and index in shown:  # one drawing, several frames
+                        ap(f"_frame({lv}, {number}, {kind!r}, (), {shown[index]})")
+                        continue
+                    shown[index] = number
+                    head = f"_draw = _frame({lv}, {number}"
+                    if not draw.get("sizes"):
+                        ap(head + tail + ")")
+                        continue
+                    self._emit_items(ap, f"{head}, {kind!r}, [",
+                                     map(str, draw["sizes"]), "])")
+                    self._gen_drawing(ap, draw)
+            for _dom, attr, kind, vals in info["attributes"]:
+                ap(f"_attribute({gv}, {attr!r}, {kind!r}, 'LAYER', "
+                   f"[{', '.join(self._number(v) for v in vals)}])")
+            for layer in info["layers"]:
+                if layer.get("masks"):
+                    ap(f"_masks({gv}, {layer['var']}, {layer['masks']!r})")
+            self._emit_idprops(ap, gv, info["idprops"])
             ap("")
+
+    @staticmethod
+    def _number(v):
+        return fnum(v) if isinstance(v, float) else str(int(v))
+
+    def _gen_drawing(self, ap, draw):
+        rows = {name: vals for _d, name, _k, vals in draw["attributes"]}
+        types = rows.pop("curve_type", None) or [0] * len(draw["sizes"])
+        for nr in sorted(set(types)):
+            chosen = [i for i, t in enumerate(types) if t == nr]
+            self._emit_items(
+                ap, f"_draw.set_types(type={GP_CURVE_TYPES.get(nr, 'POLY')!r}"
+                + (", indices=[" if len(chosen) < len(types) else ""),
+                map(str, chosen) if len(chosen) < len(types) else (),
+                "])" if len(chosen) < len(types) else ")")
+        for domain, name, kind, vals in draw["attributes"]:
+            if name in rows:
+                self._emit_items(
+                    ap, f"_attribute(_draw, {name!r}, {kind!r}, {domain!r}, [",
+                    map(self._number, vals)
+                    if any(vals) or name in ("radius", "opacity") else (), "])")
+        for group, (points, weights) in draw["groups"].items():
+            self._emit_items(ap, f"_draw.set_vertex_weights({group!r}, [",
+                             map(str, points), "],")
+            self._emit_items(ap, "    [", map(fnum, weights), "])")
+        ap("_draw.tag_positions_changed()")
+
+    def _gen_old_layer(self, ap, lv, layer, what, pixels):
+        """Layer of a file up to Blender 4.2; the script works with the old
+        and with the current kind of Grease Pencil."""
+        fields = [(GP_LAYER_RENAMED.get(k, k), v) for k, v in layer["fields"]
+                  if k not in GP_OLD_LAYER and not k.startswith("annotation_")]
+        self._emit_set(ap, lv, fields, what)
+        only = [f for f in layer["fields"] if f[0] in GP_OLD_LAYER]
+        if only:
+            ap(f"if hasattr({lv}, 'info'):")
+            self._emit_set(ap, lv, only, what, "    ")
+        if dict(only).get("line_change"):
+            ap(f"if hasattr({lv}, 'radius_offset'): {lv}.radius_offset = "
+               + fnum(dict(only)["line_change"] / 2000))
+        if len(layer.get("inverse") or ()) == 16:
+            self._late.append(
+                f"if hasattr({lv}, 'matrix_inverse'): {lv}.matrix_inverse = "
+                + self._matrix_code(layer["inverse"]))
+        for number, kind, strokes in layer["frames"]:
+            self._emit_items(
+                ap, f"_strokes({lv}, {number}, "
+                f"{GP_KEY_TYPES.get(kind, 'KEYFRAME')!r}, {fnum(pixels)}, [",
+                ", ".join(
+                    "({%s}, {%s}, %s)" % (
+                        ", ".join(f"{k!r}: {self._value_code(v)}"
+                                  for k, v in fields),
+                        ", ".join("%r: [%s]" % (k, ", ".join(map(fnum, v)))
+                                  for k, v in points.items()),
+                        [(g, p, round(w, 6)) for g, p, w in weights])
+                    for fields, points, weights in strokes).split(", ")
+                if strokes else (), "])")
 
     @staticmethod
     def _by_weight(names, weights):
@@ -14323,6 +16604,10 @@ class BlendExporter:
                     "])" if keys["relative"] else
                     f"], False, {fnum(keys['eval_time'] or 0.0)})")
                 self._animated.append((f"{ov}.data.shape_keys", keys["anim"]))
+            if info.get("active_key") and (
+                    extra.get("keys") or (_minfo or {}).get("shape_keys")):
+                self._late.append(
+                    f"{ov}.active_shape_key_index = {info['active_key']}")
             # Material slots of the object (if different from the mesh)
             for _si, _mn in info.get("material_links", []):
                 ap(f"if len({ov}.material_slots) > {_si}:")
@@ -14482,6 +16767,8 @@ class BlendExporter:
         ap("    except Exception: pass")
         if _rw:
             _fl = int_val(_rw.get("flag"))
+            if getattr(self, "rigid_cache", None):
+                self._emit_set(ap, "_rbw", self.rigid_cache, "Rigid body world")
             ap("if _rbw:")
             ap(f"    _rbw.enabled = {not (_fl & 1)}")
             if _rw.get("time_scale") is not None:
@@ -14545,7 +16832,9 @@ class BlendExporter:
             self._emit_curve_map(ap, ".".join([owner, *path]), curves, props,
                                  last)
 
-    def _emit_profile(self, ap, owner, points):
+    def _emit_profile(self, ap, owner, profile):
+        points, props = profile or ((), ())
+        self._emit_set(ap, owner, props)
         if len(points or ()) > 1:
             ap(f"_profile({owner}, [" + ", ".join(
                 f"({fnum(x)}, {fnum(y)}, {a!r}, {b!r})"
@@ -14607,7 +16896,7 @@ class BlendExporter:
 
     def _gen_modifiers_constraints(self, L):
         ap = L.append
-        has = any(i.get("modifiers") or i.get("constraints")
+        has = any(i.get("modifiers") or i.get("constraints") or i.get("effects")
                   for i in self.objects_info)
         if not has:
             return
@@ -14623,8 +16912,12 @@ class BlendExporter:
                     continue
                 mv = f"{ov}_mod"
                 what = f"Modifier '{mod['name']}'"
-                ap(f"{mv} = _new({ov}.modifiers, {mod['name']!r}, "
-                   f"{mod['bpy_type']!r})")
+                if mod.get("old"):
+                    ap(f"{mv} = _gp_modifier({ov}, {mod['name']!r}, "
+                       f"{mod['bpy_type']!r})")
+                else:
+                    ap(f"{mv} = _new({ov}.modifiers, {mod['name']!r}, "
+                       f"{mod['bpy_type']!r})")
                 fields = list(mod["fields"])
                 if mod["class"] == "NodesModifierData":
                     group = (mod.get("refs") or {}).get("node_group")
@@ -14633,6 +16926,12 @@ class BlendExporter:
                 self._emit_set(ap, mv, fields, what)
                 self._emit_gn_inputs(ap, mv, mod)
                 extra = mod["extra"]
+                if extra.get("old"):  # Grease Pencil up to Blender 4.2
+                    ap(f"if hasattr({ov}, 'grease_pencil_modifiers'):")
+                    self._emit_set(ap, mv, extra["old"], what, "    ")
+                if extra.get("new"):
+                    ap(f"if not hasattr({ov}, 'grease_pencil_modifiers'):")
+                    self._emit_set(ap, mv, extra["new"], what, "    ")
                 if "collision" in extra:
                     self._emit_set(ap, f"{ov}.collision", extra["collision"], what)
                 if "particles" in extra:
@@ -14657,20 +16956,34 @@ class BlendExporter:
                     self._late.append(
                         f"{ov}.modifiers[{mod['name']!r}].settings.rest_shape_key"
                         f" = {ov}.data.shape_keys.key_blocks[{extra['rest_key']}]")
+                if extra.get("ramp"):
+                    self._emit_ramp(ap, mv, extra["ramp"])
+                if extra.get("segments"):
+                    self._emit_items(
+                        ap, f"_segments({ov}, {mv}, "
+                        f"{SEGMENT_MODIFIERS[mod['bpy_type']][0]!r}, [",
+                        [repr(row) for row in extra["segments"]], "])")
                 if len(extra.get("inverse") or ()) == 16:
                     # changing the target resets it
-                    self._late.append(
-                        f"{ov}.modifiers[{mod['name']!r}].matrix_inverse = "
+                    if mod.get("old"):
+                        ap(f"{mv}_{len(self._late)} = {mv}")
+                    self._late.append((
+                        f"{mv}_{len(self._late)}" if mod.get("old") else
+                        f"{ov}.modifiers[{mod['name']!r}]") + ".matrix_inverse = "
                         + self._matrix_code(extra["inverse"]))
                 if extra.get("bound"):
                     self._bindings.append(
                         f"_bind({ov}, {mod['name']!r}, "
                         f"{BINDINGS[mod['bpy_type']][1]!r})")
                 if ("MOD/" + mod["bpy_type"]) not in FIELD_MAPS and \
+                        not mod.get("old") and \
                         mod["class"] != "NodesModifierData":
                     # settings not known: raw values as a hint
                     ap(f"# {what} ({mod['class']}) raw values: "
                        f"{_dict_comment(mod['props'])}")
+            for name, kind, fields in info.get("effects") or ():
+                ap(f"{ov}_fx = {ov}.shader_effects.new({name!r}, {kind!r})")
+                self._emit_set(ap, f"{ov}_fx", fields, f"Effect '{name}'")
             for con in info.get("constraints", []):
                 self._emit_constraint(ap, ov, f"{ov}_con", con)
             ap("")
@@ -14948,6 +17261,8 @@ class BlendExporter:
             self._emit_idprops(ap, wv, info["idprops"])
             if info["nodetree"].get("nodes"):
                 self._gen_node_tree(L, info["nodetree"], f"nt_w{wi}", f"w{wi}", wv)
+            if info["use_nodes"] == 0 and self.version < 500:
+                ap(f"_no_nodes({wv})")
         ap("")
         ap("# --- Scene settings ---")
         for si, sc in enumerate(self.scenes_info):
@@ -14972,7 +17287,12 @@ class BlendExporter:
             self._emit_curve_maps(ap, f"scene_{si}", sc.get("curves"))
             self._emit_set(ap, f"scene_{si}", fields + sc["fields"],
                            f"Scene '{sc['name']}'")
-            self._emit_idprops(ap, f"scene_{si}", sc.get("idprops"))
+            props = sc.get("idprops") or {}
+            if self.version < 500 and sc["engine"] == "CYCLES":
+                # Blender 5.0 has another default (5 = AUTOMATIC)
+                props = {**props, "cycles": {
+                    "sampling_pattern": 5, **(props.get("cycles") or {})}}
+            self._emit_idprops(ap, f"scene_{si}", props)
             for mark, frame, camera in sc.get("markers", ()):
                 ap(f"_mark = scene_{si}.timeline_markers.new({mark!r}, frame={frame})")
                 if camera in self._obj_vars:

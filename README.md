@@ -134,8 +134,8 @@ out. If the code still does not fit, the warning says so.
   and attached to the corresponding `NODES` modifiers.
 - **Compositor:** node trees with groups, curves, animation and File Output
   slots, for Blender 4.x and 5.0.
-- **Grease Pencil:** GP v3 (Blender ≥ 5.0) and legacy GP v2 strokes are
-  exported with layers, frames, stroke points and materials.
+- **Grease Pencil:** both kinds (up to Blender 4.2 and since 4.3) with layers,
+  masks, frames, strokes, materials, modifiers and effects.
 - **Materials:** node trees rebuilt node by node; packed images embedded.
 - **Physics settings:** rigid-body world and bodies, cloth, soft-body and
   particle-system settings are transferred (simulations themselves are not
@@ -175,10 +175,14 @@ out. If the code still does not fit, the warning says so.
 - The generated code is tested with Blender 4.2, 4.5 and 5.0 (see
   [Development](#development)). A setting that your version does not have is
   skipped and printed as `Not set: …`.
+- A script from a 4.x file also works in 5.0. Compositor settings that became
+  inputs there are converted as Blender does it. A few have no successor and
+  are printed: relative sizes of the Blur node, the nodes Sun Beams, Texture
+  and Map Value, and the shader node Point Density.
 - Not transferred, with a warning: data linked from other files, movie clips,
   masks, Alembic and USD cache files, the strips of the video sequencer, combed
   particle hair, sculpted Multires levels, texture slots of particles, and
-  lists of a few modifiers (Dynamic Paint, Grease Pencil Dash, Time and Tint).
+  the surfaces of Dynamic Paint.
 - Not transferred, without a warning: a few rarely used settings, such as the
   layer selection of Data Transfer and the joint bindings of Spline IK.
 - Files from before 2.5: animation is not read, and UV maps can be missing
