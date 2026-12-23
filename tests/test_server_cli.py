@@ -5,9 +5,11 @@ import json
 import os
 import pathlib
 import socket
+import struct
 import subprocess
 import sys
 import threading
+import zlib
 
 import pytest
 
@@ -80,8 +82,63 @@ def test_busy_port_and_port_argument():
 def test_help_and_version():
     assert b2c.__version__ in cli("--version").stdout
     text = cli("--help").stdout
-    for option in ("--info", "--host", "--no-uvs", "--ohne-bilder"):
+    for option in ("--info", "--host", "--no-uvs", "--small"):
         assert option in text
+
+
+# ---------------------------------------------------------- compressed text
+def unpack(text):
+    space = {}
+    exec(b2c.SCRIPT_HELPERS["_unpack"], space)
+    return space["_unpack"](text)
+
+
+def png(rows, width, extra=b""):
+    def chunk(kind, data):
+        return (struct.pack(">I", len(data)) + kind + data
+                + struct.pack(">I", zlib.crc32(kind + data)))
+    data = zlib.compress(rows, 1)
+    return (b"\x89PNG\r\n\x1a\n" + chunk(b"IHDR", struct.pack(
+        ">IIBBBBB", width, len(rows) // (width * 3 + 1), 8, 2, 0, 0, 0))
+        + extra + chunk(b"IDAT", data[:500]) + chunk(b"IDAT", data[500:])
+        + chunk(b"tEXt", b"after") + chunk(b"IEND", b""))
+
+
+@pytest.mark.parametrize("have_lzma", [True, False])
+def test_packed_text(monkeypatch, have_lzma):
+    if not have_lzma:
+        monkeypatch.setattr(b2c, "lzma", None)
+    for data in (b"", b"a", bytes(range(256)) * 9, "\u00e4\ud83d\ude00".encode(
+            "utf-8", "surrogatepass")):
+        for text in (b2c._packed_text(data), b2c._packed_text(data, True),
+                     b2c._packed_file(data)):
+            assert unpack(text) == data
+            assert not set(text) & set("'\"\\\n")
+
+
+def test_packed_png():
+    rows = b"".join(b"\0" + bytes((x * y) % 251 for x in range(300))
+                    for y in range(80))
+    data = png(rows, 100)
+    text = b2c._packed_file(data)
+    assert text[0] == "3" and len(text) < len(data)
+    found = unpack(text)
+
+    def read(data):
+        chunks, pos = [], 8
+        while pos < len(data):
+            size = int.from_bytes(data[pos:pos + 4], "big")
+            kind, body = data[pos + 4:pos + 8], data[pos + 8:pos + 8 + size]
+            assert zlib.crc32(kind + body) == int.from_bytes(
+                data[pos + 8 + size:pos + 12 + size], "big")
+            chunks.append((kind, body))
+            pos += size + 12
+        return [c for c in chunks if c[0] != b"IDAT"], zlib.decompress(
+            b"".join(b for k, b in chunks if k == b"IDAT"))
+    assert read(found) == read(data)
+    # damaged pictures stay as they are
+    for broken in (data[:-3], data[:60], data[:80] + b"x" + data[81:]):
+        assert unpack(b2c._packed_file(broken)) == broken
 
 
 # -------------------------------------------------------------------- zstd
@@ -126,6 +183,8 @@ def request(server, method, path, body=None, headers=None):
 def test_pages(server):
     assert request(server, "GET", "/")[0] == 200
     assert request(server, "HEAD", "/")[0] == 200
+    page = request(server, "GET", "/")[1].decode()
+    assert 'id="tutorialBtn"' in page and "Pack Resources" in page
     assert request(server, "GET", "/api/health")[0] == 200
     assert request(server, "GET", "/nothing")[0] == 404
 

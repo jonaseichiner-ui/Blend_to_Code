@@ -47,6 +47,7 @@ python main.py scene.blend -o out.py                         # write to file
 python main.py scene.blend -o out.py --compact               # smallest .py
 python main.py scene.blend --reconstruct --no-comments
 python main.py scene.blend --target-verts 20000 --weld
+python main.py scene.blend -o out.py --small                 # smaller .py, nothing left out
 python main.py scene.blend --max-output-mb 0                 # unlimited size
 python main.py scene.blend --info                            # JSON analysis only, no code
 python main.py --benchmark                                   # system check report
@@ -54,9 +55,8 @@ python main.py --help
 python main.py --version
 ```
 
-`.blend1` backups work too. The earlier German option names (`--kompakt`,
-`--rekonstruktiv`, `--ohne-uvs`, …) are still accepted. The exit code is `1`
-if the conversion failed and `2` for wrong arguments.
+`.blend1` backups work too. The exit code is `1` if the conversion failed and
+`2` for wrong arguments.
 
 ## System check (benchmark)
 
@@ -82,7 +82,7 @@ not used.
 |---|---|
 | **Everything** (max. detail) | Full geometry, no vertex cap. The output-size limit of 25 MB still applies: larger scenes are reduced unless you set it to `0` (see below). |
 | **Chat-friendly** (~25k vertices) | Smart proportional reduction that preserves surface coverage and materials; sized for copying into AI chats. |
-| **Compact** (~6k vertices) | Geometry rows packed as zlib + Base64 — the smallest `.py` for a given vertex budget. |
+| **Compact** (~6k vertices) | Few points, and everything stored as compressed text (see “Smaller file”) — the smallest `.py` for a given vertex budget. |
 | **Reconstructive** | Primitives (cubes, cylinders, UV spheres, …) are detected and re-emitted as Blender primitive calls — by far the shortest code for primitive-based scenes. |
 
 ## Options
@@ -98,11 +98,27 @@ not used.
 | Script texts | — | Blender text datablocks. |
 | UV data | `--no-uvs` to disable | Include UV layers. |
 | Embed images | `--no-images` to disable | Embed packed images as Base64. Images that are not packed are loaded from their original path. |
+| Smaller file | `--small` | Points, faces, UVs, weights, shape keys, animation curves and pictures are stored as compressed text. Nothing is left out or rounded; the script can no longer be read or edited there. A character model with 3 textures went from 7.0 to 2.7 MB. |
 | Comments | `--no-comments` to disable | Write section comments. |
 | Also save `.blend` when running | `--save-blend` | The generated code also saves the scene as `NAME_rebuilt.blend` when it runs. |
 | Limit output to N MB | `--max-output-mb N` | Output-size limiter, default **25 MB** (`0` = unlimited). |
 
 Presets in the UI: **Default**, **Geometry only**, **Minimal (short)**.
+
+### After converting
+
+- **Is everything in it?** The parts of the `.blend` (objects, points,
+  textures, bones, drivers, …) are counted and looked up in the script. Red:
+  missing. Yellow: left out by an option or the size limit. The check counts
+  parts; it does not compare every single setting.
+- **What makes the script large?** Shares of pictures, shapes, weights and so on.
+
+### Tutorial
+
+The button **Tutorial** at the top of the page shows the whole way in eight
+steps, from packing the textures in Blender to running the script. The
+pictures are drawn in `main.py` (search for `STEPS`). To use a screenshot, give
+a step `photo` (a `data:` URL) and `size`, and set the circles in `marks`.
 
 ### Output-size limiter
 
@@ -161,7 +177,8 @@ out. If the code still does not fit, the warning says so.
   listed below the picture.
 - **Move and reset** in the viewer: click an object, light or bone and drag it
   or its arrows, or press G (X, Y, Z for one axis, Esc to cancel). The script
-  contains what you moved.
+  contains what you moved. Ctrl+Z and Ctrl+Shift+Z undo and redo, and **Save
+  picture** saves the view as PNG.
 - **Sliders of the model** in a panel inside the viewer: custom properties,
   shape keys and slider bones, plus every other bone. Drivers, constraints and
   inverse kinematics follow, as in Blender.

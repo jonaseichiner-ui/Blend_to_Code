@@ -1031,9 +1031,15 @@ import threading
 import types
 import unicodedata
 import warnings
+import zlib
 from array import array
 
-__version__ = "1.11.0"
+try:
+    import lzma
+except ImportError:  # left out of some builds of Python
+    lzma = None
+
+__version__ = "1.12.0"
 
 warnings.filterwarnings("ignore")
 
@@ -2034,24 +2040,50 @@ def _weld_geometry(verts, polys, mat_idx, sharp, uv_layers, eps=1e-5):
     return new_verts, new_polys, new_mat, new_sharp, new_uv_layers
 
 
-def _emit_compact_rows(ap, varname, row_texts, expr):
-    """Compact scope: rows of numbers as zlib + Base64 text in a variable.
+def _packed_text(data, plain=False):
+    """Bytes as text for a script: a digit for the kind of compression, then
+    Base85, which has no quotes or backslashes. The helper _unpack in
+    SCRIPT_HELPERS reads it. plain: data that is compressed already."""
+    kind, out = "0", data
+    if not plain:
+        if lzma is not None:
+            kind, out = "2", lzma.compress(
+                data, lzma.FORMAT_ALONE, filters=[{
+                    "id": lzma.FILTER_LZMA1, "preset": 6, "pb": 0}])
+        else:
+            kind, out = "1", zlib.compress(data, 9)
+        if len(out) >= len(data):
+            kind, out = "0", data
+    return kind + base64.b85encode(out).decode("ascii")
 
-    row_texts: iterator with one line of text per element (numbers separated
-    by spaces). Writes an assignment of the form:
-        varname = [expr for _s in _zlib.decompress(_b64.b64decode(...))
-                   .decode("ascii").split("|") if _s]
-    (expr uses _s as the line of the element.)
-    """
-    import zlib as _zl
-    import base64 as _b64m
-    text = "|".join(row_texts)
-    blob = _b64m.b64encode(
-        _zl.compress(text.encode("ascii"), 9)).decode("ascii")
-    ap(f"{varname} = [{expr} for _s in _zlib.decompress(_b64.b64decode(")
-    for _i in range(0, len(blob), 100):
-        ap(f'    "{blob[_i:_i + 100]}"')
-    ap(')).decode("ascii").split("|") if _s]')
+
+def _packed_file(data):
+    """A picture, font or sound as text. The pixels of a PNG are compressed
+    again, better than in the file; _unpack puts the same picture together."""
+    if data[:8] != b"\x89PNG\r\n\x1a\n":
+        return _packed_text(data, data[:2] == b"\xff\xd8")  # JPEG
+    parts, pixels, first, pos = [data[:8]], [], None, 8
+    while pos + 12 <= len(data):
+        size = int.from_bytes(data[pos:pos + 4], "big")
+        if data[pos + 4:pos + 8] == b"IDAT":
+            first = len(parts) if first is None else first
+            pixels.append(data[pos + 8:pos + 8 + size])
+        else:
+            parts.append(data[pos:pos + 12 + size])
+        pos += 12 + size
+    plain = _packed_text(data, True)
+    try:
+        rows = zlib.decompress(b"".join(pixels))
+    except zlib.error:
+        return plain
+    if first is None or pos != len(data):
+        return plain
+    head, tail = b"".join(parts[:first]), b"".join(parts[first:])
+    kind, *text = _packed_text(struct.pack("<II", len(head), len(tail))
+                               + head + tail + rows)
+    if kind != "2" or len(text) >= len(plain):
+        return plain
+    return "3" + "".join(text)
 
 
 def vec_repr(seq, trim=None):
@@ -9754,6 +9786,43 @@ def _cycles(owner, group, props):
         except Exception as e:
             print(f'Not set: {owner!r}.{group}.{name} = {value!r} ({e})')
 ''',
+    "_unpack": '''
+def _unpack(text):
+    """Bytes from compressed text (option "Smaller file")."""
+    import base64
+    data = base64.b85decode(text[1:])
+    if text[0] in '23':
+        import lzma
+        data = lzma.decompress(data)
+    if text[0] == '3':  # PNG: sizes, start, end, pixels
+        import struct, zlib
+        head, tail = struct.unpack('<II', data[:8])
+        body = b'IDAT' + zlib.compress(data[8 + head + tail:], 1)
+        return (data[8:8 + head] + struct.pack('>I', len(body) - 4) + body
+                + struct.pack('>I', zlib.crc32(body)) + data[8 + head:8 + head + tail])
+    if text[0] == '1':
+        import zlib
+        return zlib.decompress(data)
+    return data
+''',
+    "_rows": '''
+def _rows(text, kind=float):
+    """Rows of numbers from compressed text."""
+    return [tuple(map(kind, row.split())) for row in _unpack(text).decode().split('\\n')]
+''',
+    "_literal": '''
+def _literal(text):
+    """A list from compressed text."""
+    import ast
+    return ast.literal_eval(_unpack(text).decode('utf-8', 'surrogatepass'))
+''',
+    "_weights": '''
+def _weights(obj, rows):
+    """Weights as rows of vertex group, point, weight."""
+    groups = list(obj.vertex_groups)
+    for group, point, weight in rows:
+        groups[int(group)].add((int(point),), weight, 'REPLACE')
+''',
     "_file": '''
 def _file(collection, name, path, suffix='', data=None):
     """Load a font or sound from its file or from embedded base64 data."""
@@ -9763,7 +9832,7 @@ def _file(collection, name, path, suffix='', data=None):
         if data:
             handle, temp = tempfile.mkstemp(suffix=suffix)
             with os.fdopen(handle, 'wb') as fh:
-                fh.write(base64.b64decode(data))
+                fh.write(data if isinstance(data, bytes) else base64.b64decode(data))
         block = collection.load(temp or bpy.path.abspath(path))
         if data:
             block.pack()
@@ -10045,7 +10114,7 @@ def _image(name, size, path='', colorspace='', alpha='', generated=None,
         if data:
             handle, temp = tempfile.mkstemp(suffix=suffix)
             with os.fdopen(handle, 'wb') as fh:
-                fh.write(base64.b64decode(data))
+                fh.write(data if isinstance(data, bytes) else base64.b64decode(data))
             try:
                 image = bpy.data.images.load(temp)
                 image.pack()
@@ -10636,6 +10705,7 @@ def _driver(owner, path, index, kind, expression, use_self, variables, curve_dat
 }
 # What each helper needs besides itself
 SCRIPT_HELPER_NEEDS = {
+    "_rows": ("_unpack",), "_literal": ("_unpack",),
     "_node": ("_new", "_set"), "_items": ("_set",), "_file_slots": ("_set",), "_interface": ("_set",), "_image": ("_set",), "_inputs": ("_sock",), "_link": ("_sock",), "_hide": ("_sock",), "_segments": ("_set",),
     "_masks": ("_begin", "_end"), "_strokes": ("_set", "_attribute"),
     "_gp_modifier": ("_new",),
@@ -11442,8 +11512,9 @@ class BlendExporter:
             "include_animation": True,
             "include_nodes": True,
             "max_verts": 100000000,
-            "rekonstruktiv": False,
-            "kompakt": False,
+            "reconstruct": False,
+            "compact": False,  # few points, no comments, "small"
+            "small": False,    # numbers and pictures as compressed text
             "comments": True,
             "include_uvs": True,
             "embed_images": True,
@@ -11457,6 +11528,7 @@ class BlendExporter:
         self.reader = None
         self._progress_cb = None
         self.version_str, self.version = "unknown", 0
+        self.declared, self.parts, self.sizes = {}, [], {}
         self.objects_info = []
         self.meshes = {}       # name -> info
         self.curves = {}
@@ -12004,7 +12076,7 @@ class BlendExporter:
             return None, None
         vals = struct.unpack(self.reader.endian + "f" * (count * 4),
                              raw[: count * 16])
-        return [tuple(round(c, 6) for c in vals[i:i + 4])
+        return [tuple(float(fnum(c)) for c in vals[i:i + 4])
                 for i in range(0, len(vals), 4)], "f"
 
     def _read_weights(self, raw, count):
@@ -15028,7 +15100,7 @@ class BlendExporter:
                     if _tot > _cap and _cap > 0:
                         # Proportional per-mesh shares instead of one global
                         # budget that starves later meshes (empty shells).
-                        # Mode 'Alles' has a huge cap and never lands here.
+                        # Scope 'Everything' has a huge cap and never lands here.
                         self._mesh_caps = _vertex_shares(_mesh_verts, _cap)
                         self._auto_target = _cap
                         self.warn(f"Vertex budget {_cap}: scene declares {_tot} "
@@ -15110,6 +15182,7 @@ class BlendExporter:
                 self.warn("Shape keys need an object, without one they are "
                           "not exported: mesh " + _some(keyed))
             try:
+                self.declared = self._count_parts()
                 self._warn_not_converted()
             except Exception as e:
                 self.warn(f"The file could not be checked completely: {e}")
@@ -15134,7 +15207,9 @@ class BlendExporter:
 
     def generate_code(self):
         self._progress(53, "Generating code")
-        _drop_comments = bool(self.options.get("kompakt")) or not self.options.get("comments", True)
+        self._small = bool(self.options.get("small")
+                           or self.options.get("compact"))
+        _drop_comments = bool(self.options.get("compact")) or not self.options.get("comments", True)
 
         class _CodeLines(list):
             """List subclass: without comments (option "comments" off or Compact)
@@ -15161,7 +15236,7 @@ class BlendExporter:
         self._col_vars = {}
         self._object_names = {o["name"] for o in self.objects_info}
         self._prims = {}
-        if self.options.get("rekonstruktiv"):
+        if self.options.get("reconstruct"):
             for _nm, _inf in self.meshes.items():
                 _det = self._detect_primitive(_inf)
                 if _det:
@@ -15194,26 +15269,32 @@ class BlendExporter:
         ap("# ============================================================")
         ap("import bpy")
         ap("import math")
-        if self.options.get("kompakt"):
-            ap("import zlib as _zlib")
-            ap("import base64 as _b64")
         ap("")
         ap("# --- Clear the open scene ---")
         ap("bpy.ops.wm.read_factory_settings(use_empty=True)")
         ap("")
 
         body = _CodeLines()
+        self.sizes = {}  # characters per kind of content
+
+        def measured(what, *steps):
+            start, inside = len(body), self.sizes.get("weights", 0)
+            for step in steps:
+                step(body)
+            size = sum(len(x) + 1 for x in body[start:])
+            # weights are written with the objects
+            size -= self.sizes.get("weights", 0) - inside
+            self.sizes[what] = self.sizes.get(what, 0) + size
+            return size
         self._gen_scenes_create(body)
-        self._gen_images(body)
+        measured("pictures", self._gen_images)
         self._gen_textures(body)
-        self._gen_node_groups_create(body)
-        self._gen_materials(body)
+        measured("materials", self._gen_node_groups_create,
+                 self._gen_materials)
         self._ready.add("Material")
-        self._gen_node_groups_fill(body)
-        start = len(body)
-        self._gen_meshes(body)
-        self.mesh_code_size = sum(len(x) + 1 for x in body[start:])
-        self._gen_curves(body)
+        measured("materials", self._gen_node_groups_fill)
+        self.mesh_code_size = measured("shapes", self._gen_meshes)
+        measured("shapes", self._gen_curves)
         self._gen_lamps_cameras(body)
         self._gen_simple_data(body)
         self._gen_armatures_data(body)
@@ -15231,9 +15312,9 @@ class BlendExporter:
         self._gen_modifiers_constraints(body)
         self._gen_rigid_bodies(body)
         self._gen_scene_world(body)
-        self._gen_animation(body)
+        measured("animation", self._gen_animation)
         if self.options.get("include_texts", True):
-            self._gen_texts(body)
+            measured("texts", self._gen_texts)
         if self._late:
             body.append("# --- References to data created above ---")
             for line in self._late:
@@ -15250,6 +15331,11 @@ class BlendExporter:
         self._gen_compositor(body)
         self._gen_helpers(L, body)
         L.extend(body)
+        try:
+            self.parts = self._check_parts(body)
+        except Exception as e:
+            self.parts = []
+            self.warn(f"The script could not be checked: {e}")
         if self.options.get("save_blend"):
             _stem = self.filename or "reconstructed"
             if _stem.lower().endswith(".blend"):
@@ -15271,6 +15357,164 @@ class BlendExporter:
         ap("# End of the script.")
         return "\n".join(L) + "\n"
 
+    # -- Is everything in the script? -----------------------------------------
+    # Kind of data-block in the file -> (name in the list, bpy.data collection)
+    CHECKED = {
+        "Object": ("Objects", "objects"), "Mesh": ("Meshes", "meshes"),
+        "Curve": ("Curves and texts", "curves"),
+        "Material": ("Materials", "materials"),
+        "bNodeTree": ("Node groups", "node_groups"),
+        "Lamp": ("Lights", "lights"), "Camera": ("Cameras", "cameras"),
+        "bArmature": ("Armatures", "armatures"),
+        "bAction": ("Actions", "actions"),
+        "Collection": ("Collections", "collections"),
+        "World": ("Worlds", "worlds"), "Scene": ("Scenes", "scenes"),
+        "Text": ("Text blocks", "texts")}
+    # what an option leaves out
+    SWITCHES = {"Actions": "include_animation", "Drivers": "include_animation",
+                "Node groups": "include_nodes", "Textures": "embed_images",
+                "Text blocks": "include_texts"}
+
+    def _count_parts(self):
+        """What the file contains: {name in the list: [names]}. Counted in
+        the raw data, not in what the exporter made of it."""
+        found = {}
+
+        def add(what, owner, item, name=None):
+            found.setdefault(what, []).append(
+                (owner + ": " if owner else "")
+                + (cstr(safe_get(item, "name")) if name is None else name))
+
+        def items(owner, *path):
+            for part in path:
+                owner = safe_get(owner, part)
+            return listbase_items(owner, 1000000)
+
+        def bones(owner, base):
+            for bone in base:
+                add("Bones", owner, bone)
+                bones(owner, items(bone, "childbase"))
+
+        def blocks(kind):
+            """Without what is part of another block, such as the node tree
+            of a material."""
+            return [b for b in self.list_struct(kind) if not int_val(safe_get(
+                safe_get(b, "id"), "flag")) & 1024]
+        for kind, (what, _coll) in self.CHECKED.items():
+            for block in blocks(kind):
+                add(what, "", None, obj_name(block))
+        for image in self.list_struct("Image"):
+            if int_val(safe_get(image, "type")) not in (4, 5):
+                add("Textures", "", None, obj_name(image))
+        for arm in self.list_struct("bArmature"):
+            bones(obj_name(arm), items(arm, "bonebase"))
+        for obj in self.list_struct("Object"):
+            name = obj_name(obj)
+            for mod in linked_by(safe_get(obj, "modifiers"), "modifier"):
+                add("Modifiers", name, safe_get(mod, "modifier"))
+            for con in items(obj, "constraints"):
+                add("Constraints", name, con)
+            for bone in items(obj, "pose", "chanbase"):
+                for con in items(bone, "constraints"):
+                    add("Constraints", name + ", "
+                        + cstr(safe_get(bone, "name")), con)
+        for key in self.list_struct("Key"):
+            for block in items(key, "block"):
+                add("Shape keys", obj_name(safe_get(key, "from")), block)
+        for kind in (*self.CHECKED, "Key", "Lattice", "MetaBall", "Speaker",
+                     "Tex", "ParticleSettings", "Volume", "PointCloud"):
+            for block in blocks(kind):
+                trees = [safe_get(block, "nodetree")] \
+                    if kind != "bNodeTree" else []
+                for owner in (block, *trees):
+                    for curve in items(owner, "adt", "drivers"):
+                        add("Drivers", obj_name(block), None,
+                            cstr(safe_get(curve, "rna_path")))
+        for kind, what in self.NOT_CONVERTED.items():
+            for block in self.list_struct(kind):
+                add(what[0].upper() + what[1:] + "s", "", None,
+                    obj_name(block))
+        for library in self.list_struct("Library"):
+            add("Linked files", "", None, cstr(
+                _stored_value(library, "filepath|name") or b""))
+        return found
+
+    def _check_parts(self, body):
+        """Compare the file with the finished script: [{"name", "total",
+        "found", "missing": [names], "why", "chosen"}]. chosen: left out
+        because of an option or the size limit, not a fault."""
+        text = r'''('(?:[^'\\]|\\.)*'|"(?:[^"\\]|\\.)*")'''
+        made = re.compile(
+            r"\w+ = bpy\.data\.(\w+)\.new\((?:name=)?" + text)
+        image = re.compile(r"_image\(" + text)
+        names, counts = {}, dict.fromkeys(
+            ("Bones", "Modifiers", "Constraints", "Shape keys", "Drivers"), 0)
+        for line in body:
+            line = line.lstrip()
+            if line[:1] in "'\"([#0123456789-":
+                continue  # data
+            hit = made.match(line)
+            if hit:
+                names.setdefault(hit[1], set()).add(ast.literal_eval(hit[2]))
+            elif line.startswith("_image("):
+                if re.search(r", (data|generated)=", line):
+                    names.setdefault("images", set()).add(
+                        ast.literal_eval(image.match(line)[1]))
+            elif line.startswith("_driver("):
+                counts["Drivers"] += 1
+            elif line.startswith("_eb = "):
+                counts["Bones"] += 1
+            elif ".shape_key_add(" in line:
+                counts["Shape keys"] += 1
+            elif re.match(r"\w+ = _new\(.*\.constraints, ", line):
+                counts["Constraints"] += 1
+            elif re.match(r"\w+_mod = _(new|gp_modifier)\(", line):
+                counts["Modifiers"] += 1
+        names.setdefault("scenes", set()).update(
+            sc["name"] for sc in self.scenes_info)
+        names.setdefault("meshes", set()).update(
+            name for name in self._prims)
+        curves = [k for i in (*self.curves.values(),
+                              *self.simple_data.values())
+                  for k in i.get("shape_keys") or ()]
+        counts["Shape keys"] += len(curves)
+        colls = {what: coll for what, coll in self.CHECKED.values()}
+        colls["Textures"] = "images"
+        rows = []
+        points = sum(int_val(m.get("totvert")) for m in self.meshes.values())
+        geometry = self.options.get("embed_geometry", True)
+        fewer = self.total_verts < points
+        for what, wanted in self.declared.items():
+            lost, why, chosen = [], "", False
+            if what in colls:
+                here = names.get(colls[what], ())
+                lost = [n for n in wanted if n not in here]
+                found = len(wanted) - len(lost)
+            else:
+                found = min(counts.get(what, 0), len(wanted))
+                if not found:
+                    lost = wanted
+            if found < len(wanted):
+                option = self.SWITCHES.get(what)
+                if option and not self.options.get(option, True):
+                    why, chosen = "switched off or too large", True
+                elif fewer and what in ("Shape keys", "Drivers"):
+                    why, chosen = "shape keys need all points", True
+                elif what == "Textures":
+                    why = "not packed in the .blend"
+                elif what not in colls and what not in counts:
+                    why = "cannot be converted"
+            rows.append({"name": what, "found": found, "total": len(wanted),
+                         "missing": lost[:20], "why": why,
+                         "chosen": chosen})
+        if points:
+            rows.insert(0, {
+                "name": "Points", "found": min(self.total_verts, points),
+                "total": points, "missing": [], "chosen": fewer,
+                "why": "" if not fewer else "reduced" if geometry
+                else "switched off"})
+        return rows
+
     # -- Fonts, sounds, textures, particle settings ---------------------------
     def _gen_textures(self, L):
         ap = L.append
@@ -15289,7 +15533,7 @@ class BlendExporter:
                 if data:
                     suffix = os.path.splitext(path)[1] or (
                         ".ttf" if what == "fonts" else ".wav")
-                    self._emit_base64(ap, f"{call}, {suffix!r}, ", data, ")")
+                    self._emit_file(ap, f"{call}, {suffix!r}, ", info, data, ")")
                 else:
                     ap(call + ")")
         self._ready |= {"VFont", "bSound"}
@@ -15306,13 +15550,43 @@ class BlendExporter:
         self._ready.add("Tex")
         ap("")
 
+    def _emit_file(self, ap, head, info, data, tail):
+        """Content of a file as text."""
+        if self._small:
+            if "small" not in info:  # kept for the next attempt
+                info["small"] = _packed_file(data)
+            self._emit_text(ap, head + "_unpack(", info["small"], ")" + tail)
+        else:
+            self._emit_text(ap, head, base64.b64encode(data).decode("ascii"),
+                            tail)
+
     @staticmethod
-    def _emit_base64(ap, head, data, tail):
-        text = base64.b64encode(data).decode("ascii")
+    def _emit_text(ap, head, text, tail):
         ap(head)
         for i in range(0, len(text), 100):
-            ap(f"    {text[i:i + 100]!r}")
+            ap(f"    '{text[i:i + 100]}'")
         ap(tail)
+
+    def _emit_rows(self, ap, head, rows, tail):
+        """`head` + rows of numbers as compressed text + `tail`."""
+        rows, kind = list(rows), ""
+        if not any(isinstance(v, float) for row in rows for v in row):
+            kind = ", int"
+        text = "\n".join(" ".join(
+            repr(v) if v in (math.inf, -math.inf) else fnum(v)
+            for v in row) if not kind else " ".join(
+                str(int(v)) for v in row) for row in rows)
+        self._emit_text(ap, head + "_rows(", _packed_text(text.encode()),
+                        kind + ")" + tail)
+
+    def _emit_numbers(self, ap, head, values, tail):
+        """`head` + a list of numbers + `tail`."""
+        values = list(values)
+        if self._small and len(values) > 200:
+            self._emit_rows(ap, head, [values], "[0]" + tail)
+        else:
+            self._emit_items(ap, head + "[", map(self._number, values),
+                             "]" + tail)
 
     def _gen_particles(self, L):
         ap = L.append
@@ -15365,12 +15639,11 @@ class BlendExporter:
                 continue
             suffix = next((suf for magic, suf in _suffixes
                            if packed.startswith(magic)), ".png")
-            args += [f"suffix={suffix!r}", "data=("]
-            ap(f"_image({', '.join(args)}")
-            text = base64.b64encode(packed).decode("ascii")
-            for start in range(0, len(text), 100):
-                ap(f"    {text[start:start + 100]!r}")
-            ap("))")
+            args += [f"suffix={suffix!r}", "data="]
+            self._progress(54, "Writing pictures")
+            self._emit_file(ap, f"_image({', '.join(args)}" + (
+                "" if self._small else "("), info, packed,
+                ")" if self._small else "))")
             L += extra
         ap("")
 
@@ -15483,9 +15756,20 @@ class BlendExporter:
         lines += [cur, "}" + tail]
         return lines
 
-    @staticmethod
-    def _emit_items(ap, head, items, tail):
+    def _emit_items(self, ap, head, items, tail):
         """`head` + comma separated items + `tail`, wrapped."""
+        if self._small and head[-1:] == "[" and tail[:1] == "]":
+            items = list(items)
+            text = "[" + ", ".join(items) + "]"
+            if len(text) > 1500:
+                try:  # only what is made of numbers and texts
+                    ast.literal_eval(text)
+                except (ValueError, SyntaxError, MemoryError, RecursionError):
+                    pass
+                else:
+                    self._emit_text(ap, head[:-1] + "_literal(", _packed_text(
+                        text.encode("utf-8", "surrogatepass")), ")" + tail[1:])
+                    return
         lines, cur = [], ""
         for item in items:
             if cur and len(cur) + len(item) > 104:
@@ -16348,17 +16632,11 @@ class BlendExporter:
                        f"_polys_{_dup_of})")
                     ap(f"{mv}.update()")
                 else:
-                    if self.options.get("kompakt"):
-                        _emit_compact_rows(
-                            ap, f"_verts_{mi}",
-                            (" ".join(fnum(_c) for _c in _v)
-                             for _v in info["verts"]),
-                            "tuple(map(float, _s.split()))")
-                        _emit_compact_rows(
-                            ap, f"_polys_{mi}",
-                            (" ".join(str(int(_i)) for _i in _p)
-                             for _p in (info["polys"] or [])),
-                            "[int(_t) for _t in _s.split()]")
+                    if self._small and info["polys"]:
+                        self._emit_rows(ap, f"_verts_{mi} = ",
+                                        info["verts"], "")
+                        self._emit_rows(ap, f"_polys_{mi} = ",
+                                        info["polys"], "")
                     else:
                         ap(f"_verts_{mi} = [")
                         line = ""
@@ -16391,14 +16669,23 @@ class BlendExporter:
                 # Material index per polygon
                 if info.get("material_indices") and any(info["material_indices"]):
                     ap(f"# Material index per face of '{name}':")
-                    ap(f"for _p, _mi in zip({mv}.polygons, "
-                       f"{info['material_indices']!r}): _p.material_index = _mi")
+                    head = f"for _p, _mi in zip({mv}.polygons, "
+                    tail = "): _p.material_index = _mi"
+                    if self._small:
+                        self._emit_numbers(ap, head, info["material_indices"],
+                                           tail)
+                    else:
+                        ap(f"{head}{info['material_indices']!r}{tail}")
                 sharp = info.get("sharp_face")
                 if sharp and not all(sharp):
                     smooth = (f"[True] * {len(sharp)}" if not any(sharp)
                               else "[" + ",".join("0" if v else "1"
                                                   for v in sharp) + "]")
-                    ap(f"_smooth = {smooth}")
+                    if self._small and any(sharp):
+                        self._emit_numbers(ap, "_smooth = ", [
+                            int(not v) for v in sharp], "")
+                    else:
+                        ap(f"_smooth = {smooth}")
                     ap(f"if len({mv}.polygons) == len(_smooth):")
                     ap(f"    {mv}.polygons.foreach_set('use_smooth', _smooth)")
                 # UV layers
@@ -16406,12 +16693,8 @@ class BlendExporter:
                                           if self.options.get("include_uvs", True)
                                           and _prim is None else []):
                     ap(f"_uv = {mv}.uv_layers.new(name={uv_name!r})")
-                    if self.options.get("kompakt"):
-                        _emit_compact_rows(
-                            ap, "_uv_data",
-                            (" ".join(fnum(_c) for _c in _uvv)
-                             for _uvv in uv_data),
-                            "tuple(map(float, _s.split()))")
+                    if self._small and uv_data:
+                        self._emit_rows(ap, "_uv_data = ", uv_data, "")
                     else:
                         ap("_uv_data = [")
                         _line = ""
@@ -16428,7 +16711,15 @@ class BlendExporter:
                     ap("del _uv_data")
                 # Additional data only with complete geometry
                 for _an, _vals in _edges["data"].items():
-                    if _an.startswith("use_") or _an == "hide":
+                    _plain = _an.startswith("use_") or _an == "hide"
+                    if self._small and len(_vals) > 50 and (
+                            _plain or type(next(iter(_vals.values())))
+                            in (int, float)):
+                        self._emit_rows(ap, "_pairs = ", _vals, "")
+                        self._emit_numbers(
+                            ap, f"_edge_data({mv}, {_an!r}, dict(zip(_pairs, ",
+                            _vals.values(), ")))")
+                    elif _plain:
                         self._emit_items(
                             ap, f"_edge_data({mv}, {_an!r}, dict.fromkeys([",
                             map(repr, _vals), "], True))")
@@ -16439,15 +16730,14 @@ class BlendExporter:
                              for k, v in _vals.items()), "})")
                 for _dom, _hidden_ids in info.get("hidden", {}).items():
                     if _hidden_ids and _full:
-                        self._emit_items(
-                            ap, "for _i in (", map(str, _hidden_ids),
-                            f",): {mv}.{_dom}[_i].hide = True")
+                        self._emit_numbers(
+                            ap, "for _i in ", _hidden_ids,
+                            f": {mv}.{_dom}[_i].hide = True")
                 for _dom, _an, _kind, _vals in (
                         info.get("attributes", []) if _full else []):
-                    self._emit_items(
-                        ap, f"_attribute({mv}, {_an!r}, {_kind!r}, {_dom!r}, [",
-                        (fnum(v) if isinstance(v, float) else str(int(v))
-                         for v in _vals) if any(_vals) else (), "])")
+                    self._emit_numbers(
+                        ap, f"_attribute({mv}, {_an!r}, {_kind!r}, {_dom!r}, ",
+                        _vals if any(_vals) else (), ")")
                 # Color attributes
                 _poly_full = len(info.get("polys") or []) == info["totpoly"]
                 for _ca in info.get("color_attributes", []):
@@ -16465,7 +16755,9 @@ class BlendExporter:
                        f"        name={_ca['name']!r}, type={_bt!r}, domain={_dom!r})")
                     ap("    _ca_flat = []")
                     _flat = [c for rgba in _ca["data"] for c in rgba]
-                    for _s0 in range(0, len(_flat), 32):
+                    if self._small:
+                        self._emit_numbers(ap, "    _ca_flat = ", _flat, "")
+                    for _s0 in range(0, 0 if self._small else len(_flat), 32):
                         ap(f"    _ca_flat += {_flat[_s0:_s0 + 32]!r}")
                     ap("    _ca.data.foreach_set('color', _ca_flat)")
                     ap("    del _ca_flat")
@@ -16634,10 +16926,9 @@ class BlendExporter:
                         "POINT", "position", "FLOAT_VECTOR",
                         [c for p in info["positions"] for c in p])] \
                         + info["attributes"]:
-                    self._emit_items(
-                        ap, f"_attribute({var}, {an!r}, {kind!r}, {dom!r}, [",
-                        (fnum(v) if isinstance(v, float) else str(int(v))
-                         for v in vals) if any(vals) else (), "])")
+                    self._emit_numbers(
+                        ap, f"_attribute({var}, {an!r}, {kind!r}, {dom!r}, ",
+                        vals if any(vals) else (), ")")
             elif not coll:
                 ap(f"# Data '{name}' of type '{cat}' "
                    f"(raw values: {_dict_comment(info.get('props', {}))})")
@@ -16842,7 +17133,7 @@ class BlendExporter:
                                   for k, v in fields),
                         ", ".join("%r: [%s]" % (k, ", ".join(map(fnum, v)))
                                   for k, v in points.items()),
-                        [(g, p, round(w, 6)) for g, p, w in weights])
+                        [(g, p, float(fnum(w))) for g, p, w in weights])
                     for fields, points, weights in strokes).split(", ")
                 if strokes else (), "])")
 
@@ -16939,6 +17230,7 @@ class BlendExporter:
                         f for f in now.items() if f[1] != usual[f[0]][1]]
             self._emit_set(ap, ov, fields, f"Object '{info['name']}'")
             # Vertex groups (belong to the object, not to the mesh)
+            _start = len(L)
             _minfo = self.meshes.get(info.get("data_name") or "")
             _dname = info.get("data_name") or ""
             _first_mesh_use = _dname not in _mesh_extras_done
@@ -16952,6 +17244,13 @@ class BlendExporter:
                     _gname = _gn if _gn else "Group" + str(_gi)
                     ap(f"{ov}.vertex_groups.new(name={_gname!r})")
                 _weights = _minfo.get("vgroup_weights") or []
+                if self._small and any(_weights):
+                    self._emit_rows(ap, f"_weights({ov}, ", (
+                        (_gi, _idx, _w)
+                        for _gi, _by_w in enumerate(self._by_weight(
+                            _desired0, _weights))
+                        for _w, _idxs in _by_w.items() for _idx in _idxs), ")")
+                    _weights = []
                 for _gi, _by_w in enumerate(self._by_weight(
                         _desired0, _weights)):
                     _gname = _desired0[_gi] or "Group" + str(_gi)
@@ -16973,7 +17272,14 @@ class BlendExporter:
                 for _sk in _minfo["shape_keys"]:
                     ap(f"_kb = {ov}.shape_key_add("
                        f"name={_sk['name']!r}, from_mix=False)")
-                    for _idx, _co in _sk["points"]:
+                    _points = _sk["points"]
+                    if self._small and len(_points) > 20:
+                        self._emit_rows(ap, "for _i, *_co in ", (
+                            (_idx, *map(float, _co[:3]))
+                            for _idx, _co in _points),
+                            ": _kb.data[int(_i)].co = _co")
+                        _points = ()
+                    for _idx, _co in _points:
                         ap(f"_kb.data[{_idx}].co = {vec_repr(_co, 3)}")
                     if (_sk.get("slider_min") is not None
                             and _sk.get("slider_max") is not None
@@ -16989,6 +17295,8 @@ class BlendExporter:
                     if _sk["relative"]:
                         ap(f"_kb.relative_key = {ov}.data.shape_keys"
                            f".key_blocks.get({_sk['relative']!r})")
+            self.sizes["weights"] = self.sizes.get("weights", 0) + sum(
+                len(x) + 1 for x in L[_start:])
             shared = self.curves if info.get("data_class") == "Curve" else {
                 n: i for (c, n), i in self.simple_data.items()
                 if c == "LATTICE" and info.get("data_class") == "Lattice"}
@@ -17433,9 +17741,6 @@ class BlendExporter:
             if not fc["keys"] and not fc["modifiers"]:
                 continue
             path, idx = fc["rna_path"], fc["array_index"]
-            ap(f"_keys({owner}, {av}, {path!r}, {idx}, [")
-            for k in fc["keys"]:
-                ap(f"    {self._key_code(k)},")
             tail = ", True" if fc.get("linear_extend") else ""
             if fc["modifiers"]:
                 tail += f", modifiers={self._fmodifier_code(fc['modifiers'])}"
@@ -17443,6 +17748,14 @@ class BlendExporter:
                 tail += ", mute=True"
             if fc["group"]:
                 tail += f", group={fc['group']!r}"
+            head = f"_keys({owner}, {av}, {path!r}, {idx}, ["
+            keys = [self._key_code(k) for k in fc["keys"]]
+            if self._small:
+                self._emit_items(ap, head, keys, "]" + tail + ")")
+                continue
+            ap(head)
+            for key in keys:
+                ap(f"    {key},")
             ap("]" + tail + ")")
 
     def _fmodifier_code(self, modifiers):
@@ -23063,6 +23376,8 @@ def _export_blend_to_code(data, filename, options, progress):
     st["output_limit_mb"] = _mb if _limit_bytes else 0
     st["output_attempts"] = _attempts[0]
     st["output_dropped"] = list(_dropped)
+    st["parts"] = exp.parts
+    st["sizes"] = {**exp.sizes, "rest": len(code) - sum(exp.sizes.values())}
     if _attempts[0] > 1:
         _wtxt = f"Output limited to {_mb} MB"
         if _target:
@@ -23103,22 +23418,25 @@ def _arguments():
                    help="write to this file instead of the standard output")
     g.add_argument("--info", action="store_true",
                    help="print an analysis of the file as JSON, no code")
-    g.add_argument("--compact", "--kompakt", action="store_true",
+    g.add_argument("--compact", action="store_true",
                    help="about 6,000 vertices, geometry packed: shortest code")
-    g.add_argument("--reconstruct", "--rekonstruktiv", action="store_true",
+    g.add_argument("--small", action="store_true",
+                   help="smaller file, nothing is left out: numbers and "
+                        "pictures as compressed text")
+    g.add_argument("--reconstruct", action="store_true",
                    help="write cubes, spheres ... as primitives")
     g.add_argument("--target-verts", type=count, default=0, metavar="N",
                    help="vertex budget of the whole file (0 = no budget)")
     g.add_argument("--weld", action="store_true",
                    help="merge duplicate vertices")
-    g.add_argument("--no-auto-reduce", "--ohne-auto-reduce",
+    g.add_argument("--no-auto-reduce",
                    action="store_true",
                    help="cut meshes off at the budget instead of reducing all")
-    g.add_argument("--no-uvs", "--ohne-uvs", action="store_true",
+    g.add_argument("--no-uvs", action="store_true",
                    help="leave out UV maps")
-    g.add_argument("--no-images", "--ohne-bilder", action="store_true",
+    g.add_argument("--no-images", action="store_true",
                    help="do not embed packed images")
-    g.add_argument("--no-comments", "--ohne-kommentare", action="store_true",
+    g.add_argument("--no-comments", action="store_true",
                    help="leave out comments")
     g.add_argument("--save-blend", action="store_true",
                    help="the generated code also saves NAME_rebuilt.blend")
@@ -23189,8 +23507,8 @@ def _convert_file(args, path, out_path, data):
         else:
             print(_txt)
         return 0
-    opts = {"max_verts": 6000, "kompakt": True} if args.compact else {}
-    opts.update(rekonstruktiv=args.reconstruct, include_uvs=not args.no_uvs,
+    opts = {"max_verts": 6000, "compact": True} if args.compact else {}
+    opts.update(reconstruct=args.reconstruct, small=args.small, include_uvs=not args.no_uvs,
                 embed_images=not args.no_images,
                 comments=not args.no_comments,
                 auto_reduce=not args.no_auto_reduce,
@@ -23332,6 +23650,49 @@ INDEX_HTML = r'''<!DOCTYPE html>
   .pose-row.changed output { color:#ffcf9f; font-weight:600; }
   @media (max-width: 640px){ .v-modes span { display:none; } }
   .preview-card .cap { font-size:12.5px; color:#8b8b96; margin-top:8px; text-align:center; }
+  #previewBox .v-pair { display:flex; }
+  #previewBox .v-pair button { flex:1; justify-content:center; border-radius:5px 0 0 5px; }
+  #previewBox .v-pair button + button { border-radius:0 5px 5px 0; margin-left:-1px; }
+  #previewBox .v-tools button:disabled { color:#7d7d7d; cursor:default; background:rgba(48,48,48,.92); }
+  .report-name { font-weight:700; margin-bottom:8px; word-break:break-all; }
+  .verdict { font-size:14.5px; margin-bottom:10px; }
+  .verdict.good { color:#9fe8b4; } .verdict.less { color:#ffd97a; } .verdict.bad { color:#ff9aa5; font-weight:600; }
+  .parts { display:grid; grid-template-columns:repeat(auto-fill,minmax(215px,1fr)); gap:6px; margin-bottom:16px; }
+  .part { display:flex; flex-wrap:wrap; gap:3px 8px; align-items:center; padding:6px 10px; border:1px solid #2c2c34; border-radius:9px; background:#1c1c21; font-size:13px; }
+  .part b { margin-left:auto; font-variant-numeric:tabular-nums; }
+  .part small { flex-basis:100%; font-size:12.5px; word-break:break-word; }
+  .part .sign { font-weight:700; }
+  .part.good .sign { color:#6fdc8f; }
+  .part.less { grid-column:1/-1; border-color:#6b5312; background:#241c08; color:#ffd97a; }
+  .part.bad { grid-column:1/-1; border-color:#b3323f; background:#2a1215; color:#ff9aa5; }
+  .sizes { display:flex; height:14px; border-radius:7px; overflow:hidden; background:#1c1c21; }
+  .sizes i { min-width:2px; }
+  .legend { display:flex; flex-wrap:wrap; gap:5px 16px; margin:9px 0 4px; font-size:13px; color:#cfcfd6; }
+  .legend i { display:inline-block; width:10px; height:10px; border-radius:3px; margin-right:6px; }
+  .report .small { font-size:13px; color:#ffb27a; margin-top:6px; }
+  .top { display:flex; flex-wrap:wrap; gap:8px 16px; align-items:center; margin-bottom:6px; }
+  .top h1 { margin:0; }
+  #tutorialBtn { display:flex; align-items:center; gap:7px; }
+  #tutorialBtn svg { width:16px; height:16px; }
+  #tutorial { width:min(860px, calc(100vw - 20px)); max-height:calc(100vh - 20px); padding:0; border:1px solid #3a3a44; border-radius:16px; background:#141419; color:#ececf1; overflow:auto; }
+  #tutorial::backdrop { background:rgba(0,0,0,.7); }
+  .t-head, .t-foot { display:flex; align-items:center; gap:10px; padding:12px 16px; }
+  .t-head { justify-content:space-between; }
+  .t-head b { font-size:13px; letter-spacing:.06em; text-transform:uppercase; color:#f5792a; }
+  .t-body { padding:0 16px; }
+  .t-body h2 { font-size:20px; margin:0 0 6px; }
+  .t-body h2:focus { outline:none; }
+  .t-where { display:inline-block; font-size:12px; font-weight:600; padding:2px 9px; border-radius:99px; margin-bottom:8px; background:#1d2a40; color:#a9c8ff; }
+  .t-where.web { background:#3a2112; color:#ffb27a; }
+  .t-body ol { margin:0 0 12px; padding-left:22px; line-height:1.55; font-size:15px; }
+  .t-body .t-tip { font-size:13.5px; line-height:1.5; color:#a5a5b0; margin:10px 0 0; }
+  .t-picture svg { display:block; width:100%; height:auto; max-height:56vh; border-radius:10px; background:#1d1d1d; border:1px solid #2c2c34; }
+  .t-dots { display:flex; gap:2px; margin:0 auto; }
+  #tutorial .t-dots button { width:22px; height:26px; padding:0; border:0; background:none; box-shadow:none; }
+  #tutorial .t-dots button::before { content:''; display:block; width:10px; height:10px; margin:auto; border-radius:9px; background:#45454f; }
+  #tutorial .t-dots button[aria-current]::before { background:#f5792a; }
+  .t-foot button:disabled { opacity:.4; cursor:default; }
+  @media (max-width: 480px){ .t-dots { visibility:hidden; width:0; } }
   .preview-card .cap b { color:#f0f0f4; }
   .missing { margin-top:10px; padding:10px 12px; border:1px solid #7a5a1e; border-radius:10px; background:#241c0e;
     color:#f0cf8e; font-size:13px; }
@@ -23343,7 +23704,26 @@ INDEX_HTML = r'''<!DOCTYPE html>
 </head>
 <body>
 <div class="wrap">
-  <h1>Blend <span class="accent">→</span> Code</h1>
+  <div class="top">
+    <h1>Blend <span class="accent">→</span> Code</h1>
+    <button id="tutorialBtn" class="secondary" type="button" aria-haspopup="dialog">
+      <svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round"><circle cx="8" cy="8" r="6.8"/><path d="M6 6.2a2 2 0 1 1 2.8 1.9c-.5.2-.8.6-.8 1.2M8 11.5v.1"/></svg>Tutorial</button>
+  </div>
+  <dialog id="tutorial" aria-labelledby="tTitle">
+    <div class="t-head"><b id="tCount"></b><button id="tClose" class="secondary" type="button">Close</button></div>
+    <div class="t-body">
+      <h2 id="tTitle" tabindex="-1"></h2>
+      <span id="tWhere" class="t-where"></span>
+      <ol id="tText"></ol>
+      <div id="tPicture" class="t-picture"></div>
+      <p id="tTip" class="t-tip"></p>
+    </div>
+    <div class="t-foot">
+      <button id="tBack" class="secondary" type="button">Back</button>
+      <div id="tDots" class="t-dots"></div>
+      <button id="tNext" type="button">Next</button>
+    </div>
+  </dialog>
   <p class="sub">A <b>.blend</b> file becomes executable <b>bpy</b> Python code — to copy into an AI chat or run directly in Blender. The file stays on this machine. Zstd-compressed files (modern Blender) are read automatically — no extra installation needed.</p>
 
   <div class="card">
@@ -23362,10 +23742,10 @@ INDEX_HTML = r'''<!DOCTYPE html>
     <div class="row">
       <label>Scope
         <select id="mode">
-          <option value="alles">Everything (max. detail)</option>
-          <option value="mittel">Chat-friendly (~25k vertices)</option>
-          <option value="kompakt">Compact (smallest .py, compressed data, ~6k vertices)</option>
-          <option value="rekonstruktiv">Reconstructive (detect primitives – shortest code)</option>
+          <option value="everything">Everything (max. detail)</option>
+          <option value="chat">Chat-friendly (~25k vertices)</option>
+          <option value="compact">Compact (smallest .py, compressed data, ~6k vertices)</option>
+          <option value="reconstruct">Reconstructive (detect primitives – shortest code)</option>
         </select>
       </label>
       <label><input type="checkbox" id="optGeometry" checked> Geometry</label>
@@ -23378,6 +23758,7 @@ INDEX_HTML = r'''<!DOCTYPE html>
       <label><input type="checkbox" id="optTexts" checked> Script texts</label>
       <label><input type="checkbox" id="optUVs" checked> UV data</label>
       <label><input type="checkbox" id="optImages" checked> Embed images</label>
+      <label title="Points, weights, UVs and pictures are stored as compressed text. Nothing is left out."><input type="checkbox" id="optSmall"> Smaller file (nothing is lost)</label>
       <label><input type="checkbox" id="optComments"> Comments</label>
       <label><input type="checkbox" id="optMaxOut" checked> Limit output to 25 MB (auto-reduce)</label>
       <label>Preset
@@ -23410,6 +23791,7 @@ INDEX_HTML = r'''<!DOCTYPE html>
         <label>Preview: <select id="previewSel"></select></label>
         <button id="resetViewBtn" class="secondary" type="button">Reset view</button>
         <button id="cameraBtn" class="secondary" type="button">Camera view</button>
+        <button id="pictureBtn" class="secondary" type="button" title="Save this view as a PNG picture">Save picture</button>
       </div>
       <div id="previewBox">
         <canvas id="previewTop"></canvas>
@@ -23418,6 +23800,10 @@ INDEX_HTML = r'''<!DOCTYPE html>
             <svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"><path d="M8 1v14M1 8h14M6 3l2-2 2 2M6 13l2 2 2-2M3 6L1 8l2 2M13 6l2 2-2 2"/></svg>Move</button>
           <button id="resetBtn" type="button" title="Put back what is selected (Alt+G), or everything if nothing is selected">
             <svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"><path d="M3 2v4h4M3.3 6A5.5 5.5 0 1 1 2.5 9"/></svg><span id="resetText">Reset all</span></button>
+          <div class="v-pair">
+            <button id="undoBtn" type="button" disabled title="Undo (Ctrl+Z)" aria-label="Undo"><svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"><path d="M5.5 2.5L2.5 5.5l3 3M2.5 5.5h7a4 4 0 0 1 0 8H6"/></svg></button>
+            <button id="redoBtn" type="button" disabled title="Redo (Ctrl+Shift+Z)" aria-label="Redo"><svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"><path d="M10.5 2.5l3 3-3 3M13.5 5.5h-7a4 4 0 0 0 0 8H10"/></svg></button>
+          </div>
         </div>
         <div class="v-modes" id="viewModes" role="radiogroup" aria-label="Viewport shading">
           <button type="button" role="radio" aria-checked="false" title="Wireframe"><svg viewBox="0 0 16 16" fill="none" stroke="currentColor"><circle cx="8" cy="8" r="6.5"/><ellipse cx="8" cy="8" rx="2.8" ry="6.5"/><path d="M1.5 8h13"/></svg><span>Wireframe</span></button>
@@ -23447,6 +23833,7 @@ INDEX_HTML = r'''<!DOCTYPE html>
         <span id="missingText"></span>
         <button id="addTexBtn" class="secondary" type="button">Add texture files…</button>
         <button id="addTexDirBtn" class="secondary" type="button">Add texture folder…</button>
+        <button id="packHelpBtn" class="secondary" type="button">Show me how to pack them</button>
         <input type="file" id="texFiles" accept="image/*,.tga,.dds,.tif,.tiff,.psd" hidden multiple>
         <input type="file" id="texFolder" hidden multiple webkitdirectory>
       </div>
@@ -23463,6 +23850,7 @@ INDEX_HTML = r'''<!DOCTYPE html>
       <button id="dlBtn" class="secondary" type="button">.py save</button>
       <button id="checkBtn" class="secondary" type="button">Check code</button>
     </div>
+    <div id="report"></div>
     <pre><code id="code"></code></pre>
   </div>
 </div>
@@ -23486,6 +23874,7 @@ INDEX_HTML = r'''<!DOCTYPE html>
     p.set('texts', document.getElementById('optTexts').checked ? '1' : '0');
     p.set('uvs', document.getElementById('optUVs').checked ? '1' : '0');
     p.set('images', document.getElementById('optImages').checked ? '1' : '0');
+    p.set('small', document.getElementById('optSmall').checked ? '1' : '0');
     p.set('comments', document.getElementById('optComments').checked ? '1' : '0');
     p.set('maxoutputmb', document.getElementById('optMaxOut').checked ? '25' : '0');
     p.set('reduce', document.getElementById('optReduce').checked ? '1' : '0');
@@ -23669,6 +24058,9 @@ INDEX_HTML = r'''<!DOCTYPE html>
       shownRows.concat(itemRows).forEach(function(row){ row.set(changes[row.id_]); });
       document.getElementById('resetText').textContent = now.sel ? 'Reset' : 'Reset all';
       document.getElementById('poseReset').disabled = !some;
+      var steps = viewer.steps();
+      document.getElementById('undoBtn').disabled = !steps[0];
+      document.getElementById('redoBtn').disabled = !steps[1];
       document.getElementById('editNote').style.display = some ? '' : 'none';
       showInfo();
     });
@@ -23696,6 +24088,21 @@ INDEX_HTML = r'''<!DOCTYPE html>
   document.getElementById('poseReset').addEventListener('click', function(){ viewer.resetSliders(); });
   document.getElementById('resetBtn').addEventListener('click', function(){
     if (viewer.selected().sel) viewer.resetSelected(); else viewer.resetSliders();
+  });
+  document.getElementById('undoBtn').addEventListener('click', function(){ viewer.undo(); });
+  document.getElementById('redoBtn').addEventListener('click', function(){ viewer.redo(); });
+  document.addEventListener('keydown', function(e){
+    // also after a click on a slider or a button, but not while typing
+    var name = e.key.toLowerCase(), t = e.target;
+    if (!(e.ctrlKey || e.metaKey) || e.altKey || (name !== 'z' && name !== 'y')) return;
+    if (/^(textarea|select)$/i.test(t.tagName) || (t.tagName === 'INPUT' && !/^(range|checkbox)$/.test(t.type))) return;
+    if (tutorial.open || document.getElementById('previewCard').style.display === 'none') return;
+    e.preventDefault();
+    if (name === 'y' || e.shiftKey) viewer.redo(); else viewer.undo();
+  });
+  document.getElementById('pictureBtn').addEventListener('click', function(){
+    var picture = viewer.picture(), name = pendingFiles[0] ? pendingFiles[0].name.replace(/\.blend\d*$/i, '') : 'picture';
+    if (picture) picture.toBlob(function(b){ if (b) saveBlob(b, name + '.png'); }, 'image/png');
   });
   document.getElementById('moveBtn').addEventListener('click', function(){
     var on = this.getAttribute('aria-pressed') !== 'true';
@@ -23728,7 +24135,7 @@ INDEX_HTML = r'''<!DOCTYPE html>
     if (other.length) text += 'The browser cannot show the format of: ' + some(other) + '.';
     document.getElementById('missingText').textContent = text;
     document.getElementById('missingBox').style.display = text ? 'block' : 'none';
-    ['addTexBtn', 'addTexDirBtn'].forEach(function(id){ document.getElementById(id).style.display = lost.length ? '' : 'none'; });
+    ['addTexBtn', 'addTexDirBtn', 'packHelpBtn'].forEach(function(id){ document.getElementById(id).style.display = lost.length ? '' : 'none'; });
   }
   function isBlend(f){ return /\.blend\d*$/i.test(f.name) || !/\.(png|jpe?g|webp|bmp|gif|avif|tga|dds|tiff?|psd|exr|hdr|jp2)$/i.test(f.name); }
   [['addTexBtn', 'texFiles'], ['addTexDirBtn', 'texFolder']].forEach(function(p){
@@ -23814,6 +24221,7 @@ INDEX_HTML = r'''<!DOCTYPE html>
     currentFile = files[0];
     currentCode = '';
     batchCodes = {};
+    document.getElementById('report').innerHTML = '';
     parseErrors = [];
     fnameEl.textContent = files.map(function(f){ return f.name; }).join(', ');
     setError(null); warnEl.style.display = 'none'; resultEl.style.display = 'none';
@@ -23863,6 +24271,58 @@ INDEX_HTML = r'''<!DOCTYPE html>
     var wrap = document.getElementById('convProgressWrap');
     if (wrap) wrap.style.display = 'none';
   }
+  // ---- Is everything in it, and what makes the script large? ----
+  var KINDS = [['pictures', 'Pictures', '#f5792a'], ['shapes', 'Shapes (points, faces, UVs)', '#4772b3'], ['weights', 'Weights of the bones and shape keys', '#8bbf4d'],
+               ['materials', 'Materials', '#c65ad0'], ['animation', 'Animation', '#e0b030'], ['texts', 'Texts', '#38b2a8'], ['rest', 'Everything else', '#7a7a86']];
+  function showReport(name, stats, length){
+    var card = el('div', '', 'card report'), parts = stats.parts || [], lost = 0, less = 0;
+    parts.forEach(function(p){
+      if (p.found < p.total){ if (p.chosen) less++; else lost++; }
+    });
+    if (currentFiles.length > 1) card.appendChild(el('div', name, 'report-name'));
+    if (parts.length){
+      card.appendChild(el('div', 'Is everything in it?', 'card-title'));
+      card.appendChild(el('div', lost ? 'Something is missing: see the red lines.' : less ? 'Everything you wanted is in the script. Yellow: left out or reduced by the options or the size limit.'
+        : 'Yes. Everything that was counted in the .blend is also in the script.', 'verdict ' + (lost ? 'bad' : less ? 'less' : 'good')));
+      var list = el('div', '', 'parts');
+      parts.forEach(function(p){
+        var all = p.found >= p.total, row = el('div', '', 'part ' + (all ? 'good' : p.chosen ? 'less' : 'bad'));
+        row.appendChild(el('span', all ? '✓' : p.chosen ? '–' : '✗', 'sign'));
+        row.appendChild(el('span', p.name));
+        row.appendChild(el('b', all ? fmt(p.total) : fmt(p.found) + ' of ' + fmt(p.total)));
+        if (!all){
+          var some = p.missing.slice(0, 5).join(', ') + (p.missing.length > 5 ? ' …' : '');
+          row.appendChild(el('small', [p.why, some && 'missing: ' + some].filter(Boolean).join(' · ')));
+          if (p.name === 'Textures' && !p.chosen){
+            var help = el('button', 'Show me how to pack them', 'secondary');
+            help.type = 'button';
+            help.addEventListener('click', function(){ openTutorial(0); });
+            row.appendChild(help);
+          }
+        }
+        list.appendChild(row);
+      });
+      card.appendChild(list);
+    }
+    if (stats.sizes){
+      card.appendChild(el('div', 'What makes the script large? ' + fmtSize(length), 'card-title'));
+      var bar = el('div', '', 'sizes'), legend = el('div', '', 'legend');
+      KINDS.map(function(k){ return [k, stats.sizes[k[0]] || 0]; }).sort(function(a, b){ return b[1] - a[1]; }).forEach(function(k){
+        if (k[1] < 1) return;
+        var share = 100 * k[1] / length, piece = el('i', ''), line = el('span', '');
+        piece.style.width = share + '%'; piece.style.background = k[0][2]; piece.title = k[0][1];
+        bar.appendChild(piece);
+        var dot = el('i', ''); dot.style.background = k[0][2];
+        line.appendChild(dot);
+        line.appendChild(document.createTextNode(k[0][1] + ' ' + fmtSize(k[1]) + ' (' + (share < 1 ? 'under 1' : Math.round(share)) + ' %)'));
+        legend.appendChild(line);
+      });
+      card.appendChild(bar); card.appendChild(legend);
+      if (length > 500000 && !document.getElementById('optSmall').checked && document.getElementById('mode').value !== 'compact')
+        card.appendChild(el('div', 'Too large? Switch on “Smaller file” in step 2 and convert again. Nothing gets lost.', 'small'));
+    }
+    if (card.childNodes.length) document.getElementById('report').appendChild(card);
+  }
   function handleParseResult(res, file){
     if (!res.ok || res.j.error){
       parseErrors.push(file.name + ': ' + (res.j.error || 'Unknown error.'));
@@ -23871,6 +24331,7 @@ INDEX_HTML = r'''<!DOCTYPE html>
     batchCodes[file.name] = res.j.code;
     if (!currentCode) currentCode = res.j.code;
     var s = res.j.stats || {};
+    showReport(file.name, s, res.j.code.length);
     if (file === currentFiles[0]){
       var parts = [];
       if (s.objects != null) parts.push(fmt(s.objects) + ' objects');
@@ -23933,6 +24394,227 @@ INDEX_HTML = r'''<!DOCTYPE html>
         return null;
       });
   }
+  // ---- Tutorial ----
+  // The pictures are drawn. To use a screenshot instead, give a step
+  // photo: 'data:image/png;base64,…' and its size: [width, height]; the
+  // places in "marks" are then places in the screenshot.
+  var tutorial = document.getElementById('tutorial'), tutorialStep = 0;
+  function openTutorial(step){
+    if (step != null) tutorialStep = step;
+    showStep(tutorialStep);
+    if (!tutorial.open) tutorial.showModal();
+    document.getElementById('tTitle').focus();
+  }
+  var STEPS = (function(){
+    function esc(t){ return String(t).replace(/&/g, '&amp;').replace(/</g, '&lt;'); }
+    function box(x, y, w, h, fill, r, line){
+      return '<rect x="' + x + '" y="' + y + '" width="' + w + '" height="' + h + '" rx="' + (r || 0) + '" fill="' + fill + '"' + (line ? ' stroke="' + line + '"' : '') + '/>';
+    }
+    function text(x, y, t, color, size, more){
+      return '<text x="' + x + '" y="' + y + '" fill="' + (color || '#e6e6e6') + '" font-size="' + (size || 13) + '"' + (more || '') + '>' + esc(t) + '</text>';
+    }
+    function button(x, y, w, t, fill, h, color){
+      h = h || 26;
+      return box(x, y, w, h, fill || '#545454', 5) + text(x + w / 2, y + h / 2 + 4.5, t, color || '#fff', 13, ' text-anchor="middle"');
+    }
+    function path(d, color, width, fill){
+      return '<path d="' + d + '" fill="' + (fill || 'none') + '" stroke="' + (color || '#e6e6e6') + '" stroke-width="' + (width || 1.5) + '" stroke-linecap="round" stroke-linejoin="round"/>';
+    }
+    function menu(x, y, w, items, active){
+      // '-' is a line; '>' at the end: has a menu of its own
+      var out = '', at = y + 5;
+      items.forEach(function(t){
+        if (t === '-'){ out += path('M' + (x + 8) + ' ' + (at + 4) + 'h' + (w - 16), '#3c3c3c', 1); at += 8; return; }
+        var more = t.slice(-1) === '>', on = t === active;
+        if (on) out += box(x + 4, at, w - 8, 20, '#4772b3', 3);
+        out += text(x + 26, at + 14.5, more ? t.slice(0, -1) : t, on ? '#fff' : '#dcdcdc', 12.5);
+        if (more) out += path('M' + (x + w - 15) + ' ' + (at + 6) + 'l4 4-4 4', '#bbb', 1.3);
+        at += 20;
+      });
+      return box(x, y, w, at - y + 5, '#181818', 5, '#444') + out;
+    }
+    function topbar(tab, title){
+      // title and menu bar of Blender
+      var x = 230, out = box(0, 0, 805, 24, '#2b2b2b') + text(402, 16.5, title || 'model.blend - Blender', '#bdbdbd', 12, ' text-anchor="middle"') + box(0, 24, 805, 28, '#181818')
+        + '<circle cx="18" cy="38" r="6" fill="none" stroke="#ddd" stroke-width="2"/><circle cx="18" cy="38" r="2" fill="#ddd"/>';
+      ['File', 'Edit', 'Render', 'Window', 'Help'].forEach(function(t, i){ out += text([40, 72, 106, 156, 210][i], 42.5, t); });
+      ['Layout', 'Modeling', 'Sculpting', 'UV Editing', 'Texture Paint', 'Shading', 'Animation', 'Scripting'].forEach(function(t, i){
+        var w = [54, 68, 66, 74, 88, 62, 74, 68][i];
+        if (!i) x = 246;
+        if (t === tab) out += box(x, 28, w, 24, '#3d3d3d', 4);
+        out += text(x + w / 2, 42.5, t, t === tab ? '#fff' : '#9d9d9d', 12.5, ' text-anchor="middle"');
+        x += w;
+      });
+      return out;
+    }
+    function figure(x, y, k, textured){
+      // a small creature as the model
+      var a = textured ? '#67b346' : '#e05cd8', b = textured ? '#c9c3b2' : '#e05cd8';
+      return '<g transform="translate(' + x + ' ' + y + ') scale(' + k + ')">'
+        + '<ellipse cx="0" cy="104" rx="52" ry="9" fill="#000" opacity=".25"/>'
+        + '<path d="M-24 40q-26 14-26 44 0 8 8 8 9 0 9-9 0-14 12-22zM24 40q26 14 26 44 0 8-8 8-9 0-9-9 0-14-12-22z" fill="' + a + '"/>'
+        + '<path d="M-22 70h16v30q0 5-9 5t-9-5zM22 70H6v30q0 5 9 5t9-5z" fill="' + a + '"/>'
+        + '<rect x="-29" y="26" width="58" height="60" rx="25" fill="' + a + '"/><ellipse cx="0" cy="60" rx="17" ry="20" fill="' + b + '"/>'
+        + '<circle cx="0" cy="4" r="31" fill="' + a + '"/><ellipse cx="0" cy="9" rx="22" ry="19" fill="' + b + '"/>'
+        + '<circle cx="-9" cy="2" r="6" fill="#fff"/><circle cx="9" cy="2" r="6" fill="#fff"/><circle cx="-8" cy="3" r="3" fill="#111"/><circle cx="8" cy="3" r="3" fill="#111"/>'
+        + path('M-10 16q10 8 20 0', '#222', 2.5) + '</g>';
+    }
+    function viewport(x, y, w, h){
+      var out = box(x, y, w, h, '#3d3d3d'), i;
+      for (i = 1; i < 6; i++) out += path('M' + x + ' ' + (y + h * i / 6) + 'h' + w, '#494949', 1);
+      for (i = 1; i < 10; i++) out += path('M' + (x + w * i / 10) + ' ' + y + 'v' + h, '#494949', 1);
+      return out;
+    }
+    function page(inner){
+      // this website in a browser
+      return box(0, 0, 800, 400, '#0b0b0d') + box(0, 0, 800, 30, '#26262c') + '<circle cx="18" cy="15" r="5" fill="#ff5f57"/><circle cx="36" cy="15" r="5" fill="#febc2e"/><circle cx="54" cy="15" r="5" fill="#28c840"/>'
+        + box(80, 6, 300, 18, '#141419', 9) + text(94, 19, 'Blend → Code', '#9c9ca6', 11.5) + inner;
+    }
+    function card(x, y, w, h, title){
+      return box(x, y, w, h, '#141419', 12, '#2c2c34') + (title ? text(x + 16, y + 24, title, '#f5792a', 12, ' font-weight="700" letter-spacing="1"') : '');
+    }
+    function blendFile(x, y){
+      return '<g transform="translate(' + x + ' ' + y + ')">' + path('M0 0h34l14 14v46H0z', '#f5792a', 2, '#2a1c12') + path('M34 0v14h14', '#f5792a', 2)
+        + text(24, 42, '.blend', '#ffb27a', 11.5, ' text-anchor="middle" font-weight="700"') + '</g>';
+    }
+    var pointer = 'M0 0v17l4.5-4 3 7 3-1.3-3-6.7h6z';
+    var FILE = ['New>', 'Open...', 'Open Recent>', 'Revert', 'Recover>', '-', 'Save', 'Save As...', 'Save Copy...', '-', 'Link...', 'Append...', '-', 'Import>', 'Export>', '-', 'External Data>', 'Clean Up>', '-', 'Quit'];
+    function saveTip(){ return 'On a Mac, use Cmd instead of Ctrl.'; }
+    return [
+      { title: 'Put the textures into your .blend', where: 'In Blender',
+        text: ['Open your model in Blender. Click “File” at the top left.', 'Point at “External Data” near the bottom of the menu.', 'Click “Pack Resources”. All pictures are now inside the .blend.'],
+        tip: 'Is the model pink in Material Preview? Then Blender cannot find the pictures. Click “Find Missing Files...” in the same menu first, choose the folder with your textures, and pack after that.',
+        alt: 'Blender: menu File, External Data, Pack Resources',
+        marks: [[51, 38, 20, 14, 150, 17, 1], [98, 339, 60, 14, 300, 235, 2], [308, 328, 64, 13, 560, 328, 3]],
+        draw: function(){
+          return topbar('Layout') + viewport(0, 52, 805, 388) + figure(640, 150, 1.5, true) + menu(32, 52, 200, FILE, 'External Data>')
+            + menu(232, 293, 238, ['Automatically Pack Resources', 'Pack Resources', 'Unpack Resources', '-', 'Make Paths Relative', 'Report Missing Files', 'Find Missing Files...'], 'Pack Resources');
+        }, size: [805, 440] },
+      { title: 'Save the file', where: 'In Blender',
+        text: ['Click “File” again.', 'Click “Save”, or press Ctrl+S.'],
+        tip: 'Only then are the pictures really in the file. ' + saveTip(), alt: 'Blender: menu File, Save',
+        marks: [[51, 38, 20, 14, 150, 17, 1], [75, 175, 40, 14, 330, 200, 2]],
+        draw: function(){ return topbar('Layout') + viewport(0, 52, 805, 358) + figure(600, 150, 1.5, true) + menu(32, 52, 200, FILE, 'Save'); }, size: [805, 410] },
+      { title: 'Drop the .blend on this website', where: 'On this website',
+        text: ['Drag the .blend file from your folder into the box “1 · Choose file”. Or click the box and choose the file.', 'Wait a moment. The preview of the model appears.'],
+        tip: 'The file stays on the computer that runs this website. Nothing is uploaded to the internet.', alt: 'The website: drop the file into the box Choose file',
+        marks: [[400, 226, 230, 62, 650, 118, 1]],
+        draw: function(){
+          return page(text(60, 76, 'Blend → Code', '#fff', 22, ' font-weight="700"') + card(60, 104, 680, 230, '1 · CHOOSE FILE')
+            + '<rect x="84" y="144" width="632" height="164" rx="12" fill="#1a1512" stroke="#f5792a" stroke-width="1.5" stroke-dasharray="6 5"/>'
+            + text(400, 198, '.blend file(s): drag & drop here or click', '#fff', 16, ' text-anchor="middle" font-weight="600"') + blendFile(376, 214)
+            + '<g transform="translate(416 262)">' + path(pointer, '#000', 1, '#fff') + '</g>');
+        }, size: [800, 400] },
+      { title: 'Add missing textures', where: 'On this website',
+        text: ['A yellow box appears under the preview only if textures are missing.', 'Click “Add texture folder…” and choose the folder with your pictures. Or click “Add texture files…” and choose them one by one.'],
+        tip: 'No yellow box? Then every texture is there, and you can go on. Pictures with the right names go into the script too.', alt: 'The website: button Add texture folder in the yellow box',
+        marks: [[327, 345, 86, 21, 560, 300, 2]],
+        draw: function(){
+          return page(viewport(60, 46, 680, 218) + figure(400, 92, 1.45, false) + box(60, 276, 680, 98, '#241c0e', 10, '#7a5a1e')
+            + text(78, 302, '2 textures are not inside the .blend: Fur.png, Eye.png.', '#f0cf8e', 13.5) + text(78, 321, 'Add the files here.', '#f0cf8e', 13.5)
+            + button(78, 332, 150, 'Add texture files…', '#1c1c21') + button(246, 332, 162, 'Add texture folder…', '#1c1c21'));
+        }, size: [800, 400] },
+      { title: 'Check the model', where: 'On this website',
+        text: ['At the top right, choose how the model looks: Wireframe, Solid, Material Preview or Rendered.', 'At the right are the sliders of the model. Drag one to move the mouth, for example.', '“Move” and “Reset” are at the left. Ctrl+Z takes a step back.'],
+        tip: 'Drag the picture to turn it, and use the mouse wheel to zoom. What you move here is also moved in the script. “Save picture” saves the view as a PNG.', alt: 'The website: display modes, sliders and the buttons Move and Reset',
+        marks: [[576, 71, 178, 21, 450, 150, 1], [660, 173, 98, 50, 660, 290, 2], [106, 92, 48, 38, 220, 170, 3]],
+        draw: function(){
+          var x = 408, out = viewport(60, 46, 700, 320) + figure(320, 130, 1.65, true);
+          ['Wireframe', 'Solid', 'Material Preview', 'Rendered'].forEach(function(t, i){ var w = [80, 52, 122, 80][i]; out += button(x, 58, w, t, i === 2 ? '#4772b3' : '#303030'); x += w + 1; });
+          out += box(560, 100, 200, 266, '#303030', 6) + text(574, 124, 'Sliders', '#fff', 13, ' font-weight="600"');
+          ['Scream', 'Eyes Bulge', 'Mouth'].forEach(function(t, i){
+            out += box(572, 136 + i * 26, 176, 21, '#545454', 4) + box(572, 136 + i * 26, [110, 40, 1][i], 21, '#4772b3', 4) + text(580, 151 + i * 26, t, '#fff', 12) + text(740, 151 + i * 26, ['0.62', '0.23', '0.00'][i], '#fff', 12, ' text-anchor="end"');
+          });
+          return page(out + button(72, 62, 70, 'Move', '#4772b3') + button(72, 94, 70, 'Reset all', '#303030'));
+        }, size: [800, 400] },
+      { title: 'Convert and save the script', where: 'On this website',
+        text: ['Click “Convert now”.', 'Look at “Is everything in it?”. A red line shows what is missing.', 'Click “Save .py”.'],
+        tip: 'Is the script too large? Switch on “Smaller file” in step 2 of the page. It is much smaller then, and nothing gets lost.', alt: 'The website: buttons Convert now and Save .py',
+        marks: [[142, 106, 78, 22, 300, 78, 1], [180, 218, 124, 18, 390, 176, 2], [681, 169, 54, 21, 560, 105, 3]],
+        draw: function(){
+          var out = card(60, 44, 680, 94, '3 · CONVERT') + box(76, 88, 132, 36, '#f5792a', 9) + text(142, 111, 'Convert now', '#fff', 14, ' text-anchor="middle" font-weight="700"')
+            + text(76, 174, '18 objects · 10 meshes · 2 materials', '#9c9ca6', 13) + button(532, 156, 96, 'Copy code', '#f5792a') + button(636, 156, 90, 'Save .py', '#1c1c21')
+            + card(60, 196, 680, 178, '') + text(76, 223, 'IS EVERYTHING IN IT?', '#f5792a', 12, ' font-weight="700" letter-spacing="1"');
+          [['Objects', '18'], ['Meshes', '10'], ['Textures', '3'], ['Bones', '49'], ['Drivers', '15'], ['Shape keys', '4']].forEach(function(p, i){
+            var x = 76 + i % 3 * 218, y = 246 + (i > 2) * 38;
+            out += box(x, y, 206, 30, '#1c1c21', 8, '#2c2c34') + text(x + 12, y + 20, '✓', '#6fdc8f', 13) + text(x + 30, y + 20, p[0]) + text(x + 194, y + 20, p[1], '#fff', 13, ' text-anchor="end" font-weight="700"');
+          });
+          return page(out);
+        }, size: [800, 400] },
+      { title: 'Open the script in Blender', where: 'In Blender',
+        text: ['Start Blender new, with an empty file. The script removes what is in the open scene.', 'Click the tab “Scripting” at the top. Is it hidden? Turn the mouse wheel over the tabs.', 'Click “Open” above the empty text area and choose the .py file.'],
+        tip: 'Never run the script in a file with work that you have not saved.', alt: 'Blender: tab Scripting and the button Open',
+        marks: [[766, 39, 35, 15, 690, 120, 2], [571, 66, 34, 15, 480, 140, 3]],
+        draw: function(){ return topbar('Scripting', '(Unsaved) - Blender') + scripting() + button(478, 54, 60, 'New', '#545454', 23) + button(540, 54, 62, 'Open', '#545454', 23); }, size: [805, 400] },
+      { title: 'Run it', where: 'In Blender',
+        text: ['Click the play button ▶ next to the name of the script. Or point at the text and press Alt+P.', 'Wait. A large model can take a minute, and Blender does not react during that time.', 'Click the tab “Layout” to see your model. Save it as a new .blend.'],
+        tip: 'Does the model look grey? Press Z in Layout and choose “Material Preview”.', alt: 'Blender: button Run Script and the tab Layout',
+        marks: [[649, 66, 19, 15, 710, 150, 1], [273, 38, 32, 15, 210, 105, 3]],
+        draw: function(){
+          var out = topbar('Scripting', '(Unsaved) - Blender') + scripting() + box(478, 54, 152, 23, '#1d1d1d', 4) + text(488, 70, 'model.py', '#e6e6e6', 12.5) + path('M616 61l8 8M624 61l-8 8', '#bbb', 1.3)
+            + box(637, 54, 25, 23, '#545454', 4) + path('M645 60l9 5.5-9 5.5z', '#fff', 1, '#fff');
+          [['import bpy', '#8fb8ff', 80], ['import math', '#8fb8ff', 88], ['', '', 0], ['# --- Images ---', '#8a8a8a', 0], ['image_0 = _image("Fur", …)', '#ddd', 0], ['# --- Meshes ---', '#8a8a8a', 0], ['mesh_0 = bpy.data.meshes.new("Body")', '#ddd', 0]].forEach(function(l, i){
+            out += text(330, 104 + i * 20, l[0], l[1], 12.5, ' font-family="monospace"');
+          });
+          return out;
+        }, size: [805, 400] }
+    ];
+    function scripting(){
+      // the workspace Scripting: viewport, console, text editor
+      return box(0, 52, 805, 348, '#1d1d1d') + viewport(0, 54, 296, 180) + box(0, 237, 296, 163, '#232323') + text(12, 262, '>>>', '#7fb3ff', 12.5, ' font-family="monospace"')
+        + box(299, 52, 506, 27, '#303030') + text(312, 70, 'View   Text   Templates', '#ddd', 12.5, ' xml:space="preserve"') + box(299, 79, 506, 321, '#232323');
+    }
+  })();
+  function mark(m){
+    // red circle [x, y, half width, half height] and an arrow from [x, y]
+    // to it, with a number
+    var dx = m[4] - m[0], dy = m[5] - m[1], k = 1 / Math.sqrt(dx * dx / (m[2] * m[2]) + dy * dy / (m[3] * m[3])), far = Math.hypot(dx, dy), ux = dx / far, uy = dy / far;
+    var x = m[0] + dx * k + ux * 5, y = m[1] + dy * k + uy * 5;  // tip
+    function at(along, side){ return (x + ux * along - uy * side).toFixed(1) + ' ' + (y + uy * along + ux * side).toFixed(1); }
+    var arrow = '<path d="M' + m[4] + ' ' + m[5] + 'L' + at(12, 0) + '" stroke-width="W"/><path d="M' + at(0, 0) + 'L' + at(19, 10) + 'L' + at(19, -10) + 'z" stroke-width="V"/>';
+    var out = '<ellipse cx="' + m[0] + '" cy="' + m[1] + '" rx="' + m[2] + '" ry="' + m[3] + '" fill="none" stroke="#ff2b2b" stroke-width="3.5"/>'
+      + '<g stroke="#fff" fill="#fff" opacity=".85" stroke-linejoin="round">' + arrow.replace('W', 9).replace('V', 4) + '</g>'
+      + '<g stroke="#ff2b2b" fill="#ff2b2b" stroke-linejoin="round">' + arrow.replace('W', 5).replace('V', 1) + '</g>';
+    if (m[6]) out += '<circle cx="' + m[4] + '" cy="' + m[5] + '" r="14" fill="#ff2b2b" stroke="#fff" stroke-width="2"/><text x="' + m[4] + '" y="' + (m[5] + 5.5) + '" fill="#fff" font-size="16" font-weight="700" text-anchor="middle">' + m[6] + '</text>';
+    return out;
+  }
+  function showStep(i){
+    var s = STEPS[i], text = document.getElementById('tText'), where = document.getElementById('tWhere');
+    tutorialStep = i;
+    document.getElementById('tCount').textContent = 'Tutorial · step ' + (i + 1) + ' of ' + STEPS.length;
+    document.getElementById('tTitle').textContent = s.title;
+    where.textContent = s.where;
+    where.className = 't-where' + (/website/.test(s.where) ? ' web' : '');
+    text.innerHTML = '';
+    s.text.forEach(function(t){ text.appendChild(el('li', t)); });
+    document.getElementById('tPicture').innerHTML = '<svg viewBox="0 0 ' + s.size.join(' ') + '" role="img" aria-label="' + s.alt + '" font-family="system-ui, Segoe UI, Roboto, sans-serif">'
+      + (s.photo ? '<image href="' + s.photo + '" width="' + s.size[0] + '" height="' + s.size[1] + '"/>' : s.draw()) + s.marks.map(mark).join('') + '</svg>';
+    document.getElementById('tTip').textContent = s.tip;
+    document.getElementById('tBack').disabled = !i;
+    document.getElementById('tNext').textContent = i === STEPS.length - 1 ? 'Done' : 'Next';
+    [].forEach.call(document.getElementById('tDots').children, function(d, k){ if (k === i) d.setAttribute('aria-current', 'step'); else d.removeAttribute('aria-current'); });
+    tutorial.scrollTop = 0;
+  }
+  STEPS.forEach(function(s, i){
+    var d = el('button', '');
+    d.type = 'button'; d.title = s.title; d.setAttribute('aria-label', 'Step ' + (i + 1) + ': ' + s.title);
+    d.addEventListener('click', function(){ showStep(i); });
+    document.getElementById('tDots').appendChild(d);
+  });
+  document.getElementById('tutorialBtn').addEventListener('click', function(){ openTutorial(); });
+  document.getElementById('packHelpBtn').addEventListener('click', function(){ openTutorial(0); });
+  document.getElementById('tClose').addEventListener('click', function(){ tutorial.close(); });
+  document.getElementById('tBack').addEventListener('click', function(){ if (tutorialStep) showStep(tutorialStep - 1); });
+  document.getElementById('tNext').addEventListener('click', function(){
+    if (tutorialStep < STEPS.length - 1) showStep(tutorialStep + 1);
+    else { tutorialStep = 0; tutorial.close(); }
+  });
+  tutorial.addEventListener('click', function(e){ if (e.target === tutorial) tutorial.close(); });
+  tutorial.addEventListener('keydown', function(e){
+    if (e.key === 'ArrowRight' && tutorialStep < STEPS.length - 1) showStep(tutorialStep + 1);
+    if (e.key === 'ArrowLeft' && tutorialStep) showStep(tutorialStep - 1);
+  });
+
   // ---- 3D viewer ----
   // Draws with WebGL 2; without it a slower renderer in plain JavaScript
   // makes the same picture on a 2D canvas (also with "?software" in the URL).
@@ -24197,7 +24879,7 @@ INDEX_HTML = r'''<!DOCTYPE html>
       }
       x.font = px + 'px Arial, "Liberation Sans", Helvetica, sans-serif';
       // as wide as in the font of Blender, whatever font the browser has
-      fit = 5.5 * px / (x.measureText('Hallo Blender').width || 6 * px);
+      fit = 5.5 * px / (x.measureText('Hello Blender').width || 6 * px);
       font();
       var limit = t.box[2] / t.size * px, rows = [];
       t.s.split('\n').forEach(function(row){
@@ -25268,8 +25950,28 @@ INDEX_HTML = r'''<!DOCTYPE html>
       return k[0] === 'OBJECT' && k[1] === whose[0] && (whose[1] ? !!bone && bone[1].replace(/\\(.)/g, '$1') === whose[1]
         : /^(location|rotation_euler|scale)$/.test(k[2]));
     }
+    // -- Undo and redo --
+    var past = [], future = [], lastTag = '', lastTime = 0;
+    function remember(before, tag){
+      // the state before a change; one step for a whole pull at a slider
+      var now = Date.now(), same = tag && tag === lastTag && now - lastTime < 1000;
+      lastTag = tag || ''; lastTime = now;
+      if (same) return;
+      past.push(Object.assign({}, before)); future = [];
+      if (past.length > 200) past.shift();
+    }
+    function travel(from, to){
+      if (!from.length || !data) return;
+      to.push(Object.assign({}, changes));
+      pull = drag = null; lastTag = '';
+      changes = from.pop();
+      ask(); onEdit();
+    }
+    function undo(){ if (drag) drop(false); else travel(past, future); }
+    function redo(){ travel(future, past); }
     function resetSelected(){
       if (!sel) return;
+      if (Object.keys(changes).some(function(id){ return isOf(id, sel); })) remember(changes);
       pull = drag = null;
       Object.keys(changes).forEach(function(id){ if (isOf(id, sel)) delete changes[id]; });
       ask();
@@ -25331,7 +26033,10 @@ INDEX_HTML = r'''<!DOCTYPE html>
       // end of a drag
       if (!drag) return;
       if (drag.pull && !keep){ pull = null; changes = drag.start; ask(); }
-      else if (drag.pull && pull === drag.pull){ pull.done = true; if (!asking) pull = null; }
+      else if (drag.pull){
+        remember(drag.start);
+        if (pull === drag.pull){ pull.done = true; if (!asking) pull = null; }
+      }
       drag = null;
       onEdit(); draw();
     }
@@ -25773,7 +26478,7 @@ INDEX_HTML = r'''<!DOCTYPE html>
         geoms.forEach(function(g, i){ g.number = i; });
         scene.items.concat(scene.marks || []).forEach(function(item, i){ item.number = i; });
         rigs = (scene.rigs || []).map(function(r){ var m = decode(r.m, Float32Array); return { n: r.n, bones: r.bones, saved: m, now: m }; });
-        state = null; changes = {}; again = false; stale = true;
+        state = null; changes = {}; past = []; future = []; again = false; stale = true;
         sel = grip = pull = drag = hover = null;
         images = scene.images.map(function(d){ return { source: null, texture: null, info: d }; });
         images.forEach(loadImage);
@@ -25794,11 +26499,31 @@ INDEX_HTML = r'''<!DOCTYPE html>
       },
       setSlider: function(ids, value){
         // value null: as saved
+        remember(changes, ids.join());
         pull = drag = null;
         ids.forEach(function(id){ if (value === null) delete changes[id]; else changes[id] = value; });
         ask();
       },
-      resetSliders: function(){ pull = drag = null; changes = {}; ask(); },
+      resetSliders: function(){
+        if (Object.keys(changes).length) remember(changes);
+        pull = drag = null; changes = {}; ask();
+      },
+      undo: undo, redo: redo,
+      steps: function(){ return [past.length, future.length]; },
+      picture: function(){
+        // what the viewer shows, without handles and marks: a canvas
+        if (!data || !view) return null;
+        var W = size()[0], H = size()[1], k = gl ? Math.max(1, Math.min(4, 1920 / W)) : 1, before = [covered, sel, hover];
+        var out = document.createElement('canvas'), x = out.getContext('2d');
+        covered = 0; sel = hover = null;
+        canvas.width = out.width = Math.round(W * k); canvas.height = out.height = Math.round(H * k);
+        x.fillStyle = canvas.style.background; x.fillRect(0, 0, out.width, out.height);
+        if (gl) draw3d(W, H, k); else draw2d(W, H);
+        x.drawImage(canvas, 0, 0);
+        covered = before[0]; sel = before[1]; hover = before[2];
+        draw();
+        return out;
+      },
       resetSelected: resetSelected,
       select: select,
       onState: function(fn){ onState = fn; },
@@ -25899,8 +26624,8 @@ INDEX_HTML = r'''<!DOCTYPE html>
   function loadSettings(){
     try {
       var s = JSON.parse(localStorage.getItem('btc-settings') || '{}');
-      ['mode','preset'].forEach(function(id){ var el = document.getElementById(id); if (el && s[id]) el.value = s[id]; });
-      ['optGeometry','optReduce','optSaveBlend','optWeld','optAnimation','optNodes','optTexts','optUVs','optImages','optComments','optMaxOut'].forEach(function(id){ var el = document.getElementById(id); if (el && typeof s[id] === 'boolean') el.checked = s[id]; });
+      ['mode','preset'].forEach(function(id){ var el = document.getElementById(id); if (el && s[id]) el.value = s[id]; if (el && el.selectedIndex < 0) el.selectedIndex = 0; });
+      ['optGeometry','optReduce','optSaveBlend','optWeld','optAnimation','optNodes','optTexts','optUVs','optImages','optSmall','optComments','optMaxOut'].forEach(function(id){ var el = document.getElementById(id); if (el && typeof s[id] === 'boolean') el.checked = s[id]; });
       var tv = document.getElementById('optTarget'); if (tv && s.optTarget) tv.value = s.optTarget;
     } catch (e) {}
   }
@@ -25908,13 +26633,13 @@ INDEX_HTML = r'''<!DOCTYPE html>
     try {
       var s = {};
       ['mode','preset'].forEach(function(id){ s[id] = document.getElementById(id).value; });
-      ['optGeometry','optReduce','optSaveBlend','optWeld','optAnimation','optNodes','optTexts','optUVs','optImages','optComments','optMaxOut'].forEach(function(id){ s[id] = document.getElementById(id).checked; });
+      ['optGeometry','optReduce','optSaveBlend','optWeld','optAnimation','optNodes','optTexts','optUVs','optImages','optSmall','optComments','optMaxOut'].forEach(function(id){ s[id] = document.getElementById(id).checked; });
       s.optTarget = document.getElementById('optTarget').value;
       localStorage.setItem('btc-settings', JSON.stringify(s));
     } catch (e) {}
   }
   loadSettings();
-  ['mode','preset','optGeometry','optReduce','optSaveBlend','optWeld','optAnimation','optNodes','optTexts','optUVs','optImages','optComments','optMaxOut','optTarget'].forEach(function(id){
+  ['mode','preset','optGeometry','optReduce','optSaveBlend','optWeld','optAnimation','optNodes','optTexts','optUVs','optImages','optSmall','optComments','optMaxOut','optTarget'].forEach(function(id){
     var el = document.getElementById(id);
     if (el) el.addEventListener('change', saveSettings);
   });
@@ -26209,7 +26934,7 @@ def _run_benchmark():
         if _c1:
             _L.append("  output: %d chars" % len(_c1[0]))
         _c2 = _timed("Export demo - Compact", lambda: export_blend_to_code(
-            _demo, filename="demo.blend", options={"kompakt": True, "max_output_mb": 0}))
+            _demo, filename="demo.blend", options={"compact": True, "max_output_mb": 0}))
         if _c2:
             _L.append("  output: %d chars" % len(_c2[0]))
     else:
@@ -26305,7 +27030,8 @@ def _convert_worker(job_id, data, filename, options):
                     error=f"Unexpected error while reading the file: {e}")
 
 
-_SINGLE_MODES = {"alles": 100000000, "mittel": 25000, "kompakt": 6000, "rekonstruktiv": 100000000}
+_SINGLE_MODES = {"everything": 100000000, "chat": 25000, "compact": 6000,
+                 "reconstruct": 100000000}
 
 
 _TEXTURES = {}  # texture files next to a .blend: id -> (name, content)
@@ -26589,17 +27315,18 @@ class _SingleHandler(_BaseHTTPRequestHandler):
             v = qs.get(name, [default])
             return v[0] if v else default
 
-        mode = q("mode", "alles")
+        mode = q("mode", "everything")
         if mode not in _SINGLE_MODES:
-            mode = "alles"
+            mode = "everything"
         options = {
             "max_verts": _SINGLE_MODES[mode],
             "preview": path == "/api/convert",
             "keep_preview": True,
             "textures": _textures(q("textures", "").split(",")),
             "edits": _EDITS.get(q("edits", "")),
-            "rekonstruktiv": mode == "rekonstruktiv",
-            "kompakt": mode == "kompakt",
+            "reconstruct": mode == "reconstruct",
+            "compact": mode == "compact",
+            "small": q("small", "0") == "1",
             "comments": q("comments", "0") == "1",
             "embed_geometry": q("geometry", "1") == "1",
             "include_texts": q("texts", "1") == "1",

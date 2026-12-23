@@ -81,7 +81,7 @@ def test_workers_give_the_same_code(big, monkeypatch, tmp_path):
         assert not list(tmp_path.iterdir())  # no temporary files left
 
 
-@pytest.mark.parametrize("mode", [{"kompakt": True}, {"rekonstruktiv": True},
+@pytest.mark.parametrize("mode", [{"compact": True}, {"reconstruct": True},
                                   {"weld": True}, {}])
 def test_modes(big, mode):
     code, _stats = convert(big, **mode)
@@ -173,7 +173,7 @@ def test_names_cannot_add_code(tmp_path):
     obj.keyframe_insert("location", frame=1)
     path = tmp_path / "evil.blend"
     bpy.ops.wm.save_as_mainfile(filepath=str(path))
-    for mode in ({}, {"kompakt": True}, {"rekonstruktiv": True}):
+    for mode in ({}, {"compact": True}, {"reconstruct": True}):
         code, _stats = b2c.export_blend_to_code(
             path.read_bytes(), "a\nraise SystemExit(1)\n.blend",
             {**mode, "comments": True})
@@ -366,7 +366,7 @@ def test_reconstructed_primitives(tmp_path, name):
     before = [faces_of(k) for k in kinds]
     path = tmp_path / "prims.blend"
     bpy.ops.wm.save_as_mainfile(filepath=str(path))
-    code, _stats = convert(path, rekonstruktiv=True)
+    code, _stats = convert(path, reconstruct=True)
     assert code.count(f"bpy.ops.mesh.{operator}(") >= 1
     exec(compile(code, "generated.py", "exec"), {"__name__": "__main__"})
     assert [faces_of(k) for k in kinds] == before
