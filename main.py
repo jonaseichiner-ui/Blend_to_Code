@@ -1008,8 +1008,9 @@ import json
 import threading
 import unicodedata
 import warnings
+from array import array
 
-__version__ = "1.7.0"
+__version__ = "1.8.0"
 
 warnings.filterwarnings("ignore")
 
@@ -1038,6 +1039,24 @@ def safe_get(obj, attr, default=None):
         return getattr(obj, attr)
     except Exception:
         return default
+
+
+# Data-block types as drivers and actions name them, by their short code
+ID_TYPES = {
+    "AC": "ACTION", "AR": "ARMATURE", "BR": "BRUSH", "CF": "CACHEFILE",
+    "CA": "CAMERA", "GR": "COLLECTION", "CU": "CURVE", "CV": "CURVES",
+    "VF": "FONT", "GD": "GREASEPENCIL", "GP": "GREASEPENCIL_V3",
+    "IM": "IMAGE", "KE": "KEY", "LT": "LATTICE", "LA": "LIGHT",
+    "LP": "LIGHT_PROBE", "LS": "LINESTYLE", "MS": "MASK", "MA": "MATERIAL",
+    "ME": "MESH", "MB": "META", "MC": "MOVIECLIP", "NT": "NODETREE",
+    "OB": "OBJECT", "PA": "PARTICLE", "PT": "POINTCLOUD", "SC": "SCENE",
+    "SO": "SOUND", "SK": "SPEAKER", "TX": "TEXT", "TE": "TEXTURE",
+    "VO": "VOLUME", "WO": "WORLD"}
+
+
+def _id_type(code, default="OBJECT"):
+    code = int_val(code)
+    return ID_TYPES.get(chr(code & 255) + chr(code >> 8 & 255), default)
 
 
 def has_fake_user(block):
@@ -1179,6 +1198,127 @@ def _mesh_geom_key(info):
         h.update(struct.pack("<%di" % len(p), *[int(i) for i in p]))
         h.update(b";")
     return h.digest()
+
+
+def _default_uvs(operator, verts, polys, uvs):
+    """Are these the UVs that the operator creates by itself?"""
+    top = max(v[2] for v in verts)
+    size = max(max(abs(v[0]), abs(v[1])) for v in verts) or 1.0
+    radius = {}  # per height
+    for x, y, z in verts:
+        radius[round(z, 4)] = max(radius.get(round(z, 4), 0),
+                                  math.hypot(x, y))
+    wide = max(radius.values()) or 1.0
+    turns = {round(math.atan2(y, x) / (2 * math.pi) % 1, 4) % 1 for x, y, _z in verts
+             if math.hypot(x, y) > 1e-4 * wide}
+    count = max(1, len(turns))  # the seam lies on a whole segment
+    pointed = operator == "primitive_cone_add" and min(radius.values()) < 1e-4
+    minor = (max(math.hypot(x, y) for x, y, _z in verts)
+             - min(math.hypot(x, y) for x, y, _z in verts)) / 2
+    corner = 0
+    for face in polys:
+        points = [verts[i] for i in face]
+        given = uvs[corner:corner + len(face)]
+        corner += len(face)
+        low, high = min(p[2] for p in points), max(p[2] for p in points)
+        level = high - low < 1e-5 * max(1.0, wide)
+        if max(u for u, _v in given) - min(u for u, _v in given) > 0.5 \
+                and operator in ("primitive_uv_sphere_add",
+                                 "primitive_torus_add"):
+            return False
+        for (x, y, z), (u, v) in zip(points, given):
+            r = math.hypot(x, y)
+            turn = math.atan2(y, x) / (2 * math.pi)
+            if operator == "primitive_plane_add":
+                want = 0.5 + x / size / 2, 0.5 + y / size / 2
+            elif operator == "primitive_circle_add":
+                want = 0.5 + x / wide / 2, 0.5 + y / wide / 2
+            elif operator == "primitive_cube_add":
+                side = 0.125 if z > 0 else -0.125
+                if level:
+                    left = x < 0
+                    want = (0.5 + (3 if left else 1) * side,
+                            0.75 if y < 0 else 0.5)
+                elif max(p[1] for p in points) == min(p[1] for p in points):
+                    want = 0.5 + side, ((0.25 if x < 0 else 0.5) if y > 0
+                                        else (1.0 if x < 0 else 0.75))
+                else:
+                    want = 0.5 + side, ((0.0 if y < 0 else 0.25) if x < 0
+                                        else (0.75 if y < 0 else 0.5))
+            elif operator in ("primitive_cylinder_add", "primitive_cone_add"):
+                if level or pointed:
+                    ring = wide if pointed else radius[round(z, 4)] or wide
+                    want = ((0.25 if not level or z == top else 0.75)
+                            + 0.24 * x / ring, 0.25 + 0.24 * y / ring)
+                else:
+                    want = turn + 0.75, 0.5 if z == low else 1.0
+                    if abs(u - want[0]) > 0.5:
+                        want = want[0] + round(u - want[0]), want[1]
+            elif operator == "primitive_uv_sphere_add":
+                want = turn + count * 3 // 4 / count - 0.25, \
+                    1 - math.acos(max(-1, min(1, z / top))) / math.pi
+                if r < 1e-4 * wide:
+                    others = [c[0] for c, p in zip(given, points)
+                              if math.hypot(p[0], p[1]) >= 1e-4 * wide]
+                    want = sum(others) / len(others), want[1]
+            elif operator == "primitive_torus_add":
+                want = turn + (count + 1) // 2 / count, 0.5 + math.atan2(
+                    z, r - (wide - minor)) / (2 * math.pi)
+            else:
+                return False
+            if operator in ("primitive_uv_sphere_add", "primitive_torus_add"):
+                want = want[0] + round(u - want[0]), want[1]
+                if operator == "primitive_torus_add":
+                    want = want[0], want[1] + round(v - want[1])
+            if abs(u - want[0]) > 2e-3 or abs(v - want[1]) > 2e-3:
+                return False
+    return True
+
+
+class _Pairs:
+    """List of (u, v) in little memory: a big mesh has millions of them."""
+    __slots__ = ("values",)
+
+    def __init__(self, values):
+        self.values = values
+
+    def __len__(self):
+        return len(self.values) // 2
+
+    def __iter__(self):
+        numbers = iter(self.values)
+        return zip(numbers, numbers)
+
+    def __getitem__(self, key):
+        if isinstance(key, slice):
+            start, stop, step = key.indices(len(self))
+            if step == 1:
+                part = iter(self.values[start * 2:max(start, stop) * 2])
+                return list(zip(part, part))
+            return [self[i] for i in range(start, stop, step)]
+        if key < 0:
+            key += len(self)
+        if not 0 <= key < len(self):
+            raise IndexError(key)
+        return self.values[key * 2], self.values[key * 2 + 1]
+
+
+class _NoGC:
+    """Millions of small objects without cycles: looking for garbage among
+    them again and again would take longer than the work itself."""
+    active, lock = 0, threading.Lock()
+
+    def __enter__(self):
+        with self.lock:
+            if not _NoGC.active and gc.isenabled():
+                gc.disable()
+            _NoGC.active += 1
+
+    def __exit__(self, *_error):
+        with self.lock:
+            _NoGC.active -= 1
+            if not _NoGC.active:
+                gc.enable()
 
 
 def _edge_collapse_decimate(verts, polys, mat_idx, sharp, uv_layers, target,
@@ -1955,7 +2095,11 @@ class _PzFwdBits:
 
 
 class _PzRevBits:
-    """Rueckwaerts-Bitreader (wie FSE/Huffman-Streams in zstd)."""
+    """Bit reader that runs backwards (as in the FSE and Huffman streams).
+
+    Values are written forwards with the lowest bit first, so n bits read
+    backwards from "pos" are the little-endian number in [pos - n, pos).
+    Bits before the start of the stream are zero."""
     __slots__ = ("d", "pos")
 
     def __init__(self, data):
@@ -1966,28 +2110,15 @@ class _PzRevBits:
         self.pos = (len(data) - 1) * 8 + hb  # next bit to read: pos-1
 
     def read(self, n):
-        # Backwards: the first bit read is the MSB of the value (values are
-        # written forwards LSB first, reading backwards reverses them)
-        p = self.pos
-        v = 0
-        d = self.d
-        for _ in range(n):
-            p -= 1
-            bit = ((d[p >> 3] >> (p & 7)) & 1) if p >= 0 else 0
-            v = (v << 1) | bit
-        self.pos = p
-        return v
-
-    def peek_huff(self, n):
-        # Peek n bits; the first bit read = MSB (Huffman prefix codes)
-        p = self.pos
-        v = 0
-        d = self.d
-        for _ in range(n):
-            p -= 1
-            bit = ((d[p >> 3] >> (p & 7)) & 1) if p >= 0 else 0
-            v = (v << 1) | bit
-        return v
+        if n == 0:
+            return 0
+        lo = self.pos = self.pos - n
+        if lo >= 0:
+            b = lo >> 3
+            return (int.from_bytes(self.d[b:b + 8], "little") >> (lo & 7)) & ((1 << n) - 1)
+        if lo + n <= 0:
+            return 0
+        return (int.from_bytes(self.d[:8], "little") & ((1 << (lo + n)) - 1)) << -lo
 
     @property
     def overflow(self):
@@ -2153,9 +2284,12 @@ def _pz_huff_read_weights(data):
 
 
 def _pz_huff_build(weights, max_bits):
-    """Lookup-Tabelle: Praefix -> (Symbol, Bitlaenge)."""
+    """Lookup tables: prefix -> symbol, prefix -> number of bits."""
+    if max_bits > 11:
+        raise _PzError("Huffman code too long")
     order = sorted((w, sym) for sym, w in enumerate(weights) if w > 0)
-    table = [None] * (1 << max_bits)
+    syms = bytearray(1 << max_bits)
+    lens = bytearray(1 << max_bits)
     code = 0
     prev_len = None
     for w, sym in order:
@@ -2166,22 +2300,52 @@ def _pz_huff_build(weights, max_bits):
                 code >>= (prev_len - length)
         prev_len = length
         base = code << (max_bits - length)
-        entry = (sym, length)
-        for k in range(base, base + (1 << (max_bits - length))):
-            table[k] = entry
-    return table
+        count = 1 << (max_bits - length)
+        if base + count > len(syms):
+            raise _PzError("inconsistent Huffman weights")
+        syms[base:base + count] = bytes((sym,)) * count
+        lens[base:base + count] = bytes((length,)) * count
+    if 0 in lens:
+        raise _PzError("inconsistent Huffman weights")
+    return syms, lens
 
 
 def _pz_huff_decode_stream(data, table, max_bits, n_symbols):
     rev = _PzRevBits(data)
-    out = bytearray()
-    for _ in range(n_symbols):
-        entry = table[rev.peek_huff(max_bits)]
-        if entry is None:
-            raise _PzError("invalid Huffman code")
-        sym, length = entry
-        rev.read(length)
-        out.append(sym)
+    pos = rev.pos
+    out = bytearray(n_symbols)
+    syms, lens = table
+    mask = (1 << max_bits) - 1
+    word = struct.Struct("<Q").unpack_from
+    i = 0
+    # Four symbols from one 64-bit word: at most 4 * 11 bits plus 7 bits of
+    # alignment, as long as 64 bits are left in front of the position.
+    end = n_symbols - 3
+    while i < end and pos >= 64:
+        lo = pos - 56
+        bits = word(data, lo >> 3)[0] >> (lo & 7)
+        left = 56 - max_bits
+        k = (bits >> left) & mask
+        out[i] = syms[k]
+        left -= lens[k]
+        k = (bits >> left) & mask
+        out[i + 1] = syms[k]
+        left -= lens[k]
+        k = (bits >> left) & mask
+        out[i + 2] = syms[k]
+        left -= lens[k]
+        k = (bits >> left) & mask
+        out[i + 3] = syms[k]
+        pos = lo + left - lens[k] + max_bits
+        i += 4
+    rev.pos = pos
+    while i < n_symbols:
+        k = rev.read(max_bits)
+        out[i] = syms[k]
+        rev.pos += max_bits - lens[k]
+        i += 1
+    if rev.pos < 0:
+        raise _PzError("the Huffman stream ends early")
     return bytes(out)
 
 
@@ -2679,14 +2843,20 @@ def _decompress_blend_uncached(data):
 OBJ_TYPE_MAP = {
     0: "EMPTY", 1: "MESH", 2: "CURVE", 3: "SURFACE", 4: "FONT", 5: "META",
     10: "LIGHT", 11: "CAMERA", 12: "SPEAKER", 22: "LATTICE", 25: "ARMATURE",
-    28: "POINTCLOUD", 29: "VOLUME",
+    13: "LIGHT_PROBE", 27: "CURVES", 28: "POINTCLOUD", 29: "VOLUME",
 }
+FMODIFIER_TYPE_MAP = {1: "GENERATOR", 2: "FNGENERATOR", 3: "ENVELOPE",
+                      4: "CYCLES", 5: "NOISE", 8: "LIMITS", 9: "STEPPED"}
+PROBE_TYPE_MAP = {0: "SPHERE", 1: "PLANE", 2: "VOLUME"}
+TEXTURE_TYPE_MAP = {0: "NONE", 1: "CLOUDS", 2: "WOOD", 3: "MARBLE", 4: "MAGIC",
+                    5: "BLEND", 6: "STUCCI", 7: "NOISE", 8: "IMAGE",
+                    11: "MUSGRAVE", 12: "VORONOI", 13: "DISTORTED_NOISE"}
 DATA_CLASS_TO_BPY = {
     "Mesh": "MESH", "Curve": "CURVE", "bArmature": "ARMATURE",
     "Armature": "ARMATURE", "Lattice": "LATTICE", "MetaBall": "META",
     "PointCloud": "POINTCLOUD", "Volume": "VOLUME", "Speaker": "SPEAKER",
     "Lamp": "LIGHT", "Camera": "CAMERA", "bGPdata": "GPENCIL",
-    "GreasePencil": "GPENCIL",
+    "GreasePencil": "GPENCIL", "LightProbe": "LIGHT_PROBE", "Curves": "CURVES",
 }
 LAMP_TYPE_MAP = {0: "POINT", 1: "SUN", 2: "SPOT", 4: "AREA"}
 CAMERA_TYPE_MAP = {0: "PERSP", 1: "ORTHO", 2: "PANO"}
@@ -2785,6 +2955,7 @@ DNA_CLASS_TYPES = {
     'BooleanModifierData': 'MOD/BOOLEAN',
     'BuildModifierData': 'MOD/BUILD',
     'CastModifierData': 'MOD/CAST',
+    'ClothModifierData': 'MOD/CLOTH',
     'CorrectiveSmoothModifierData': 'MOD/CORRECTIVE_SMOOTH',
     'CurveModifierData': 'MOD/CURVE',
     'DataTransferModifierData': 'MOD/DATA_TRANSFER',
@@ -2792,6 +2963,31 @@ DNA_CLASS_TYPES = {
     'DisplaceModifierData': 'MOD/DISPLACE',
     'EdgeSplitModifierData': 'MOD/EDGE_SPLIT',
     'ExplodeModifierData': 'MOD/EXPLODE',
+    'GreasePencilArmatureModifierData': 'MOD/GREASE_PENCIL_ARMATURE',
+    'GreasePencilArrayModifierData': 'MOD/GREASE_PENCIL_ARRAY',
+    'GreasePencilBuildModifierData': 'MOD/GREASE_PENCIL_BUILD',
+    'GreasePencilColorModifierData': 'MOD/GREASE_PENCIL_COLOR',
+    'GreasePencilDashModifierData': 'MOD/GREASE_PENCIL_DASH',
+    'GreasePencilEnvelopeModifierData': 'MOD/GREASE_PENCIL_ENVELOPE',
+    'GreasePencilHookModifierData': 'MOD/GREASE_PENCIL_HOOK',
+    'GreasePencilLatticeModifierData': 'MOD/GREASE_PENCIL_LATTICE',
+    'GreasePencilLengthModifierData': 'MOD/GREASE_PENCIL_LENGTH',
+    'GreasePencilMirrorModifierData': 'MOD/GREASE_PENCIL_MIRROR',
+    'GreasePencilMultiModifierData': 'MOD/GREASE_PENCIL_MULTIPLY',
+    'GreasePencilNoiseModifierData': 'MOD/GREASE_PENCIL_NOISE',
+    'GreasePencilOffsetModifierData': 'MOD/GREASE_PENCIL_OFFSET',
+    'GreasePencilOpacityModifierData': 'MOD/GREASE_PENCIL_OPACITY',
+    'GreasePencilOutlineModifierData': 'MOD/GREASE_PENCIL_OUTLINE',
+    'GreasePencilShrinkwrapModifierData': 'MOD/GREASE_PENCIL_SHRINKWRAP',
+    'GreasePencilSimplifyModifierData': 'MOD/GREASE_PENCIL_SIMPLIFY',
+    'GreasePencilSmoothModifierData': 'MOD/GREASE_PENCIL_SMOOTH',
+    'GreasePencilSubdivModifierData': 'MOD/GREASE_PENCIL_SUBDIV',
+    'GreasePencilTextureModifierData': 'MOD/GREASE_PENCIL_TEXTURE',
+    'GreasePencilThickModifierData': 'MOD/GREASE_PENCIL_THICKNESS',
+    'GreasePencilTimeModifierData': 'MOD/GREASE_PENCIL_TIME',
+    'GreasePencilTintModifierData': 'MOD/GREASE_PENCIL_TINT',
+    'GreasePencilWeightAngleModifierData': 'MOD/GREASE_PENCIL_VERTEX_WEIGHT_ANGLE',
+    'GreasePencilWeightProximityModifierData': 'MOD/GREASE_PENCIL_VERTEX_WEIGHT_PROXIMITY',
     'HookModifierData': 'MOD/HOOK',
     'LaplacianDeformModifierData': 'MOD/LAPLACIANDEFORM',
     'LaplacianSmoothModifierData': 'MOD/LAPLACIANSMOOTH',
@@ -2800,6 +2996,7 @@ DNA_CLASS_TYPES = {
     'MeshCacheModifierData': 'MOD/MESH_CACHE',
     'MeshDeformModifierData': 'MOD/MESH_DEFORM',
     'MeshSeqCacheModifierData': 'MOD/MESH_SEQUENCE_CACHE',
+    'MeshToVolumeModifierData': 'MOD/MESH_TO_VOLUME',
     'MirrorModifierData': 'MOD/MIRROR',
     'MultiresModifierData': 'MOD/MULTIRES',
     'NormalEditModifierData': 'MOD/NORMAL_EDIT',
@@ -2817,6 +3014,7 @@ DNA_CLASS_TYPES = {
     'TriangulateModifierData': 'MOD/TRIANGULATE',
     'UVProjectModifierData': 'MOD/UV_PROJECT',
     'UVWarpModifierData': 'MOD/UV_WARP',
+    'VolumeDisplaceModifierData': 'MOD/VOLUME_DISPLACE',
     'VolumeToMeshModifierData': 'MOD/VOLUME_TO_MESH',
     'WarpModifierData': 'MOD/WARP',
     'WaveModifierData': 'MOD/WAVE',
@@ -2857,9 +3055,46 @@ DNA_CLASS_TYPES = {
     'bTransformConstraint': 'CON/TRANSFORM',
 }
 KNOWN_NODE_TYPES = set("""
-FunctionNodeAlignEulerToVector FunctionNodeAlignRotationToVector
-FunctionNodeAxesToRotation FunctionNodeAxisAngleToRotation FunctionNodeBitMath
-FunctionNodeBooleanMath FunctionNodeCombineColor FunctionNodeCombineMatrix
+CompositorNodeAlphaOver CompositorNodeAntiAliasing CompositorNodeBilateralblur
+CompositorNodeBlur CompositorNodeBokehBlur CompositorNodeBokehImage
+CompositorNodeBoxMask CompositorNodeBrightContrast CompositorNodeChannelMatte
+CompositorNodeChromaMatte CompositorNodeColorBalance
+CompositorNodeColorCorrection CompositorNodeColorMatte
+CompositorNodeColorSpill CompositorNodeCombHSVA CompositorNodeCombRGBA
+CompositorNodeCombYCCA CompositorNodeCombYUVA CompositorNodeCombineColor
+CompositorNodeCombineXYZ CompositorNodeComposite
+CompositorNodeConvertColorSpace CompositorNodeConvertToDisplay
+CompositorNodeConvolve CompositorNodeCornerPin CompositorNodeCrop
+CompositorNodeCryptomatte CompositorNodeCryptomatteV2 CompositorNodeCurveRGB
+CompositorNodeCurveVec CompositorNodeDBlur CompositorNodeDefocus
+CompositorNodeDenoise CompositorNodeDespeckle CompositorNodeDiffMatte
+CompositorNodeDilateErode CompositorNodeDisplace CompositorNodeDistanceMatte
+CompositorNodeDoubleEdgeMask CompositorNodeEllipseMask CompositorNodeExposure
+CompositorNodeFilter CompositorNodeFlip CompositorNodeGamma
+CompositorNodeGlare CompositorNodeGroup CompositorNodeHueCorrect
+CompositorNodeHueSat CompositorNodeIDMask CompositorNodeImage
+CompositorNodeImageCoordinates CompositorNodeImageInfo CompositorNodeInpaint
+CompositorNodeInvert CompositorNodeKeying CompositorNodeKeyingScreen
+CompositorNodeKuwahara CompositorNodeLensdist CompositorNodeLevels
+CompositorNodeLumaMatte CompositorNodeMapRange CompositorNodeMapUV
+CompositorNodeMapValue CompositorNodeMask CompositorNodeMath
+CompositorNodeMixRGB CompositorNodeMovieClip CompositorNodeMovieDistortion
+CompositorNodeNormal CompositorNodeNormalize CompositorNodeOutputFile
+CompositorNodePixelate CompositorNodePlaneTrackDeform CompositorNodePosterize
+CompositorNodePremulKey CompositorNodeRGB CompositorNodeRGBToBW
+CompositorNodeRLayers CompositorNodeRelativeToPixel CompositorNodeRotate
+CompositorNodeScale CompositorNodeSceneTime CompositorNodeSepHSVA
+CompositorNodeSepRGBA CompositorNodeSepYCCA CompositorNodeSepYUVA
+CompositorNodeSeparateColor CompositorNodeSeparateXYZ CompositorNodeSetAlpha
+CompositorNodeSplit CompositorNodeStabilize CompositorNodeSunBeams
+CompositorNodeSwitch CompositorNodeSwitchView CompositorNodeTexture
+CompositorNodeTime CompositorNodeTonemap CompositorNodeTrackPos
+CompositorNodeTransform CompositorNodeTranslate CompositorNodeValToRGB
+CompositorNodeValue CompositorNodeVecBlur CompositorNodeViewer
+CompositorNodeZcombine FunctionNodeAlignEulerToVector
+FunctionNodeAlignRotationToVector FunctionNodeAxesToRotation
+FunctionNodeAxisAngleToRotation FunctionNodeBitMath FunctionNodeBooleanMath
+FunctionNodeCombineColor FunctionNodeCombineMatrix
 FunctionNodeCombineTransform FunctionNodeCompare FunctionNodeEulerToRotation
 FunctionNodeFindInString FunctionNodeFloatToInt FunctionNodeFormatString
 FunctionNodeHashValue FunctionNodeInputBool FunctionNodeInputColor
@@ -3009,7 +3244,255 @@ ShaderNodeVectorTransform ShaderNodeVertexColor ShaderNodeVolumeAbsorption
 ShaderNodeVolumeCoefficients ShaderNodeVolumeInfo ShaderNodeVolumePrincipled
 ShaderNodeVolumeScatter ShaderNodeWavelength ShaderNodeWireframe
 """.split())
+# Menu inputs of nodes: {node: {input: {stored: entry}}}
+MENU_INPUTS = {
+    'CompositorNodeAlphaOver': {
+        'Type': {0: 'Over', 1: 'Disjoint Over', 2: 'Conjoint Over'},
+    },
+    'CompositorNodeBlur': {
+        'Type': {0: 'Flat', 1: 'Tent', 2: 'Quadratic', 3: 'Cubic', 5: 'Gaussian', 7: 'Fast Gaussian', 4: 'Catrom', 6: 'Mitch'},
+    },
+    'CompositorNodeBoxMask': {
+        'Operation': {0: 'Add', 1: 'Subtract', 2: 'Multiply', 3: 'Not'},
+    },
+    'CompositorNodeChannelMatte': {
+        'Color Space': {0: 'RGB', 1: 'HSV', 2: 'YUV', 3: 'YCbCr'},
+        'RGB Key Channel': {0: 'R', 1: 'G', 2: 'B'},
+        'HSV Key Channel': {0: 'H', 1: 'S', 2: 'V'},
+        'YUV Key Channel': {0: 'Y', 1: 'U', 2: 'V'},
+        'YCbCr Key Channel': {0: 'Y', 1: 'Cb', 2: 'Cr'},
+        'Limit Method': {0: 'Single', 1: 'Max'},
+        'RGB Limit Channel': {0: 'R', 1: 'G', 2: 'B'},
+        'HSV Limit Channel': {0: 'H', 1: 'S', 2: 'V'},
+        'YUV Limit Channel': {0: 'Y', 1: 'U', 2: 'V'},
+        'YCbCr Limit Channel': {0: 'Y', 1: 'Cb', 2: 'Cr'},
+    },
+    'CompositorNodeColorBalance': {
+        'Type': {0: 'Lift/Gamma/Gain', 1: 'Offset/Power/Slope (ASC-CDL)', 2: 'White Point'},
+    },
+    'CompositorNodeColorSpill': {
+        'Spill Channel': {0: 'R', 1: 'G', 2: 'B'},
+        'Limit Method': {0: 'Single', 1: 'Average'},
+        'Limit Channel': {0: 'R', 1: 'G', 2: 'B'},
+    },
+    'CompositorNodeConvolve': {
+        'Kernel Data Type': {0: 'Float', 1: 'Color'},
+    },
+    'CompositorNodeCornerPin': {
+        'Interpolation': {0: 'Nearest', 1: 'Bilinear', 2: 'Bicubic', 3: 'Anisotropic'},
+        'Extension X': {0: 'Clip', 1: 'Extend', 2: 'Repeat'},
+        'Extension Y': {0: 'Clip', 1: 'Extend', 2: 'Repeat'},
+    },
+    'CompositorNodeDenoise': {
+        'Prefilter': {1: 'None', 0: 'Fast', 2: 'Accurate'},
+        'Quality': {0: 'Follow Scene', 1: 'High', 2: 'Balanced', 3: 'Fast'},
+    },
+    'CompositorNodeDilateErode': {
+        'Type': {0: 'Steps', 1: 'Threshold', 2: 'Distance', 3: 'Feather'},
+        'Falloff': {0: 'Smooth', 1: 'Sphere', 2: 'Root', 7: 'Inverse Square', 3: 'Sharp', 4: 'Linear'},
+    },
+    'CompositorNodeDisplace': {
+        'Interpolation': {0: 'Nearest', 1: 'Bilinear', 2: 'Bicubic', 3: 'Anisotropic'},
+        'Extension X': {0: 'Clip', 1: 'Extend', 2: 'Repeat'},
+        'Extension Y': {0: 'Clip', 1: 'Extend', 2: 'Repeat'},
+    },
+    'CompositorNodeDistanceMatte': {
+        'Color Space': {0: 'RGB', 1: 'YCC'},
+    },
+    'CompositorNodeEllipseMask': {
+        'Operation': {0: 'Add', 1: 'Subtract', 2: 'Multiply', 3: 'Not'},
+    },
+    'CompositorNodeFilter': {
+        'Type': {0: 'Soften', 1: 'Box Sharpen', 7: 'Diamond Sharpen', 2: 'Laplace', 3: 'Sobel', 4: 'Prewitt', 5: 'Kirsch', 6: 'Shadow'},
+    },
+    'CompositorNodeGlare': {
+        'Type': {4: 'Bloom', 3: 'Ghosts', 2: 'Streaks', 1: 'Fog Glow', 0: 'Simple Star', 5: 'Sun Beams', 6: 'Kernel'},
+        'Quality': {0: 'High', 1: 'Medium', 2: 'Low'},
+        'Kernel Data Type': {0: 'Float', 1: 'Color'},
+    },
+    'CompositorNodeKeying': {
+        'Feather Falloff': {0: 'Smooth', 1: 'Sphere', 2: 'Root', 7: 'Inverse Square', 3: 'Sharp', 4: 'Linear'},
+    },
+    'CompositorNodeKuwahara': {
+        'Type': {0: 'Classic', 1: 'Anisotropic'},
+    },
+    'CompositorNodeLensdist': {
+        'Type': {0: 'Radial', 1: 'Horizontal'},
+    },
+    'CompositorNodeLevels': {
+        'Channel': {1: 'Combined', 2: 'Red', 3: 'Green', 4: 'Blue', 5: 'Luminance'},
+    },
+    'CompositorNodeMapUV': {
+        'Interpolation': {0: 'Nearest', 1: 'Bilinear', 2: 'Bicubic', 3: 'Anisotropic'},
+        'Extension X': {0: 'Clip', 1: 'Extend', 2: 'Repeat'},
+        'Extension Y': {0: 'Clip', 1: 'Extend', 2: 'Repeat'},
+    },
+    'CompositorNodeMask': {
+        'Size Source': {0: 'Scene Size', 256: 'Fixed', 512: 'Fixed/Scene'},
+    },
+    'CompositorNodeMovieDistortion': {
+        'Type': {0: 'Undistort', 1: 'Distort'},
+    },
+    'CompositorNodePremulKey': {
+        'Type': {0: 'To Premultiplied', 1: 'To Straight'},
+    },
+    'CompositorNodeRotate': {
+        'Interpolation': {0: 'Nearest', 1: 'Bilinear', 2: 'Bicubic', 3: 'Anisotropic'},
+        'Extension X': {0: 'Clip', 1: 'Extend', 2: 'Repeat'},
+        'Extension Y': {0: 'Clip', 1: 'Extend', 2: 'Repeat'},
+    },
+    'CompositorNodeScale': {
+        'Type': {0: 'Relative', 1: 'Absolute', 2: 'Scene Size', 3: 'Render Size'},
+        'Frame Type': {0: 'Stretch', 1: 'Fit', 2: 'Crop'},
+        'Interpolation': {0: 'Nearest', 1: 'Bilinear', 2: 'Bicubic', 3: 'Anisotropic'},
+        'Extension X': {0: 'Clip', 1: 'Extend', 2: 'Repeat'},
+        'Extension Y': {0: 'Clip', 1: 'Extend', 2: 'Repeat'},
+    },
+    'CompositorNodeSetAlpha': {
+        'Type': {0: 'Apply Mask', 1: 'Replace Alpha'},
+    },
+    'CompositorNodeStabilize': {
+        'Interpolation': {0: 'Nearest', 1: 'Bilinear', 2: 'Bicubic', 3: 'Anisotropic'},
+        'Extension X': {0: 'Clip', 1: 'Extend', 2: 'Repeat'},
+        'Extension Y': {0: 'Clip', 1: 'Extend', 2: 'Repeat'},
+    },
+    'CompositorNodeTonemap': {
+        'Type': {1: 'R/D Photoreceptor', 0: 'Rh Simple'},
+    },
+    'CompositorNodeTrackPos': {
+        'Mode': {0: 'Absolute', 1: 'Relative Start', 2: 'Relative Frame', 3: 'Absolute Frame'},
+    },
+    'CompositorNodeTransform': {
+        'Interpolation': {0: 'Nearest', 1: 'Bilinear', 2: 'Bicubic', 3: 'Anisotropic'},
+        'Extension X': {0: 'Clip', 1: 'Extend', 2: 'Repeat'},
+        'Extension Y': {0: 'Clip', 1: 'Extend', 2: 'Repeat'},
+    },
+    'CompositorNodeTranslate': {
+        'Interpolation': {0: 'Nearest', 1: 'Bilinear', 2: 'Bicubic', 3: 'Anisotropic'},
+        'Extension X': {0: 'Clip', 1: 'Extend', 2: 'Repeat'},
+        'Extension Y': {0: 'Clip', 1: 'Extend', 2: 'Repeat'},
+    },
+    'FunctionNodeMatchString': {
+        'Operation': {0: 'Starts With', 1: 'Ends With', 2: 'Contains'},
+    },
+    'GeometryNodeDistributePointsInVolume': {
+        'Mode': {0: 'Random', 1: 'Grid'},
+    },
+    'GeometryNodeFillCurve': {
+        'Mode': {0: 'Triangles', 1: 'N-gons'},
+    },
+    'GeometryNodeFilletCurve': {
+        'Mode': {0: 'Bézier', 1: 'Poly'},
+    },
+    'GeometryNodeGridAdvect': {
+        'Integration Scheme': {0: 'Semi-Lagrangian', 1: 'Midpoint', 2: 'Runge-Kutta 3', 3: 'Runge-Kutta 4', 4: 'MacCormack', 5: 'BFECC'},
+        'Limiter': {0: 'None', 1: 'Clamp', 2: 'Revert'},
+    },
+    'GeometryNodeGridPrune': {
+        'Mode': {0: 'Inactive', 1: 'Threshold', 2: 'SDF'},
+    },
+    'GeometryNodeMergeByDistance': {
+        'Mode': {0: 'All', 1: 'Connected'},
+    },
+    'GeometryNodeMeshToVolume': {
+        'Resolution Mode': {0: 'Amount', 1: 'Size'},
+    },
+    'GeometryNodePointsToVolume': {
+        'Resolution Mode': {0: 'Amount', 1: 'Size'},
+    },
+    'GeometryNodeRaycast': {
+        'Interpolation': {0: 'Interpolated', 1: 'Nearest'},
+    },
+    'GeometryNodeRemoveAttribute': {
+        'Pattern Mode': {0: 'Exact', 1: 'Wildcard'},
+    },
+    'GeometryNodeResampleCurve': {
+        'Mode': {2: 'Evaluated', 0: 'Count', 1: 'Length'},
+    },
+    'GeometryNodeSampleGrid': {
+        'Interpolation': {0: 'Nearest Neighbor', 1: 'Trilinear', 2: 'Triquadratic'},
+    },
+    'GeometryNodeScaleElements': {
+        'Scale Mode': {0: 'Uniform', 1: 'Single Axis'},
+    },
+    'GeometryNodeSetCurveNormal': {
+        'Mode': {0: 'Minimum Twist', 1: 'Z Up', 2: 'Free'},
+    },
+    'GeometryNodeSubdivisionSurface': {
+        'UV Smooth': {0: 'None', 1: 'Keep Corners', 2: 'Keep Corners, Junction', 3: 'Keep Corners, Junction', 4: 'Keep Boundaries', 5: 'All'},
+        'Boundary Smooth': {1: 'Keep Corners', 0: 'All'},
+    },
+    'GeometryNodeTransform': {
+        'Mode': {0: 'Components', 1: 'Matrix'},
+    },
+    'GeometryNodeTriangulate': {
+        'Quad Method': {0: 'Beauty', 1: 'Fixed', 2: 'Fixed Alternate', 3: 'Shortest Diagonal', 4: 'Longest Diagonal'},
+        'N-gon Method': {0: 'Beauty', 1: 'Clip'},
+    },
+    'GeometryNodeUVPackIslands': {
+        'Method': {0: 'Bounding Box', 1: 'Convex Hull', 2: 'Exact Shape'},
+    },
+    'GeometryNodeUVTangent': {
+        'Method': {0: 'Exact', 1: 'Fast'},
+    },
+    'GeometryNodeUVUnwrap': {
+        'Method': {0: 'Angle Based', 1: 'Conformal'},
+    },
+    'GeometryNodeVolumeToMesh': {
+        'Resolution Mode': {0: 'Grid', 1: 'Amount', 2: 'Size'},
+    },
+}
 FIELD_MAPS = {
+    'ARMATURE': (
+        ('pose_position', 'flag', 'e', (1, {0: 'POSE', 1: 'REST'}), 'POSE'),
+        ('display_type', 'drawtype', 'e', (0, {0: 'OCTAHEDRAL', 1: 'STICK', 2: 'BBONE', 3: 'ENVELOPE', 4: 'WIRE'}), 'OCTAHEDRAL'),
+        ('show_axes', 'flag', 'b', (4, False), False),
+        ('axes_position', 'axes_position', 'v', None, 0.0),
+        ('relation_line_position', 'flag', 'e', (32, {0: 'TAIL', 32: 'HEAD'}), 'TAIL'),
+        ('show_names', 'flag', 'b', (8, False), False),
+        ('show_bone_custom_shapes', 'flag', 'b', (1024, True), True),
+        ('show_bone_colors', 'flag', 'b', (2048, False), True),
+        ('use_mirror_x', 'flag', 'b', (256, False), False),
+    ),
+    'BONE': (
+        ('display_type', 'drawtype', 'e', (0, {-1: 'ARMATURE_DEFINED', 0: 'OCTAHEDRAL', 1: 'STICK', 2: 'BBONE', 3: 'ENVELOPE', 4: 'WIRE'}), 'ARMATURE_DEFINED'),
+        ('use_inherit_rotation', 'flag', 'b', (512, True), True),
+        ('use_envelope_multiply', 'flag', 'b', (2048, False), False),
+        ('use_deform', 'flag', 'b', (4096, True), True),
+        ('inherit_scale', 'inherit_scale_mode', 'e', (0, {0: 'FULL', 1: 'FIX_SHEAR', 2: 'AVERAGE', 3: 'NONE', 4: 'NONE_LEGACY', 5: 'ALIGNED'}), 'FULL'),
+        ('use_local_location', 'flag', 'b', (4194304, True), True),
+        ('use_relative_parent', 'flag', 'b', (8388608, False), False),
+        ('show_wire', 'flag', 'b', (131072, False), False),
+        ('use_cyclic_offset', 'flag', 'b', (262144, True), True),
+        ('hide_select', 'flag', 'b', (2097152, False), False),
+        ('envelope_distance', 'dist', 'v', None, 0.25),
+        ('envelope_weight', 'weight', 'v', None, 1.0),
+        ('head_radius', 'rad_head', 'v', None, 0.1),
+        ('tail_radius', 'rad_tail', 'v', None, 0.05),
+        ('bbone_segments', 'segments', 'v', None, 1),
+        ('bbone_mapping_mode', 'bbone_mapping_mode', 'e', (0, {0: 'STRAIGHT', 1: 'CURVED'}), 'STRAIGHT'),
+        ('bbone_x', 'xwidth', 'v', None, 0.1),
+        ('bbone_z', 'zwidth', 'v', None, 0.1),
+        ('bbone_handle_type_start', 'bbone_prev_type', 'e', (0, {0: 'AUTO', 1: 'ABSOLUTE', 2: 'RELATIVE', 3: 'TANGENT'}), 'AUTO'),
+        ('bbone_handle_use_scale_start', 'bbone_prev_flag', 'B', ((1, 2, 4), False), (False, False, False)),
+        ('bbone_handle_use_ease_start', 'bbone_prev_flag', 'b', (8, False), False),
+        ('bbone_handle_type_end', 'bbone_next_type', 'e', (0, {0: 'AUTO', 1: 'ABSOLUTE', 2: 'RELATIVE', 3: 'TANGENT'}), 'AUTO'),
+        ('bbone_handle_use_scale_end', 'bbone_next_flag', 'B', ((1, 2, 4), False), (False, False, False)),
+        ('bbone_handle_use_ease_end', 'bbone_next_flag', 'b', (8, False), False),
+        ('bbone_rollin', 'roll1', 'v', None, 0.0),
+        ('bbone_rollout', 'roll2', 'v', None, 0.0),
+        ('use_endroll_as_inroll', 'bbone_flag', 'b', (1, False), False),
+        ('bbone_curveinx', 'curveInX', 'v', None, 0.0),
+        ('bbone_curveinz', 'curveInY', 'v', None, 0.0),
+        ('bbone_curveoutx', 'curveOutX', 'v', None, 0.0),
+        ('bbone_curveoutz', 'curveOutY', 'v', None, 0.0),
+        ('bbone_easein', 'ease1', 'v', None, 1.0),
+        ('bbone_easeout', 'ease2', 'v', None, 1.0),
+        ('use_scale_easing', 'bbone_flag', 'b', (2, False), False),
+        ('bbone_scalein', 'scale_in', 'v', None, (1.0, 1.0, 1.0)),
+        ('bbone_scaleout', 'scale_out', 'v', None, (1.0, 1.0, 1.0)),
+        ('color.palette', 'color.palette_index', 'e', (0, {-1: 'CUSTOM', 0: 'DEFAULT', 1: 'THEME01', 2: 'THEME02', 3: 'THEME03', 4: 'THEME04', 5: 'THEME05', 6: 'THEME06', 7: 'THEME07', 8: 'THEME08', 9: 'THEME09', 10: 'THEME10', 11: 'THEME11', 12: 'THEME12', 13: 'THEME13', 14: 'THEME14', 15: 'THEME15', 16: 'THEME16', 17: 'THEME17', 18: 'THEME18', 19: 'THEME19', 20: 'THEME20'}), 'DEFAULT'),
+    ),
     'CAMERA': (
         ('sensor_fit', 'sensor_fit', 'e', (0, {0: 'AUTO', 1: 'HORIZONTAL', 2: 'VERTICAL'}), 'AUTO'),
         ('passepartout_alpha', 'passepartalpha', 'v', None, 0.5),
@@ -3070,6 +3553,35 @@ FIELD_MAPS = {
         ('dof.aperture_ratio', 'dof.aperture_ratio', 'v', None, 1.0),
         ('lens_unit', 'flag', 'e', (32, {0: 'MILLIMETERS', 32: 'FOV'}), 'MILLIMETERS'),
     ),
+    'COLLECTION': (
+        ('instance_offset', 'dupli_ofs', 'v', None, (0.0, 0.0, 0.0)),
+        ('hide_select', 'flag', 'b', (2, False), False),
+        ('hide_viewport', 'flag', 'b', (1, False), False),
+        ('hide_render', 'flag', 'b', (8, False), False),
+        ('lineart_usage', 'lineart_usage', 'e', (0, {0: 'INCLUDE', 1: 'OCCLUSION_ONLY', 2: 'EXCLUDE', 4: 'INTERSECTION_ONLY', 8: 'NO_INTERSECTION', 16: 'FORCE_INTERSECTION'}), 'INCLUDE'),
+        ('lineart_use_intersection_mask', 'lineart_flags', 'b', (1, False), False),
+        ('lineart_intersection_mask', 'lineart_intersection_mask', 'B', ((1, 2, 4, 8, 16, 32, 64, 128), False), (False, False, False, False, False, False, False, False)),
+        ('lineart_intersection_priority', 'lineart_intersection_priority', 'v', None, 0),
+        ('use_lineart_intersection_priority', 'lineart_flags', 'b', (2, False), False),
+        ('color_tag', 'color_tag', 'e', (0, {-1: 'NONE', 0: 'COLOR_01', 1: 'COLOR_02', 2: 'COLOR_03', 3: 'COLOR_04', 4: 'COLOR_05', 5: 'COLOR_06', 6: 'COLOR_07', 7: 'COLOR_08'}), 'NONE'),
+    ),
+    'COLLISION': (
+        ('damping_factor', 'pd.pdef_damp', 'v', None, 0.0),
+        ('damping_random', 'pd.pdef_rdamp', 'v', None, 0.0),
+        ('friction_factor', 'pd.pdef_frict', 'v', None, 0.0),
+        ('friction_random', 'pd.pdef_rfrict', 'v', None, 0.0),
+        ('permeability', 'pd.pdef_perm', 'v', None, 0.0),
+        ('use_particle_kill', 'pd.flag', 'b', (16, False), False),
+        ('stickiness', 'pd.pdef_stickness', 'v', None, 0.0),
+        ('thickness_inner', 'pd.pdef_sbift', 'v', None, 0.2),
+        ('thickness_outer', 'pd.pdef_sboft', 'v', None, 0.02),
+        ('damping', 'pd.pdef_sbdamp', 'v', None, 0.1),
+        ('absorption', 'pd.absorption', 'v', None, 0.0),
+        ('cloth_friction', 'pd.pdef_cfrict', 'v', None, 5.0),
+        ('use_culling', 'pd.flag', 'b', (524288, False), True),
+        ('use_normal', 'pd.flag', 'b', (1048576, False), False),
+        ('use', 'pd.deflect', 'v', None, 1),
+    ),
     'CON/*': (
         ('owner_space', 'ownspace', 'e', (0, {0: 'WORLD', 1: 'LOCAL', 2: 'POSE', 3: 'LOCAL_WITH_PARENT', 4: 'LOCAL_OWNER_ORIENT', 5: 'CUSTOM'}), 'WORLD'),
         ('target_space', 'tarspace', 'e', (0, {0: 'WORLD', 1: 'LOCAL', 2: 'POSE', 3: 'LOCAL_WITH_PARENT', 4: 'LOCAL_OWNER_ORIENT', 5: 'CUSTOM'}), 'WORLD'),
@@ -3091,6 +3603,7 @@ FIELD_MAPS = {
         ('min', 'data.min', 'v', None, 0.0),
         ('eval_time', 'data.eval_time', 'v', None, 0.0),
         ('use_eval_time', 'data.flag', 'b', (2, False), False),
+        ('action', 'data.act', 'r', None, None),
     ),
     'CON/ARMATURE': (
         ('use_deform_preserve_volume', 'data.flag', 'b', (1, False), False),
@@ -3485,6 +3998,304 @@ FIELD_MAPS = {
         ('dimensions', 'flag', 'e', (1, {0: '2D', 1: '3D'}), '3D'),
         ('fill_mode', 'flag', 'e', (6, {0: 'FULL', 2: 'FRONT', 4: 'BACK', 6: 'HALF'}), 'FULL'),
     ),
+    'FIELD': (
+        ('type', 'pd.forcefield', 'e', (0, {0: 'NONE', 1: 'FORCE', 2: 'VORTEX', 3: 'MAGNET', 4: 'WIND', 5: 'GUIDE', 6: 'TEXTURE', 7: 'HARMONIC', 8: 'CHARGE', 9: 'LENNARDJ', 10: 'BOID', 11: 'TURBULENCE', 12: 'DRAG', 13: 'FLUID_FLOW'}), 'FORCE'),
+        ('shape', 'pd.shape', 'e', (0, {0: 'POINT', 1: 'PLANE', 2: 'SURFACE', 3: 'POINTS', 4: 'LINE'}), 'POINT'),
+        ('falloff_type', 'pd.falloff', 'e', (0, {0: 'SPHERE', 1: 'TUBE', 2: 'CONE'}), 'SPHERE'),
+        ('texture_mode', 'pd.tex_mode', 'e', (0, {0: 'RGB', 1: 'GRADIENT', 2: 'CURL'}), 'RGB'),
+        ('z_direction', 'pd.zdir', 'e', (0, {0: 'BOTH', 1: 'POSITIVE', 2: 'NEGATIVE'}), 'BOTH'),
+        ('strength', 'pd.f_strength', 'v', None, 1.0),
+        ('linear_drag', 'pd.f_strength', 'v', None, 1.0),
+        ('harmonic_damping', 'pd.f_damp', 'v', None, 1.0),
+        ('quadratic_drag', 'pd.f_damp', 'v', None, 1.0),
+        ('flow', 'pd.f_flow', 'v', None, 0.0),
+        ('wind_factor', 'pd.f_wind_factor', 'v', None, 0.0),
+        ('inflow', 'pd.f_flow', 'v', None, 0.0),
+        ('size', 'pd.f_size', 'v', None, 0.0),
+        ('rest_length', 'pd.f_size', 'v', None, 0.0),
+        ('falloff_power', 'pd.f_power', 'v', None, 0.0),
+        ('distance_min', 'pd.mindist', 'v', None, 0.0),
+        ('distance_max', 'pd.maxdist', 'v', None, 0.0),
+        ('radial_min', 'pd.minrad', 'v', None, 0.0),
+        ('radial_max', 'pd.maxrad', 'v', None, 0.0),
+        ('radial_falloff', 'pd.f_power_r', 'v', None, 0.0),
+        ('texture_nabla', 'pd.tex_nabla', 'v', None, 0.0),
+        ('noise', 'pd.f_noise', 'v', None, 0.0),
+        ('seed', 'pd.seed', 'v', None, None),
+        ('use_min_distance', 'pd.flag', 'b', (256, False), False),
+        ('use_max_distance', 'pd.flag', 'b', (1, False), False),
+        ('use_radial_min', 'pd.flag', 'b', (1024, False), False),
+        ('use_radial_max', 'pd.flag', 'b', (512, False), False),
+        ('use_object_coords', 'pd.flag', 'b', (64, False), False),
+        ('use_global_coords', 'pd.flag', 'b', (64, False), False),
+        ('use_2d_force', 'pd.flag', 'b', (128, False), False),
+        ('use_root_coords', 'pd.flag', 'b', (2048, False), False),
+        ('apply_to_location', 'pd.flag', 'b', (16384, False), True),
+        ('apply_to_rotation', 'pd.flag', 'b', (32768, False), True),
+        ('use_absorption', 'pd.flag', 'b', (8192, False), False),
+        ('use_multiple_springs', 'pd.flag', 'b', (128, False), False),
+        ('use_smoke_density', 'pd.flag', 'b', (131072, False), False),
+        ('use_gravity_falloff', 'pd.flag', 'b', (262144, False), False),
+        ('guide_minimum', 'pd.f_strength', 'v', None, 1.0),
+        ('guide_free', 'pd.free_end', 'v', None, 0.0),
+        ('use_guide_path_add', 'pd.flag', 'b', (4, False), False),
+        ('use_guide_path_weight', 'pd.flag', 'b', (65536, False), False),
+        ('guide_clump_amount', 'pd.clump_fac', 'v', None, 0.0),
+        ('guide_clump_shape', 'pd.clump_pow', 'v', None, 0.0),
+        ('guide_kink_type', 'pd.kink', 'e', (0, {0: 'NONE', 1: 'CURL', 2: 'RADIAL', 3: 'WAVE', 4: 'BRAID', 5: 'ROTATION', 6: 'ROLL'}), 'NONE'),
+        ('guide_kink_axis', 'pd.kink_axis', 'e', (0, {0: 'X', 1: 'Y', 2: 'Z'}), 'X'),
+        ('guide_kink_frequency', 'pd.kink_freq', 'v', None, 0.0),
+        ('guide_kink_shape', 'pd.kink_shape', 'v', None, 0.0),
+        ('guide_kink_amplitude', 'pd.kink_amp', 'v', None, 0.0),
+        ('texture', 'pd.tex', 'r', None, None),
+    ),
+    'FLUID/DOMAIN': (
+        ('domain_settings.effector_group', 'domain.effector_group', 'r', None, None),
+        ('domain_settings.fluid_group', 'domain.fluid_group', 'r', None, None),
+        ('domain_settings.force_collection', 'domain.force_group', 'r', None, None),
+        ('domain_settings.additional_res', 'domain.adapt_res', 'v', None, 0),
+        ('domain_settings.adapt_margin', 'domain.adapt_margin', 'v', None, 4),
+        ('domain_settings.adapt_threshold', 'domain.adapt_threshold', 'v', None, None),
+        ('domain_settings.use_adaptive_domain', 'domain.flags', 'b', (128, False), False),
+        ('domain_settings.resolution_max', 'domain.maxres', 'v', None, 32),
+        ('domain_settings.use_collision_border_front', 'domain.border_collisions', 'b', (2, False), False),
+        ('domain_settings.use_collision_border_back', 'domain.border_collisions', 'b', (4, False), False),
+        ('domain_settings.use_collision_border_right', 'domain.border_collisions', 'b', (8, False), False),
+        ('domain_settings.use_collision_border_left', 'domain.border_collisions', 'b', (16, False), False),
+        ('domain_settings.use_collision_border_top', 'domain.border_collisions', 'b', (32, False), False),
+        ('domain_settings.use_collision_border_bottom', 'domain.border_collisions', 'b', (64, False), False),
+        ('domain_settings.gravity', 'domain.gravity', 'v', None, (0.0, 0.0, -9.81)),
+        ('domain_settings.domain_type', 'domain.border_collisions', 'e', (126, {0: 'GAS', 126: 'LIQUID'}), 'GAS'),
+        ('domain_settings.delete_in_obstacle', 'domain.flags', 'b', (16384, False), False),
+        ('domain_settings.alpha', 'domain.alpha', 'v', None, 1.0),
+        ('domain_settings.beta', 'domain.beta', 'v', None, 1.0),
+        ('domain_settings.dissolve_speed', 'domain.diss_speed', 'v', None, 5),
+        ('domain_settings.vorticity', 'domain.vorticity', 'v', None, 0.0),
+        ('domain_settings.highres_sampling', 'domain.highres_sampling', 'e', (0, {0: 'NEAREST', 1: 'LINEAR', 2: 'FULLSAMPLE'}), 'FULLSAMPLE'),
+        ('domain_settings.use_dissolve_smoke', 'domain.flags', 'b', (4, False), False),
+        ('domain_settings.use_dissolve_smoke_log', 'domain.flags', 'b', (8, False), True),
+        ('domain_settings.burning_rate', 'domain.burning_rate', 'v', None, 0.75),
+        ('domain_settings.flame_smoke', 'domain.flame_smoke', 'v', None, 1.0),
+        ('domain_settings.flame_vorticity', 'domain.flame_vorticity', 'v', None, 0.5),
+        ('domain_settings.flame_ignition', 'domain.flame_ignition', 'v', None, 1.5),
+        ('domain_settings.flame_max_temp', 'domain.flame_max_temp', 'v', None, 3.0),
+        ('domain_settings.flame_smoke_color', 'domain.flame_smoke_color', 'v', None, (0.7, 0.7, 0.7)),
+        ('domain_settings.noise_strength', 'domain.noise_strength', 'v', None, 1.0),
+        ('domain_settings.noise_pos_scale', 'domain.noise_pos_scale', 'v', None, 2.0),
+        ('domain_settings.noise_time_anim', 'domain.noise_time_anim', 'v', None, 0.1),
+        ('domain_settings.noise_scale', 'domain.noise_scale', 'v', None, 2),
+        ('domain_settings.use_noise', 'domain.flags', 'b', (2, False), False),
+        ('domain_settings.simulation_method', 'domain.simulation_method', 'e', (0, {1: 'FLIP', 2: 'APIC'}), 'FLIP'),
+        ('domain_settings.flip_ratio', 'domain.flip_ratio', 'v', None, 0.97),
+        ('domain_settings.particle_randomness', 'domain.particle_randomness', 'v', None, 0.1),
+        ('domain_settings.particle_number', 'domain.particle_number', 'v', None, 2),
+        ('domain_settings.particle_min', 'domain.particle_minimum', 'v', None, 8),
+        ('domain_settings.particle_max', 'domain.particle_maximum', 'v', None, 16),
+        ('domain_settings.particle_radius', 'domain.particle_radius', 'v', None, 1.0),
+        ('domain_settings.particle_band_width', 'domain.particle_band_width', 'v', None, 3.0),
+        ('domain_settings.use_fractions', 'domain.flags', 'b', (8192, False), False),
+        ('domain_settings.fractions_threshold', 'domain.fractions_threshold', 'v', None, 0.05),
+        ('domain_settings.fractions_distance', 'domain.fractions_distance', 'v', None, 0.5),
+        ('domain_settings.sys_particle_maximum', 'domain.sys_particle_maximum', 'v', None, 0),
+        ('domain_settings.use_viscosity', 'domain.flags', 'b', (131072, False), False),
+        ('domain_settings.viscosity_value', 'domain.viscosity_value', 'v', None, 0.05),
+        ('domain_settings.use_diffusion', 'domain.flags', 'b', (32768, False), False),
+        ('domain_settings.surface_tension', 'domain.surface_tension', 'v', None, 0.0),
+        ('domain_settings.viscosity_base', 'domain.viscosity_base', 'v', None, 1.0),
+        ('domain_settings.viscosity_exponent', 'domain.viscosity_exponent', 'v', None, 6),
+        ('domain_settings.mesh_concave_upper', 'domain.mesh_concave_upper', 'v', None, 3.5),
+        ('domain_settings.mesh_concave_lower', 'domain.mesh_concave_lower', 'v', None, 0.4),
+        ('domain_settings.mesh_smoothen_pos', 'domain.mesh_smoothen_pos', 'v', None, 1),
+        ('domain_settings.mesh_smoothen_neg', 'domain.mesh_smoothen_neg', 'v', None, 1),
+        ('domain_settings.mesh_scale', 'domain.mesh_scale', 'v', None, 2),
+        ('domain_settings.mesh_generator', 'domain.mesh_generator', 'e', (0, {0: 'IMPROVED', 1: 'UNION'}), 'IMPROVED'),
+        ('domain_settings.use_mesh', 'domain.flags', 'b', (512, False), True),
+        ('domain_settings.use_speed_vectors', 'domain.flags', 'b', (2048, False), False),
+        ('domain_settings.mesh_particle_radius', 'domain.mesh_particle_radius', 'v', None, 2.0),
+        ('domain_settings.sndparticle_potential_min_wavecrest', 'domain.sndparticle_tau_min_wc', 'v', None, 2.0),
+        ('domain_settings.sndparticle_potential_max_wavecrest', 'domain.sndparticle_tau_max_wc', 'v', None, 8.0),
+        ('domain_settings.sndparticle_potential_min_trappedair', 'domain.sndparticle_tau_min_ta', 'v', None, 5.0),
+        ('domain_settings.sndparticle_potential_max_trappedair', 'domain.sndparticle_tau_max_ta', 'v', None, 20.0),
+        ('domain_settings.sndparticle_potential_min_energy', 'domain.sndparticle_tau_min_k', 'v', None, 1.0),
+        ('domain_settings.sndparticle_potential_max_energy', 'domain.sndparticle_tau_max_k', 'v', None, 5.0),
+        ('domain_settings.sndparticle_sampling_wavecrest', 'domain.sndparticle_k_wc', 'v', None, 200),
+        ('domain_settings.sndparticle_sampling_trappedair', 'domain.sndparticle_k_ta', 'v', None, 40),
+        ('domain_settings.sndparticle_bubble_buoyancy', 'domain.sndparticle_k_b', 'v', None, 0.5),
+        ('domain_settings.sndparticle_bubble_drag', 'domain.sndparticle_k_d', 'v', None, 0.6),
+        ('domain_settings.sndparticle_life_min', 'domain.sndparticle_l_min', 'v', None, 10.0),
+        ('domain_settings.sndparticle_life_max', 'domain.sndparticle_l_max', 'v', None, 25.0),
+        ('domain_settings.sndparticle_boundary', 'domain.sndparticle_boundary', 'e', (0, {0: 'DELETE', 1: 'PUSHOUT'}), 'DELETE'),
+        ('domain_settings.sndparticle_combined_export', 'domain.particle_type', 'e', (14, {0: 'OFF', 6: 'SPRAY_BUBBLES', 10: 'SPRAY_FOAM', 12: 'FOAM_BUBBLES', 14: 'SPRAY_FOAM_BUBBLES'}), 'OFF'),
+        ('domain_settings.sndparticle_potential_radius', 'domain.sndparticle_potential_radius', 'v', None, 2),
+        ('domain_settings.sndparticle_update_radius', 'domain.sndparticle_update_radius', 'v', None, 2),
+        ('domain_settings.particle_scale', 'domain.particle_scale', 'v', None, 1),
+        ('domain_settings.use_spray_particles', 'domain.particle_type', 'b', (2, False), False),
+        ('domain_settings.use_bubble_particles', 'domain.particle_type', 'b', (4, False), False),
+        ('domain_settings.use_foam_particles', 'domain.particle_type', 'b', (8, False), False),
+        ('domain_settings.use_tracer_particles', 'domain.particle_type', 'b', (16, False), False),
+        ('domain_settings.guide_alpha', 'domain.guiding_alpha', 'v', None, 2.0),
+        ('domain_settings.guide_beta', 'domain.guiding_beta', 'v', None, 5),
+        ('domain_settings.guide_vel_factor', 'domain.guiding_vel_factor', 'v', None, 2.0),
+        ('domain_settings.guide_source', 'domain.guiding_source', 'e', (0, {0: 'DOMAIN', 1: 'EFFECTOR'}), 'DOMAIN'),
+        ('domain_settings.use_guide', 'domain.flags', 'b', (1024, False), False),
+        ('domain_settings.export_manta_script', 'domain.flags', 'b', (4096, False), False),
+        ('domain_settings.openvdb_data_depth', 'domain.openvdb_data_depth', 'e', (0, {0: '16', 1: '32'}), '16'),
+        ('domain_settings.time_scale', 'domain.time_scale', 'v', None, 1.0),
+        ('domain_settings.use_adaptive_timesteps', 'domain.flags', 'b', (256, False), True),
+        ('domain_settings.cfl_condition', 'domain.cfl_condition', 'v', None, 2.0),
+        ('domain_settings.timesteps_min', 'domain.timesteps_minimum', 'v', None, 1),
+        ('domain_settings.timesteps_max', 'domain.timesteps_maximum', 'v', None, 4),
+        ('domain_settings.use_slice', 'domain.axis_slice_method', 'b', (1, False), False),
+        ('domain_settings.slice_axis', 'domain.slice_axis', 'e', (0, {0: 'AUTO', 1: 'X', 2: 'Y', 3: 'Z'}), 'AUTO'),
+        ('domain_settings.slice_per_voxel', 'domain.slice_per_voxel', 'v', None, 5.0),
+        ('domain_settings.slice_depth', 'domain.slice_depth', 'v', None, 0.5),
+        ('domain_settings.display_thickness', 'domain.display_thickness', 'v', None, 1.0),
+        ('domain_settings.display_interpolation', 'domain.interp_method', 'e', (0, {0: 'LINEAR', 1: 'CUBIC', 2: 'CLOSEST'}), 'LINEAR'),
+        ('domain_settings.show_gridlines', 'domain.show_gridlines', 'b', (1, False), False),
+        ('domain_settings.show_velocity', 'domain.draw_velocity', 'b', (1, False), False),
+        ('domain_settings.vector_display_type', 'domain.vector_draw_type', 'e', (0, {0: 'NEEDLE', 1: 'STREAMLINE', 2: 'MAC'}), 'NEEDLE'),
+        ('domain_settings.vector_field', 'domain.vector_field', 'e', (0, {0: 'FLUID_VELOCITY', 1: 'GUIDE_VELOCITY', 2: 'FORCE'}), 'FLUID_VELOCITY'),
+        ('domain_settings.vector_scale_with_magnitude', 'domain.vector_scale_with_magnitude', 'b', (1, False), True),
+        ('domain_settings.vector_show_mac_x', 'domain.vector_draw_mac_components', 'b', (1, False), True),
+        ('domain_settings.vector_show_mac_y', 'domain.vector_draw_mac_components', 'b', (2, False), True),
+        ('domain_settings.vector_show_mac_z', 'domain.vector_draw_mac_components', 'b', (4, False), True),
+        ('domain_settings.vector_scale', 'domain.vector_scale', 'v', None, 1.0),
+        ('domain_settings.use_color_ramp', 'domain.use_coba', 'b', (1, False), False),
+        ('domain_settings.color_ramp_field', 'domain.coba_field', 'e', (0, {0: 'DENSITY', 1: 'HEAT', 2: 'FUEL', 4: 'FLAME', 5: 'VELOCITY_X', 6: 'VELOCITY_Y', 7: 'VELOCITY_Z', 8: 'COLOR_R', 9: 'COLOR_G', 10: 'COLOR_B', 11: 'FORCE_X', 12: 'FORCE_Y', 13: 'FORCE_Z', 18: 'FLAGS', 19: 'PRESSURE'}), 'DENSITY'),
+        ('domain_settings.color_ramp_field_scale', 'domain.grid_scale', 'v', None, 1.0),
+        ('domain_settings.clipping', 'domain.clipping', 'v', None, 1e-06),
+        ('domain_settings.gridlines_color_field', 'domain.gridlines_color_field', 'e', (0, {0: 'NONE', 1: 'FLAGS', 2: 'RANGE'}), 'NONE'),
+        ('domain_settings.gridlines_lower_bound', 'domain.gridlines_lower_bound', 'v', None, 0.0),
+        ('domain_settings.gridlines_upper_bound', 'domain.gridlines_upper_bound', 'v', None, 1.0),
+        ('domain_settings.gridlines_range_color', 'domain.gridlines_range_color', 'v', None, (1.0, 0.0, 0.0, 1.0)),
+        ('domain_settings.gridlines_cell_filter', 'domain.gridlines_cell_filter', 'e', (0, {0: 'NONE', 1: 'FLUID', 2: 'OBSTACLE', 4: 'EMPTY', 8: 'INFLOW', 16: 'OUTFLOW'}), 'NONE'),
+        ('domain_settings.velocity_scale', 'domain.velocity_scale', 'v', None, 1.0),
+        ('domain_settings.effector_weights.apply_to_hair_growing', 'domain.effector_weights.flag', 'b', (1, False), False),
+        ('domain_settings.effector_weights.collection', 'domain.effector_weights.group', 'r', None, None),
+        ('domain_settings.effector_weights.gravity', 'domain.effector_weights.global_gravity', 'v', None, 1.0),
+        ('domain_settings.effector_weights.all', 'domain.effector_weights.weight.0', 'v', None, 1.0),
+        ('domain_settings.effector_weights.force', 'domain.effector_weights.weight.1', 'v', None, 1.0),
+        ('domain_settings.effector_weights.vortex', 'domain.effector_weights.weight.2', 'v', None, 1.0),
+        ('domain_settings.effector_weights.magnetic', 'domain.effector_weights.weight.3', 'v', None, 1.0),
+        ('domain_settings.effector_weights.wind', 'domain.effector_weights.weight.4', 'v', None, 1.0),
+        ('domain_settings.effector_weights.curve_guide', 'domain.effector_weights.weight.5', 'v', None, 1.0),
+        ('domain_settings.effector_weights.texture', 'domain.effector_weights.weight.6', 'v', None, 1.0),
+        ('domain_settings.effector_weights.harmonic', 'domain.effector_weights.weight.7', 'v', None, 1.0),
+        ('domain_settings.effector_weights.charge', 'domain.effector_weights.weight.8', 'v', None, 1.0),
+        ('domain_settings.effector_weights.lennardjones', 'domain.effector_weights.weight.9', 'v', None, 1.0),
+        ('domain_settings.effector_weights.boid', 'domain.effector_weights.weight.10', 'v', None, 1.0),
+        ('domain_settings.effector_weights.turbulence', 'domain.effector_weights.weight.11', 'v', None, 1.0),
+        ('domain_settings.effector_weights.drag', 'domain.effector_weights.weight.12', 'v', None, 1.0),
+        ('domain_settings.effector_weights.smokeflow', 'domain.effector_weights.weight.13', 'v', None, 1.0),
+    ),
+    'FLUID/EFFECTOR': (
+        ('effector_settings.effector_type', 'effector.flags', 'e', (8, {0: 'COLLISION', 8: 'GUIDE'}), 'COLLISION'),
+        ('effector_settings.surface_distance', 'effector.surface_distance', 'v', None, 0.0),
+        ('effector_settings.use_plane_init', 'effector.flags', 'b', (4, False), False),
+        ('effector_settings.velocity_factor', 'effector.vel_multi', 'v', None, 1.0),
+        ('effector_settings.guide_mode', 'effector.flags', 'e', (8, {0: 'OVERRIDE', 8: 'MAXIMUM'}), 'OVERRIDE'),
+        ('effector_settings.use_effector', 'effector.flags', 'b', (2, False), True),
+        ('effector_settings.subframes', 'effector.subframes', 'v', None, 0),
+    ),
+    'FLUID/FLOW': (
+        ('flow_settings.density', 'flow.density', 'v', None, 1.0),
+        ('flow_settings.smoke_color', 'flow.color', 'v', None, (0.7, 0.7, 0.7)),
+        ('flow_settings.fuel_amount', 'flow.fuel_amount', 'v', None, 1.0),
+        ('flow_settings.temperature', 'flow.temperature', 'v', None, 1.0),
+        ('flow_settings.flow_type', 'flow.type', 'e', (0, {1: 'SMOKE', 2: 'FIRE', 3: 'BOTH', 4: 'LIQUID'}), 'SMOKE'),
+        ('flow_settings.flow_behavior', 'flow.behavior', 'e', (0, {0: 'INFLOW', 1: 'OUTFLOW', 2: 'GEOMETRY'}), 'GEOMETRY'),
+        ('flow_settings.flow_source', 'flow.flags', 'e', (128, {0: 'MESH', 128: 'PARTICLES'}), 'MESH'),
+        ('flow_settings.use_absolute', 'flow.flags', 'b', (2, False), True),
+        ('flow_settings.use_initial_velocity', 'flow.flags', 'b', (4, False), False),
+        ('flow_settings.velocity_factor', 'flow.vel_multi', 'v', None, 1.0),
+        ('flow_settings.velocity_normal', 'flow.vel_normal', 'v', None, 0.0),
+        ('flow_settings.velocity_random', 'flow.vel_random', 'v', None, 0.0),
+        ('flow_settings.velocity_coord', 'flow.vel_coord', 'v', None, (0.0, 0.0, 0.0)),
+        ('flow_settings.volume_density', 'flow.volume_density', 'v', None, 0.0),
+        ('flow_settings.surface_distance', 'flow.surface_distance', 'v', None, None),
+        ('flow_settings.use_plane_init', 'flow.flags', 'b', (64, False), False),
+        ('flow_settings.particle_size', 'flow.particle_size', 'v', None, 1.0),
+        ('flow_settings.use_particle_size', 'flow.flags', 'b', (16, False), True),
+        ('flow_settings.use_inflow', 'flow.flags', 'b', (32, False), True),
+        ('flow_settings.subframes', 'flow.subframes', 'v', None, 0),
+        ('flow_settings.density_vertex_group', 'flow.vgroup_density', 'g', None, ''),
+        ('flow_settings.use_texture', 'flow.flags', 'b', (8, False), False),
+        ('flow_settings.texture_map_type', 'flow.flags', 'e', (128, {0: 'AUTO', 128: 'UV'}), 'AUTO'),
+        ('flow_settings.uv_layer', 'flow.uvlayer_name', 's', None, ''),
+        ('flow_settings.noise_texture', 'flow.noise_texture', 'r', None, None),
+        ('flow_settings.texture_size', 'flow.texture_size', 'v', None, 1.0),
+        ('flow_settings.texture_offset', 'flow.texture_offset', 'v', None, 0.0),
+    ),
+    'FMOD/*': (
+        ('mute', 'flag', 'b', (8, False), False),
+        ('use_restricted_range', 'flag', 'b', (16, False), False),
+        ('frame_start', 'sfra', 'v', None, 0.0),
+        ('frame_end', 'efra', 'v', None, 0.0),
+        ('use_influence', 'flag', 'b', (32, False), False),
+        ('influence', 'influence', 'v', None, 1.0),
+        ('blend_in', 'blendin', 'v', None, 0.0),
+        ('blend_out', 'blendout', 'v', None, 0.0),
+    ),
+    'FMOD/CYCLES': (
+        ('mode_before', 'data.before_mode', 'e', (0, {0: 'NONE', 1: 'REPEAT', 2: 'REPEAT_OFFSET', 3: 'MIRROR'}), 'REPEAT'),
+        ('cycles_before', 'data.before_cycles', 'v', None, 0),
+        ('mode_after', 'data.after_mode', 'e', (0, {0: 'NONE', 1: 'REPEAT', 2: 'REPEAT_OFFSET', 3: 'MIRROR'}), 'REPEAT'),
+        ('cycles_after', 'data.after_cycles', 'v', None, 0),
+    ),
+    'FMOD/ENVELOPE': (
+        ('reference_value', 'data.midval', 'v', None, 0.0),
+        ('default_min', 'data.min', 'v', None, -1.0),
+        ('default_max', 'data.max', 'v', None, 1.0),
+    ),
+    'FMOD/FNGENERATOR': (
+        ('amplitude', 'data.amplitude', 'v', None, 1.0),
+        ('phase_multiplier', 'data.phase_multiplier', 'v', None, 1.0),
+        ('phase_offset', 'data.phase_offset', 'v', None, 0.0),
+        ('value_offset', 'data.value_offset', 'v', None, 0.0),
+        ('use_additive', 'data.flag', 'b', (1, False), False),
+        ('function_type', 'data.type', 'e', (0, {0: 'SIN', 1: 'COS', 2: 'TAN', 3: 'SQRT', 4: 'LN', 5: 'SINC'}), 'SIN'),
+    ),
+    'FMOD/GENERATOR': (
+        ('use_additive', 'data.flag', 'b', (1, False), False),
+        ('mode', 'data.mode', 'e', (0, {0: 'POLYNOMIAL', 1: 'POLYNOMIAL_FACTORISED'}), 'POLYNOMIAL'),
+        ('poly_order', 'data.poly_order', 'v', None, 1),
+    ),
+    'FMOD/LIMITS': (
+        ('use_min_x', 'data.flag', 'b', (1, False), False),
+        ('use_min_y', 'data.flag', 'b', (4, False), False),
+        ('use_max_x', 'data.flag', 'b', (2, False), False),
+        ('use_max_y', 'data.flag', 'b', (8, False), False),
+        ('min_x', 'data.rect.xmin', 'v', None, 0.0),
+        ('min_y', 'data.rect.ymin', 'v', None, 0.0),
+        ('max_x', 'data.rect.xmax', 'v', None, 0.0),
+        ('max_y', 'data.rect.ymax', 'v', None, 0.0),
+    ),
+    'FMOD/NOISE': (
+        ('blend_type', 'data.modification', 'e', (0, {0: 'REPLACE', 1: 'ADD', 2: 'SUBTRACT', 3: 'MULTIPLY'}), 'REPLACE'),
+        ('scale', 'data.size', 'v', None, 1.0),
+        ('strength', 'data.strength', 'v', None, 1.0),
+        ('phase', 'data.phase', 'v', None, 1.0),
+        ('offset', 'data.offset', 'v', None, 0.0),
+        ('lacunarity', 'data.lacunarity', 'v', None, 2.0),
+        ('roughness', 'data.roughness', 'v', None, 0.5),
+        ('depth', 'data.depth', 'v', None, 0),
+        ('use_legacy_noise', 'data.legacy_noise', 'b', (1, False), False),
+    ),
+    'FMOD/STEPPED': (
+        ('frame_start', 'data.start_frame', 'v', None, 0.0),
+        ('frame_end', 'data.end_frame', 'v', None, 0.0),
+        ('frame_step', 'data.step_size', 'v', None, 2.0),
+        ('frame_offset', 'data.offset', 'v', None, 0.0),
+        ('use_frame_start', 'data.flag', 'b', (1, False), False),
+        ('use_frame_end', 'data.flag', 'b', (2, False), False),
+    ),
+    'LATTICE': (
+        ('interpolation_type_u', 'typeu', 'e', (0, {0: 'KEY_LINEAR', 1: 'KEY_CARDINAL', 2: 'KEY_BSPLINE', 3: 'KEY_CATMULL_ROM'}), 'KEY_BSPLINE'),
+        ('interpolation_type_v', 'typev', 'e', (0, {0: 'KEY_LINEAR', 1: 'KEY_CARDINAL', 2: 'KEY_BSPLINE', 3: 'KEY_CATMULL_ROM'}), 'KEY_BSPLINE'),
+        ('interpolation_type_w', 'typew', 'e', (0, {0: 'KEY_LINEAR', 1: 'KEY_CARDINAL', 2: 'KEY_BSPLINE', 3: 'KEY_CATMULL_ROM'}), 'KEY_BSPLINE'),
+        ('use_outside', 'flag', 'b', (2, False), False),
+        ('vertex_group', 'vgroup', 's', None, ''),
+    ),
     'LIGHT/*': (
         ('use_temperature', 'mode', 'b', (16777216, False), False),
         ('color', 'r+g+b', 'v', None, (1.0, 1.0, 1.0)),
@@ -3564,6 +4375,25 @@ FIELD_MAPS = {
         ('shadow_method', 'blend_shadow', 'e', (0, {0: 'NONE', 1: 'OPAQUE', 2: 'CLIP', 3: 'HASHED'}), 'OPAQUE'),
         ('surface_render_method', 'blend_method', 'e', (0, {5: 'BLENDED'}), 'DITHERED'),
     ),
+    'META': (
+        ('update_method', 'flag', 'e', (0, {0: 'UPDATE_ALWAYS', 1: 'HALFRES', 2: 'FAST', 3: 'NEVER'}), 'UPDATE_ALWAYS'),
+        ('resolution', 'wiresize', 'v', None, 0.4),
+        ('render_resolution', 'rendersize', 'v', None, 0.2),
+        ('threshold', 'thresh', 'v', None, 0.6),
+        ('use_auto_texspace', 'texflag', 'b', (1, False), True),
+    ),
+    'METAELEMENT': (
+        ('type', 'type', 'e', (0, {0: 'BALL', 4: 'CAPSULE', 5: 'PLANE', 6: 'ELLIPSOID', 7: 'CUBE'}), 'BALL'),
+        ('rotation', 'quat', 'v', None, (1.0, 0.0, 0.0, 0.0)),
+        ('radius', 'rad', 'v', None, 2.0),
+        ('size_x', 'expx', 'v', None, 1.0),
+        ('size_y', 'expy', 'v', None, 1.0),
+        ('size_z', 'expz', 'v', None, 1.0),
+        ('stiffness', 's', 'v', None, 2.0),
+        ('use_negative', 'flag', 'b', (2, False), False),
+        ('use_scale_stiffness', 'flag', 'b', (16, True), False),
+        ('hide', 'flag', 'b', (8, False), False),
+    ),
     'MOD/ARMATURE': (
         ('object', 'object', 'r', None, None),
         ('use_bone_envelopes', 'deformflag', 'b', (2, False), False),
@@ -3593,6 +4423,7 @@ FIELD_MAPS = {
         ('offset_v', 'uv_offset.1', 'v', None, 0.0),
     ),
     'MOD/BEVEL': (
+        ('width', 'value', 'v', None, 0.1),
         ('width_pct', 'value', 'v', None, 0.1),
         ('segments', 'res', 'v', None, 1),
         ('affect', 'affect_type', 'e', (0, {0: 'VERTICES', 1: 'EDGES'}), 'EDGES'),
@@ -3649,6 +4480,93 @@ FIELD_MAPS = {
         ('radius', 'radius', 'v', None, 0.0),
         ('size', 'size', 'v', None, 0.0),
         ('vertex_group', 'defgrp_name', 's', None, ''),
+    ),
+    'MOD/CLOTH': (
+        ('settings.goal_min', 'sim_parms.mingoal', 'v', None, 0.0),
+        ('settings.goal_max', 'sim_parms.maxgoal', 'v', None, 1.0),
+        ('settings.goal_default', 'sim_parms.defgoal', 'v', None, 0.0),
+        ('settings.goal_spring', 'sim_parms.goalspring', 'v', None, 1.0),
+        ('settings.goal_friction', 'sim_parms.goalfrict', 'v', None, 0.0),
+        ('settings.internal_friction', 'sim_parms.velocity_smooth', 'v', None, 0.0),
+        ('settings.collider_friction', 'sim_parms.collider_friction', 'v', None, 0.0),
+        ('settings.density_target', 'sim_parms.density_target', 'v', None, 0.0),
+        ('settings.density_strength', 'sim_parms.density_strength', 'v', None, 0.0),
+        ('settings.mass', 'sim_parms.mass', 'v', None, 0.3),
+        ('settings.vertex_group_mass', 'sim_parms.vgroup_mass', 'g', None, ''),
+        ('settings.gravity', 'sim_parms.gravity', 'v', None, (0.0, 0.0, -9.81)),
+        ('settings.air_damping', 'sim_parms.Cvi', 'v', None, 1.0),
+        ('settings.pin_stiffness', 'sim_parms.goalspring', 'v', None, 1.0),
+        ('settings.quality', 'sim_parms.stepsPerFrame', 'v', None, 5),
+        ('settings.time_scale', 'sim_parms.time_scale', 'v', None, 1.0),
+        ('settings.vertex_group_shrink', 'sim_parms.vgroup_shrink', 'g', None, ''),
+        ('settings.shrink_min', 'sim_parms.shrink_max', 'v', None, 0.0),
+        ('settings.shrink_max', 'sim_parms.shrink_max', 'v', None, 0.0),
+        ('settings.voxel_cell_size', 'sim_parms.voxel_cell_size', 'v', None, 0.1),
+        ('settings.tension_damping', 'sim_parms.tension_damp', 'v', None, 5.0),
+        ('settings.compression_damping', 'sim_parms.compression_damp', 'v', None, 5.0),
+        ('settings.shear_damping', 'sim_parms.shear_damp', 'v', None, 5.0),
+        ('settings.tension_stiffness', 'sim_parms.max_tension', 'v', None, 15.0),
+        ('settings.tension_stiffness_max', 'sim_parms.max_tension', 'v', None, 15.0),
+        ('settings.compression_stiffness', 'sim_parms.compression', 'v', None, 15.0),
+        ('settings.compression_stiffness_max', 'sim_parms.max_compression', 'v', None, 15.0),
+        ('settings.shear_stiffness', 'sim_parms.max_shear', 'v', None, 5.0),
+        ('settings.shear_stiffness_max', 'sim_parms.max_shear', 'v', None, 5.0),
+        ('settings.sewing_force_max', 'sim_parms.max_sewing', 'v', None, 0.0),
+        ('settings.vertex_group_structural_stiffness', 'sim_parms.vgroup_struct', 'g', None, ''),
+        ('settings.vertex_group_shear_stiffness', 'sim_parms.vgroup_shear', 'g', None, ''),
+        ('settings.bending_stiffness', 'sim_parms.bending', 'v', None, 0.5),
+        ('settings.bending_stiffness_max', 'sim_parms.max_bend', 'v', None, 0.5),
+        ('settings.bending_damping', 'sim_parms.bending_damping', 'v', None, 0.5),
+        ('settings.use_sewing_springs', 'sim_parms.flags', 'b', (16384, False), False),
+        ('settings.vertex_group_bending', 'sim_parms.vgroup_bend', 'g', None, ''),
+        ('settings.use_dynamic_mesh', 'sim_parms.flags', 'b', (32768, False), False),
+        ('settings.bending_model', 'sim_parms.bending_model', 'e', (0, {0: 'LINEAR', 1: 'ANGULAR'}), 'ANGULAR'),
+        ('settings.use_internal_springs', 'sim_parms.flags', 'b', (128, False), False),
+        ('settings.internal_spring_normal_check', 'sim_parms.flags', 'b', (512, False), True),
+        ('settings.internal_spring_max_length', 'sim_parms.internal_spring_max_length', 'v', None, 0.0),
+        ('settings.internal_spring_max_diversion', 'sim_parms.internal_spring_max_diversion', 'v', None, 0.7853982),
+        ('settings.internal_tension_stiffness', 'sim_parms.internal_tension', 'v', None, 15.0),
+        ('settings.internal_tension_stiffness_max', 'sim_parms.max_internal_tension', 'v', None, 15.0),
+        ('settings.internal_compression_stiffness', 'sim_parms.internal_compression', 'v', None, 15.0),
+        ('settings.internal_compression_stiffness_max', 'sim_parms.max_internal_compression', 'v', None, 15.0),
+        ('settings.vertex_group_intern', 'sim_parms.vgroup_intern', 'g', None, ''),
+        ('settings.use_pressure', 'sim_parms.flags', 'b', (32, False), False),
+        ('settings.use_pressure_volume', 'sim_parms.flags', 'b', (64, False), False),
+        ('settings.uniform_pressure_force', 'sim_parms.uniform_pressure_force', 'v', None, 0.0),
+        ('settings.target_volume', 'sim_parms.target_volume', 'v', None, 0.0),
+        ('settings.pressure_factor', 'sim_parms.pressure_factor', 'v', None, 1.0),
+        ('settings.fluid_density', 'sim_parms.fluid_density', 'v', None, 0.0),
+        ('settings.vertex_group_pressure', 'sim_parms.vgroup_pressure', 'g', None, ''),
+        ('collision_settings.use_collision', 'coll_parms.flags', 'b', (2, False), True),
+        ('collision_settings.distance_min', 'coll_parms.epsilon', 'v', None, 0.015),
+        ('collision_settings.friction', 'coll_parms.friction', 'v', None, 5.0),
+        ('collision_settings.damping', 'coll_parms.damping', 'v', None, 0.0),
+        ('collision_settings.collision_quality', 'coll_parms.loop_count', 'v', None, 2),
+        ('collision_settings.impulse_clamp', 'coll_parms.clamp', 'v', None, 0.0),
+        ('collision_settings.use_self_collision', 'coll_parms.flags', 'b', (4, False), False),
+        ('collision_settings.self_distance_min', 'coll_parms.selfepsilon', 'v', None, 0.015),
+        ('collision_settings.self_friction', 'coll_parms.self_friction', 'v', None, 5.0),
+        ('collision_settings.collection', 'coll_parms.group', 'r', None, None),
+        ('collision_settings.vertex_group_self_collisions', 'coll_parms.vgroup_selfcol', 'g', None, ''),
+        ('collision_settings.vertex_group_object_collisions', 'coll_parms.vgroup_objcol', 'g', None, ''),
+        ('collision_settings.self_impulse_clamp', 'coll_parms.self_clamp', 'v', None, 0.0),
+        ('settings.effector_weights.apply_to_hair_growing', 'sim_parms.effector_weights.flag', 'b', (1, False), False),
+        ('settings.effector_weights.collection', 'sim_parms.effector_weights.group', 'r', None, None),
+        ('settings.effector_weights.gravity', 'sim_parms.effector_weights.global_gravity', 'v', None, 1.0),
+        ('settings.effector_weights.all', 'sim_parms.effector_weights.weight.0', 'v', None, 1.0),
+        ('settings.effector_weights.force', 'sim_parms.effector_weights.weight.1', 'v', None, 1.0),
+        ('settings.effector_weights.vortex', 'sim_parms.effector_weights.weight.2', 'v', None, 1.0),
+        ('settings.effector_weights.magnetic', 'sim_parms.effector_weights.weight.3', 'v', None, 1.0),
+        ('settings.effector_weights.wind', 'sim_parms.effector_weights.weight.4', 'v', None, 1.0),
+        ('settings.effector_weights.curve_guide', 'sim_parms.effector_weights.weight.5', 'v', None, 1.0),
+        ('settings.effector_weights.texture', 'sim_parms.effector_weights.weight.6', 'v', None, 1.0),
+        ('settings.effector_weights.harmonic', 'sim_parms.effector_weights.weight.7', 'v', None, 1.0),
+        ('settings.effector_weights.charge', 'sim_parms.effector_weights.weight.8', 'v', None, 1.0),
+        ('settings.effector_weights.lennardjones', 'sim_parms.effector_weights.weight.9', 'v', None, 1.0),
+        ('settings.effector_weights.boid', 'sim_parms.effector_weights.weight.10', 'v', None, 1.0),
+        ('settings.effector_weights.turbulence', 'sim_parms.effector_weights.weight.11', 'v', None, 1.0),
+        ('settings.effector_weights.drag', 'sim_parms.effector_weights.weight.12', 'v', None, 1.0),
+        ('settings.effector_weights.smokeflow', 'sim_parms.effector_weights.weight.13', 'v', None, 1.0),
     ),
     'MOD/CORRECTIVE_SMOOTH': (
         ('factor', 'lambda_', 'v', None, 0.5),
@@ -3728,6 +4646,7 @@ FIELD_MAPS = {
         ('use_edge_sharp', 'flags', 'b', (4, False), True),
     ),
     'MOD/EXPLODE': (
+        ('vertex_group', 'vgroup', 'g', None, ''),
         ('protect', 'protect', 'v', None, 0.0),
         ('use_edge_cut', 'flag', 'b', (4, False), False),
         ('show_unborn', 'flag', 'b', (8, False), True),
@@ -3736,6 +4655,554 @@ FIELD_MAPS = {
         ('use_size', 'flag', 'b', (2, False), False),
         ('particle_uv', 'uvname', 's', None, ''),
         ('invert_vertex_group', 'flag', 'b', (64, False), False),
+    ),
+    'MOD/GREASE_PENCIL_ARMATURE': (
+        ('vertex_group_name', 'influence.vertex_group_name', 's', None, ''),
+        ('invert_vertex_group', 'influence.flag', 'b', (64, False), False),
+        ('open_influence_panel', 'modifier.layout_panel_open_flag', 'b', (1, False), False),
+        ('object', 'object', 'r', None, None),
+        ('use_bone_envelopes', 'deformflag', 'b', (2, False), False),
+        ('use_vertex_groups', 'deformflag', 'b', (1, False), True),
+        ('use_deform_preserve_volume', 'deformflag', 'b', (4, False), False),
+    ),
+    'MOD/GREASE_PENCIL_ARRAY': (
+        ('tree_node_filter', 'influence.layer_name', 's', None, ''),
+        ('use_layer_pass_filter', 'influence.flag', 'b', (2, False), False),
+        ('layer_pass_filter', 'influence.layer_pass', 'v', None, 0),
+        ('invert_layer_filter', 'influence.flag', 'b', (1, False), False),
+        ('invert_layer_pass_filter', 'influence.flag', 'b', (4, False), False),
+        ('use_layer_group_filter', 'influence.flag', 'b', (256, False), False),
+        ('use_material_pass_filter', 'influence.flag', 'b', (16, False), False),
+        ('material_pass_filter', 'influence.material_pass', 'v', None, 0),
+        ('invert_material_filter', 'influence.flag', 'b', (8, False), False),
+        ('invert_material_pass_filter', 'influence.flag', 'b', (32, False), False),
+        ('open_constant_offset_panel', 'modifier.layout_panel_open_flag', 'b', (1, False), False),
+        ('open_relative_offset_panel', 'modifier.layout_panel_open_flag', 'b', (2, False), False),
+        ('open_object_offset_panel', 'modifier.layout_panel_open_flag', 'b', (4, False), False),
+        ('open_randomize_panel', 'modifier.layout_panel_open_flag', 'b', (8, False), False),
+        ('open_influence_panel', 'modifier.layout_panel_open_flag', 'b', (16, False), False),
+        ('count', 'count', 'v', None, 2),
+        ('offset_object', 'object', 'r', None, None),
+        ('constant_offset', 'offset', 'v', None, (0.0, 0.0, 0.0)),
+        ('relative_offset', 'shift', 'v', None, (1.0, 0.0, 0.0)),
+        ('random_offset', 'rnd_offset', 'v', None, (0.0, 0.0, 0.0)),
+        ('random_rotation', 'rnd_rot', 'v', None, (0.0, 0.0, 0.0)),
+        ('random_scale', 'rnd_scale', 'v', None, (0.0, 0.0, 0.0)),
+        ('seed', 'seed', 'v', None, 1),
+        ('replace_material', 'mat_rpl', 'v', None, 0),
+        ('use_constant_offset', 'flag', 'b', (128, False), False),
+        ('use_object_offset', 'flag', 'b', (512, False), False),
+        ('use_relative_offset', 'flag', 'b', (256, False), True),
+        ('use_uniform_random_scale', 'flag', 'b', (1024, False), False),
+    ),
+    'MOD/GREASE_PENCIL_BUILD': (
+        ('tree_node_filter', 'influence.layer_name', 's', None, ''),
+        ('use_layer_pass_filter', 'influence.flag', 'b', (2, False), False),
+        ('layer_pass_filter', 'influence.layer_pass', 'v', None, 0),
+        ('invert_layer_filter', 'influence.flag', 'b', (1, False), False),
+        ('invert_layer_pass_filter', 'influence.flag', 'b', (4, False), False),
+        ('use_layer_group_filter', 'influence.flag', 'b', (256, False), False),
+        ('use_material_pass_filter', 'influence.flag', 'b', (16, False), False),
+        ('material_pass_filter', 'influence.material_pass', 'v', None, 0),
+        ('invert_material_filter', 'influence.flag', 'b', (8, False), False),
+        ('invert_material_pass_filter', 'influence.flag', 'b', (32, False), False),
+        ('open_influence_panel', 'modifier.layout_panel_open_flag', 'b', (1, False), False),
+        ('open_frame_range_panel', 'modifier.layout_panel_open_flag', 'b', (2, False), False),
+        ('open_fading_panel', 'modifier.layout_panel_open_flag', 'b', (4, False), False),
+        ('mode', 'mode', 'e', (0, {0: 'SEQUENTIAL', 1: 'CONCURRENT', 2: 'ADDITIVE'}), 'SEQUENTIAL'),
+        ('transition', 'transition', 'e', (0, {0: 'GROW', 1: 'SHRINK', 2: 'FADE'}), 'GROW'),
+        ('start_delay', 'start_delay', 'v', None, 0.0),
+        ('length', 'length', 'v', None, 100.0),
+        ('concurrent_time_alignment', 'time_alignment', 'e', (0, {0: 'START', 1: 'END'}), 'START'),
+        ('time_mode', 'time_mode', 'e', (3, {0: 'FRAMES', 1: 'PERCENTAGE', 2: 'DRAWSPEED'}), 'FRAMES'),
+        ('speed_factor', 'speed_fac', 'v', None, 1.2),
+        ('speed_maxgap', 'speed_maxgap', 'v', None, 0.5),
+        ('use_restrict_frame_range', 'flag', 'b', (1, False), False),
+        ('use_percentage', 'time_mode', 'b', (1, False), False),
+        ('percentage_factor', 'percentage_fac', 'v', None, 0.0),
+        ('frame_start', 'start_frame', 'v', None, 1.0),
+        ('frame_end', 'end_frame', 'v', None, 125.0),
+        ('use_fading', 'flag', 'b', (16384, False), False),
+        ('fade_factor', 'fade_fac', 'v', None, 0.0),
+        ('target_vertex_group', 'target_vgname', 's', None, ''),
+        ('fade_opacity_strength', 'fade_opacity_strength', 'v', None, 0.0),
+        ('fade_thickness_strength', 'fade_thickness_strength', 'v', None, 0.0),
+        ('object', 'object', 'r', None, None),
+    ),
+    'MOD/GREASE_PENCIL_COLOR': (
+        ('tree_node_filter', 'influence.layer_name', 's', None, ''),
+        ('use_layer_pass_filter', 'influence.flag', 'b', (2, False), False),
+        ('layer_pass_filter', 'influence.layer_pass', 'v', None, 0),
+        ('invert_layer_filter', 'influence.flag', 'b', (1, False), False),
+        ('invert_layer_pass_filter', 'influence.flag', 'b', (4, False), False),
+        ('use_layer_group_filter', 'influence.flag', 'b', (256, False), False),
+        ('use_material_pass_filter', 'influence.flag', 'b', (16, False), False),
+        ('material_pass_filter', 'influence.material_pass', 'v', None, 0),
+        ('invert_material_filter', 'influence.flag', 'b', (8, False), False),
+        ('invert_material_pass_filter', 'influence.flag', 'b', (32, False), False),
+        ('use_custom_curve', 'influence.flag', 'b', (128, False), False),
+        ('open_influence_panel', 'modifier.layout_panel_open_flag', 'b', (1, False), False),
+        ('color_mode', 'color_mode', 'e', (0, {0: 'STROKE', 1: 'FILL', 2: 'BOTH'}), 'BOTH'),
+        ('hue', 'hsv.0', 'v', None, 0.5),
+        ('saturation', 'hsv.1', 'v', None, 1.0),
+        ('value', 'hsv.2', 'v', None, 1.0),
+    ),
+    'MOD/GREASE_PENCIL_DASH': (
+        ('tree_node_filter', 'influence.layer_name', 's', None, ''),
+        ('use_layer_pass_filter', 'influence.flag', 'b', (2, False), False),
+        ('layer_pass_filter', 'influence.layer_pass', 'v', None, 0),
+        ('invert_layer_filter', 'influence.flag', 'b', (1, False), False),
+        ('invert_layer_pass_filter', 'influence.flag', 'b', (4, False), False),
+        ('use_layer_group_filter', 'influence.flag', 'b', (256, False), False),
+        ('use_material_pass_filter', 'influence.flag', 'b', (16, False), False),
+        ('material_pass_filter', 'influence.material_pass', 'v', None, 0),
+        ('invert_material_filter', 'influence.flag', 'b', (8, False), False),
+        ('invert_material_pass_filter', 'influence.flag', 'b', (32, False), False),
+        ('open_influence_panel', 'modifier.layout_panel_open_flag', 'b', (1, False), False),
+        ('segment_active_index', 'segment_active_index', 'v', None, 0),
+        ('dash_offset', 'dash_offset', 'v', None, 0),
+    ),
+    'MOD/GREASE_PENCIL_ENVELOPE': (
+        ('tree_node_filter', 'influence.layer_name', 's', None, ''),
+        ('use_layer_pass_filter', 'influence.flag', 'b', (2, False), False),
+        ('layer_pass_filter', 'influence.layer_pass', 'v', None, 0),
+        ('invert_layer_filter', 'influence.flag', 'b', (1, False), False),
+        ('invert_layer_pass_filter', 'influence.flag', 'b', (4, False), False),
+        ('use_layer_group_filter', 'influence.flag', 'b', (256, False), False),
+        ('use_material_pass_filter', 'influence.flag', 'b', (16, False), False),
+        ('material_pass_filter', 'influence.material_pass', 'v', None, 0),
+        ('invert_material_filter', 'influence.flag', 'b', (8, False), False),
+        ('invert_material_pass_filter', 'influence.flag', 'b', (32, False), False),
+        ('vertex_group_name', 'influence.vertex_group_name', 's', None, ''),
+        ('invert_vertex_group', 'influence.flag', 'b', (64, False), False),
+        ('open_influence_panel', 'modifier.layout_panel_open_flag', 'b', (1, False), False),
+        ('mode', 'mode', 'e', (0, {0: 'DEFORM', 1: 'SEGMENTS', 2: 'FILLS'}), 'SEGMENTS'),
+        ('spread', 'spread', 'v', None, 10),
+        ('mat_nr', 'mat_nr', 'v', None, -1),
+        ('thickness', 'thickness', 'v', None, 1.0),
+        ('strength', 'strength', 'v', None, 1.0),
+        ('skip', 'skip', 'v', None, 0),
+    ),
+    'MOD/GREASE_PENCIL_HOOK': (
+        ('tree_node_filter', 'influence.layer_name', 's', None, ''),
+        ('use_layer_pass_filter', 'influence.flag', 'b', (2, False), False),
+        ('layer_pass_filter', 'influence.layer_pass', 'v', None, 0),
+        ('invert_layer_filter', 'influence.flag', 'b', (1, False), False),
+        ('invert_layer_pass_filter', 'influence.flag', 'b', (4, False), False),
+        ('use_layer_group_filter', 'influence.flag', 'b', (256, False), False),
+        ('use_material_pass_filter', 'influence.flag', 'b', (16, False), False),
+        ('material_pass_filter', 'influence.material_pass', 'v', None, 0),
+        ('invert_material_filter', 'influence.flag', 'b', (8, False), False),
+        ('invert_material_pass_filter', 'influence.flag', 'b', (32, False), False),
+        ('vertex_group_name', 'influence.vertex_group_name', 's', None, ''),
+        ('invert_vertex_group', 'influence.flag', 'b', (64, False), False),
+        ('use_custom_curve', 'influence.flag', 'b', (128, False), False),
+        ('open_influence_panel', 'modifier.layout_panel_open_flag', 'b', (1, False), False),
+        ('open_falloff_panel', 'modifier.layout_panel_open_flag', 'b', (2, False), False),
+        ('object', 'object', 'r', None, None),
+        ('subtarget', 'subtarget', 's', None, ''),
+        ('strength', 'force', 'v', None, 0.5),
+        ('falloff_type', 'falloff_type', 'e', (0, {0: 'NONE', 1: 'CURVE', 2: 'SHARP', 3: 'SMOOTH', 4: 'ROOT', 5: 'LINEAR', 6: 'CONSTANT', 7: 'SPHERE', 8: 'INVERSE_SQUARE'}), 'SMOOTH'),
+        ('falloff_radius', 'falloff', 'v', None, 0.0),
+        ('center', 'cent', 'v', None, (0.0, 0.0, 0.0)),
+        ('use_falloff_uniform', 'flag', 'b', (1, False), False),
+    ),
+    'MOD/GREASE_PENCIL_LATTICE': (
+        ('tree_node_filter', 'influence.layer_name', 's', None, ''),
+        ('use_layer_pass_filter', 'influence.flag', 'b', (2, False), False),
+        ('layer_pass_filter', 'influence.layer_pass', 'v', None, 0),
+        ('invert_layer_filter', 'influence.flag', 'b', (1, False), False),
+        ('invert_layer_pass_filter', 'influence.flag', 'b', (4, False), False),
+        ('use_layer_group_filter', 'influence.flag', 'b', (256, False), False),
+        ('use_material_pass_filter', 'influence.flag', 'b', (16, False), False),
+        ('material_pass_filter', 'influence.material_pass', 'v', None, 0),
+        ('invert_material_filter', 'influence.flag', 'b', (8, False), False),
+        ('invert_material_pass_filter', 'influence.flag', 'b', (32, False), False),
+        ('vertex_group_name', 'influence.vertex_group_name', 's', None, ''),
+        ('invert_vertex_group', 'influence.flag', 'b', (64, False), False),
+        ('open_influence_panel', 'modifier.layout_panel_open_flag', 'b', (1, False), False),
+        ('object', 'object', 'r', None, None),
+        ('strength', 'strength', 'v', None, 1.0),
+    ),
+    'MOD/GREASE_PENCIL_LENGTH': (
+        ('tree_node_filter', 'influence.layer_name', 's', None, ''),
+        ('use_layer_pass_filter', 'influence.flag', 'b', (2, False), False),
+        ('layer_pass_filter', 'influence.layer_pass', 'v', None, 0),
+        ('invert_layer_filter', 'influence.flag', 'b', (1, False), False),
+        ('invert_layer_pass_filter', 'influence.flag', 'b', (4, False), False),
+        ('use_layer_group_filter', 'influence.flag', 'b', (256, False), False),
+        ('use_material_pass_filter', 'influence.flag', 'b', (16, False), False),
+        ('material_pass_filter', 'influence.material_pass', 'v', None, 0),
+        ('invert_material_filter', 'influence.flag', 'b', (8, False), False),
+        ('invert_material_pass_filter', 'influence.flag', 'b', (32, False), False),
+        ('open_random_panel', 'modifier.layout_panel_open_flag', 'b', (1, False), False),
+        ('open_curvature_panel', 'modifier.layout_panel_open_flag', 'b', (2, False), False),
+        ('open_influence_panel', 'modifier.layout_panel_open_flag', 'b', (4, False), False),
+        ('start_factor', 'start_fac', 'v', None, 0.1),
+        ('end_factor', 'end_fac', 'v', None, 0.1),
+        ('start_length', 'start_fac', 'v', None, 0.1),
+        ('end_length', 'end_fac', 'v', None, 0.1),
+        ('random_start_factor', 'rand_start_fac', 'v', None, 0.0),
+        ('random_end_factor', 'rand_end_fac', 'v', None, 0.0),
+        ('random_offset', 'rand_offset', 'v', None, 0.0),
+        ('use_random', 'flag', 'b', (64, False), False),
+        ('seed', 'seed', 'v', None, 0),
+        ('step', 'step', 'v', None, 4),
+        ('overshoot_factor', 'overshoot_fac', 'v', None, 0.1),
+        ('mode', 'mode', 'e', (0, {0: 'RELATIVE', 1: 'ABSOLUTE'}), 'RELATIVE'),
+        ('use_curvature', 'flag', 'b', (16, False), True),
+        ('invert_curvature', 'flag', 'b', (32, False), False),
+        ('point_density', 'point_density', 'v', None, 30.0),
+        ('segment_influence', 'segment_influence', 'v', None, 0.0),
+        ('max_angle', 'max_angle', 'v', None, 2.96706),
+    ),
+    'MOD/GREASE_PENCIL_MIRROR': (
+        ('tree_node_filter', 'influence.layer_name', 's', None, ''),
+        ('use_layer_pass_filter', 'influence.flag', 'b', (2, False), False),
+        ('layer_pass_filter', 'influence.layer_pass', 'v', None, 0),
+        ('invert_layer_filter', 'influence.flag', 'b', (1, False), False),
+        ('invert_layer_pass_filter', 'influence.flag', 'b', (4, False), False),
+        ('use_layer_group_filter', 'influence.flag', 'b', (256, False), False),
+        ('use_material_pass_filter', 'influence.flag', 'b', (16, False), False),
+        ('material_pass_filter', 'influence.material_pass', 'v', None, 0),
+        ('invert_material_filter', 'influence.flag', 'b', (8, False), False),
+        ('invert_material_pass_filter', 'influence.flag', 'b', (32, False), False),
+        ('open_influence_panel', 'modifier.layout_panel_open_flag', 'b', (1, False), False),
+        ('object', 'object', 'r', None, None),
+        ('use_axis_x', 'flag', 'b', (1, False), True),
+        ('use_axis_y', 'flag', 'b', (2, False), False),
+        ('use_axis_z', 'flag', 'b', (4, False), False),
+    ),
+    'MOD/GREASE_PENCIL_MULTIPLY': (
+        ('tree_node_filter', 'influence.layer_name', 's', None, ''),
+        ('use_layer_pass_filter', 'influence.flag', 'b', (2, False), False),
+        ('layer_pass_filter', 'influence.layer_pass', 'v', None, 0),
+        ('invert_layer_filter', 'influence.flag', 'b', (1, False), False),
+        ('invert_layer_pass_filter', 'influence.flag', 'b', (4, False), False),
+        ('use_layer_group_filter', 'influence.flag', 'b', (256, False), False),
+        ('use_material_pass_filter', 'influence.flag', 'b', (16, False), False),
+        ('material_pass_filter', 'influence.material_pass', 'v', None, 0),
+        ('invert_material_filter', 'influence.flag', 'b', (8, False), False),
+        ('invert_material_pass_filter', 'influence.flag', 'b', (32, False), False),
+        ('open_fading_panel', 'modifier.layout_panel_open_flag', 'b', (2, False), False),
+        ('open_influence_panel', 'modifier.layout_panel_open_flag', 'b', (1, False), False),
+        ('use_fade', 'flag', 'b', (4, False), False),
+        ('duplicates', 'duplications', 'v', None, 3),
+        ('distance', 'distance', 'v', None, 0.1),
+        ('offset', 'offset', 'v', None, 0.0),
+        ('fading_thickness', 'fading_thickness', 'v', None, 0.5),
+        ('fading_opacity', 'fading_opacity', 'v', None, 0.5),
+        ('fading_center', 'fading_center', 'v', None, 0.5),
+    ),
+    'MOD/GREASE_PENCIL_NOISE': (
+        ('tree_node_filter', 'influence.layer_name', 's', None, ''),
+        ('use_layer_pass_filter', 'influence.flag', 'b', (2, False), False),
+        ('layer_pass_filter', 'influence.layer_pass', 'v', None, 0),
+        ('invert_layer_filter', 'influence.flag', 'b', (1, False), False),
+        ('invert_layer_pass_filter', 'influence.flag', 'b', (4, False), False),
+        ('use_layer_group_filter', 'influence.flag', 'b', (256, False), False),
+        ('use_material_pass_filter', 'influence.flag', 'b', (16, False), False),
+        ('material_pass_filter', 'influence.material_pass', 'v', None, 0),
+        ('invert_material_filter', 'influence.flag', 'b', (8, False), False),
+        ('invert_material_pass_filter', 'influence.flag', 'b', (32, False), False),
+        ('vertex_group_name', 'influence.vertex_group_name', 's', None, ''),
+        ('invert_vertex_group', 'influence.flag', 'b', (64, False), False),
+        ('use_custom_curve', 'influence.flag', 'b', (128, False), False),
+        ('open_influence_panel', 'modifier.layout_panel_open_flag', 'b', (1, False), False),
+        ('open_random_panel', 'modifier.layout_panel_open_flag', 'b', (2, False), False),
+        ('factor', 'factor', 'v', None, 0.5),
+        ('factor_strength', 'factor_strength', 'v', None, 0.0),
+        ('factor_thickness', 'factor_thickness', 'v', None, 0.0),
+        ('factor_uvs', 'factor_uvs', 'v', None, 0.0),
+        ('use_random', 'flag', 'b', (1, False), True),
+        ('seed', 'seed', 'v', None, 1),
+        ('noise_scale', 'noise_scale', 'v', None, 0.0),
+        ('noise_offset', 'noise_offset', 'v', None, 0.0),
+        ('step', 'step', 'v', None, 4),
+        ('random_mode', 'noise_mode', 'e', (0, {0: 'STEP', 1: 'KEYFRAME'}), 'STEP'),
+    ),
+    'MOD/GREASE_PENCIL_OFFSET': (
+        ('tree_node_filter', 'influence.layer_name', 's', None, ''),
+        ('use_layer_pass_filter', 'influence.flag', 'b', (2, False), False),
+        ('layer_pass_filter', 'influence.layer_pass', 'v', None, 0),
+        ('invert_layer_filter', 'influence.flag', 'b', (1, False), False),
+        ('invert_layer_pass_filter', 'influence.flag', 'b', (4, False), False),
+        ('use_layer_group_filter', 'influence.flag', 'b', (256, False), False),
+        ('use_material_pass_filter', 'influence.flag', 'b', (16, False), False),
+        ('material_pass_filter', 'influence.material_pass', 'v', None, 0),
+        ('invert_material_filter', 'influence.flag', 'b', (8, False), False),
+        ('invert_material_pass_filter', 'influence.flag', 'b', (32, False), False),
+        ('vertex_group_name', 'influence.vertex_group_name', 's', None, ''),
+        ('invert_vertex_group', 'influence.flag', 'b', (64, False), False),
+        ('open_general_panel', 'modifier.layout_panel_open_flag', 'b', (1, False), False),
+        ('open_influence_panel', 'modifier.layout_panel_open_flag', 'b', (2, False), False),
+        ('offset_mode', 'offset_mode', 'e', (0, {0: 'RANDOM', 1: 'LAYER', 2: 'MATERIAL', 3: 'STROKE'}), 'RANDOM'),
+        ('location', 'loc', 'v', None, (0.0, 0.0, 0.0)),
+        ('rotation', 'rot', 'v', None, (0.0, 0.0, 0.0)),
+        ('scale', 'scale', 'v', None, (0.0, 0.0, 0.0)),
+        ('stroke_location', 'stroke_loc', 'v', None, (0.0, 0.0, 0.0)),
+        ('stroke_rotation', 'stroke_rot', 'v', None, (0.0, 0.0, 0.0)),
+        ('stroke_scale', 'stroke_scale', 'v', None, (0.0, 0.0, 0.0)),
+        ('seed', 'seed', 'v', None, 0),
+        ('stroke_step', 'stroke_step', 'v', None, 1),
+        ('stroke_start_offset', 'stroke_start_offset', 'v', None, 0),
+        ('use_uniform_random_scale', 'flag', 'b', (1, False), False),
+    ),
+    'MOD/GREASE_PENCIL_OPACITY': (
+        ('tree_node_filter', 'influence.layer_name', 's', None, ''),
+        ('use_layer_pass_filter', 'influence.flag', 'b', (2, False), False),
+        ('layer_pass_filter', 'influence.layer_pass', 'v', None, 0),
+        ('invert_layer_filter', 'influence.flag', 'b', (1, False), False),
+        ('invert_layer_pass_filter', 'influence.flag', 'b', (4, False), False),
+        ('use_layer_group_filter', 'influence.flag', 'b', (256, False), False),
+        ('use_material_pass_filter', 'influence.flag', 'b', (16, False), False),
+        ('material_pass_filter', 'influence.material_pass', 'v', None, 0),
+        ('invert_material_filter', 'influence.flag', 'b', (8, False), False),
+        ('invert_material_pass_filter', 'influence.flag', 'b', (32, False), False),
+        ('vertex_group_name', 'influence.vertex_group_name', 's', None, ''),
+        ('invert_vertex_group', 'influence.flag', 'b', (64, False), False),
+        ('use_custom_curve', 'influence.flag', 'b', (128, False), False),
+        ('open_influence_panel', 'modifier.layout_panel_open_flag', 'b', (1, False), False),
+        ('color_mode', 'color_mode', 'e', (0, {0: 'STROKE', 1: 'FILL', 2: 'BOTH', 3: 'HARDNESS'}), 'BOTH'),
+        ('color_factor', 'color_factor', 'v', None, 1.0),
+        ('hardness_factor', 'hardness_factor', 'v', None, 1.0),
+        ('use_weight_as_factor', 'flag', 'b', (1, False), False),
+        ('use_uniform_opacity', 'flag', 'b', (2, False), False),
+    ),
+    'MOD/GREASE_PENCIL_OUTLINE': (
+        ('tree_node_filter', 'influence.layer_name', 's', None, ''),
+        ('use_layer_pass_filter', 'influence.flag', 'b', (2, False), False),
+        ('layer_pass_filter', 'influence.layer_pass', 'v', None, 0),
+        ('invert_layer_filter', 'influence.flag', 'b', (1, False), False),
+        ('invert_layer_pass_filter', 'influence.flag', 'b', (4, False), False),
+        ('use_layer_group_filter', 'influence.flag', 'b', (256, False), False),
+        ('use_material_pass_filter', 'influence.flag', 'b', (16, False), False),
+        ('material_pass_filter', 'influence.material_pass', 'v', None, 0),
+        ('invert_material_filter', 'influence.flag', 'b', (8, False), False),
+        ('invert_material_pass_filter', 'influence.flag', 'b', (32, False), False),
+        ('open_influence_panel', 'modifier.layout_panel_open_flag', 'b', (1, False), False),
+        ('thickness', 'thickness', 'v', None, 1),
+        ('sample_length', 'sample_length', 'v', None, 0.0),
+        ('subdivision', 'subdiv', 'v', None, 3),
+        ('use_keep_shape', 'flag', 'b', (1, False), True),
+        ('object', 'object', 'r', None, None),
+    ),
+    'MOD/GREASE_PENCIL_SHRINKWRAP': (
+        ('tree_node_filter', 'influence.layer_name', 's', None, ''),
+        ('use_layer_pass_filter', 'influence.flag', 'b', (2, False), False),
+        ('layer_pass_filter', 'influence.layer_pass', 'v', None, 0),
+        ('invert_layer_filter', 'influence.flag', 'b', (1, False), False),
+        ('invert_layer_pass_filter', 'influence.flag', 'b', (4, False), False),
+        ('use_layer_group_filter', 'influence.flag', 'b', (256, False), False),
+        ('use_material_pass_filter', 'influence.flag', 'b', (16, False), False),
+        ('material_pass_filter', 'influence.material_pass', 'v', None, 0),
+        ('invert_material_filter', 'influence.flag', 'b', (8, False), False),
+        ('invert_material_pass_filter', 'influence.flag', 'b', (32, False), False),
+        ('vertex_group_name', 'influence.vertex_group_name', 's', None, ''),
+        ('invert_vertex_group', 'influence.flag', 'b', (64, False), False),
+        ('open_influence_panel', 'modifier.layout_panel_open_flag', 'b', (1, False), False),
+        ('wrap_method', 'shrink_type', 'e', (0, {0: 'NEAREST_SURFACEPOINT', 1: 'PROJECT', 2: 'NEAREST_VERTEX', 3: 'TARGET_PROJECT'}), 'NEAREST_SURFACEPOINT'),
+        ('wrap_mode', 'shrink_mode', 'e', (0, {0: 'ON_SURFACE', 1: 'INSIDE', 2: 'OUTSIDE', 3: 'OUTSIDE_SURFACE', 4: 'ABOVE_SURFACE'}), 'ON_SURFACE'),
+        ('cull_face', 'shrink_opts', 'e', (24, {0: 'OFF', 8: 'FRONT', 16: 'BACK'}), 'OFF'),
+        ('target', 'target', 'r', None, None),
+        ('auxiliary_target', 'aux_target', 'r', None, None),
+        ('offset', 'keep_dist', 'v', None, 0.05),
+        ('project_limit', 'proj_limit', 'v', None, 0.0),
+        ('use_project_x', 'proj_axis', 'b', (1, False), False),
+        ('use_project_y', 'proj_axis', 'b', (2, False), False),
+        ('use_project_z', 'proj_axis', 'b', (4, False), False),
+        ('subsurf_levels', 'subsurf_levels', 'v', None, 0),
+        ('use_negative_direction', 'shrink_opts', 'b', (2, False), False),
+        ('use_positive_direction', 'shrink_opts', 'b', (1, False), True),
+        ('use_invert_cull', 'shrink_opts', 'b', (128, False), False),
+        ('smooth_factor', 'smooth_factor', 'v', None, 0.05),
+        ('smooth_step', 'smooth_step', 'v', None, 1),
+    ),
+    'MOD/GREASE_PENCIL_SIMPLIFY': (
+        ('tree_node_filter', 'influence.layer_name', 's', None, ''),
+        ('use_layer_pass_filter', 'influence.flag', 'b', (2, False), False),
+        ('layer_pass_filter', 'influence.layer_pass', 'v', None, 0),
+        ('invert_layer_filter', 'influence.flag', 'b', (1, False), False),
+        ('invert_layer_pass_filter', 'influence.flag', 'b', (4, False), False),
+        ('use_layer_group_filter', 'influence.flag', 'b', (256, False), False),
+        ('use_material_pass_filter', 'influence.flag', 'b', (16, False), False),
+        ('material_pass_filter', 'influence.material_pass', 'v', None, 0),
+        ('invert_material_filter', 'influence.flag', 'b', (8, False), False),
+        ('invert_material_pass_filter', 'influence.flag', 'b', (32, False), False),
+        ('vertex_group_name', 'influence.vertex_group_name', 's', None, ''),
+        ('invert_vertex_group', 'influence.flag', 'b', (64, False), False),
+        ('open_influence_panel', 'modifier.layout_panel_open_flag', 'b', (1, False), False),
+        ('factor', 'factor', 'v', None, 0.0),
+        ('mode', 'mode', 'e', (0, {0: 'FIXED', 1: 'ADAPTIVE', 2: 'SAMPLE', 3: 'MERGE'}), 'FIXED'),
+        ('step', 'step', 'v', None, 1),
+        ('length', 'length', 'v', None, 0.1),
+        ('sharp_threshold', 'sharp_threshold', 'v', None, 0.0),
+        ('distance', 'distance', 'v', None, 0.1),
+    ),
+    'MOD/GREASE_PENCIL_SMOOTH': (
+        ('tree_node_filter', 'influence.layer_name', 's', None, ''),
+        ('use_layer_pass_filter', 'influence.flag', 'b', (2, False), False),
+        ('layer_pass_filter', 'influence.layer_pass', 'v', None, 0),
+        ('invert_layer_filter', 'influence.flag', 'b', (1, False), False),
+        ('invert_layer_pass_filter', 'influence.flag', 'b', (4, False), False),
+        ('use_layer_group_filter', 'influence.flag', 'b', (256, False), False),
+        ('use_material_pass_filter', 'influence.flag', 'b', (16, False), False),
+        ('material_pass_filter', 'influence.material_pass', 'v', None, 0),
+        ('invert_material_filter', 'influence.flag', 'b', (8, False), False),
+        ('invert_material_pass_filter', 'influence.flag', 'b', (32, False), False),
+        ('vertex_group_name', 'influence.vertex_group_name', 's', None, ''),
+        ('invert_vertex_group', 'influence.flag', 'b', (64, False), False),
+        ('use_custom_curve', 'influence.flag', 'b', (128, False), False),
+        ('open_influence_panel', 'modifier.layout_panel_open_flag', 'b', (1, False), False),
+        ('factor', 'factor', 'v', None, 1.0),
+        ('use_edit_position', 'flag', 'b', (1, False), True),
+        ('use_edit_strength', 'flag', 'b', (2, False), False),
+        ('use_edit_thickness', 'flag', 'b', (4, False), False),
+        ('use_edit_uv', 'flag', 'b', (8, False), False),
+        ('step', 'step', 'v', None, 1),
+        ('use_keep_shape', 'flag', 'b', (16, False), False),
+        ('use_smooth_ends', 'flag', 'b', (32, False), False),
+    ),
+    'MOD/GREASE_PENCIL_SUBDIV': (
+        ('tree_node_filter', 'influence.layer_name', 's', None, ''),
+        ('use_layer_pass_filter', 'influence.flag', 'b', (2, False), False),
+        ('layer_pass_filter', 'influence.layer_pass', 'v', None, 0),
+        ('invert_layer_filter', 'influence.flag', 'b', (1, False), False),
+        ('invert_layer_pass_filter', 'influence.flag', 'b', (4, False), False),
+        ('use_layer_group_filter', 'influence.flag', 'b', (256, False), False),
+        ('use_material_pass_filter', 'influence.flag', 'b', (16, False), False),
+        ('material_pass_filter', 'influence.material_pass', 'v', None, 0),
+        ('invert_material_filter', 'influence.flag', 'b', (8, False), False),
+        ('invert_material_pass_filter', 'influence.flag', 'b', (32, False), False),
+        ('open_influence_panel', 'modifier.layout_panel_open_flag', 'b', (1, False), False),
+        ('level', 'level', 'v', None, 1),
+        ('subdivision_type', 'type', 'e', (0, {0: 'CATMULL_CLARK', 1: 'SIMPLE'}), 'CATMULL_CLARK'),
+    ),
+    'MOD/GREASE_PENCIL_TEXTURE': (
+        ('tree_node_filter', 'influence.layer_name', 's', None, ''),
+        ('use_layer_pass_filter', 'influence.flag', 'b', (2, False), False),
+        ('layer_pass_filter', 'influence.layer_pass', 'v', None, 0),
+        ('invert_layer_filter', 'influence.flag', 'b', (1, False), False),
+        ('invert_layer_pass_filter', 'influence.flag', 'b', (4, False), False),
+        ('use_layer_group_filter', 'influence.flag', 'b', (256, False), False),
+        ('use_material_pass_filter', 'influence.flag', 'b', (16, False), False),
+        ('material_pass_filter', 'influence.material_pass', 'v', None, 0),
+        ('invert_material_filter', 'influence.flag', 'b', (8, False), False),
+        ('invert_material_pass_filter', 'influence.flag', 'b', (32, False), False),
+        ('open_influence_panel', 'modifier.layout_panel_open_flag', 'b', (1, False), False),
+        ('uv_offset', 'uv_offset', 'v', None, 0.0),
+        ('uv_scale', 'uv_scale', 'v', None, 1.0),
+        ('alignment_rotation', 'alignment_rotation', 'v', None, 0.0),
+        ('fill_rotation', 'fill_rotation', 'v', None, 0.0),
+        ('fill_offset', 'fill_offset', 'v', None, (0.0, 0.0)),
+        ('fill_scale', 'fill_scale', 'v', None, 1.0),
+        ('fit_method', 'fit_method', 'e', (0, {0: 'FIT_STROKE', 1: 'CONSTANT_LENGTH'}), 'CONSTANT_LENGTH'),
+        ('mode', 'mode', 'e', (0, {0: 'STROKE', 1: 'FILL', 2: 'STROKE_AND_FILL'}), 'STROKE'),
+    ),
+    'MOD/GREASE_PENCIL_THICKNESS': (
+        ('tree_node_filter', 'influence.layer_name', 's', None, ''),
+        ('use_layer_pass_filter', 'influence.flag', 'b', (2, False), False),
+        ('layer_pass_filter', 'influence.layer_pass', 'v', None, 0),
+        ('invert_layer_filter', 'influence.flag', 'b', (1, False), False),
+        ('invert_layer_pass_filter', 'influence.flag', 'b', (4, False), False),
+        ('use_layer_group_filter', 'influence.flag', 'b', (256, False), False),
+        ('use_material_pass_filter', 'influence.flag', 'b', (16, False), False),
+        ('material_pass_filter', 'influence.material_pass', 'v', None, 0),
+        ('invert_material_filter', 'influence.flag', 'b', (8, False), False),
+        ('invert_material_pass_filter', 'influence.flag', 'b', (32, False), False),
+        ('vertex_group_name', 'influence.vertex_group_name', 's', None, ''),
+        ('invert_vertex_group', 'influence.flag', 'b', (64, False), False),
+        ('use_custom_curve', 'influence.flag', 'b', (128, False), False),
+        ('open_influence_panel', 'modifier.layout_panel_open_flag', 'b', (1, False), False),
+        ('thickness', 'thickness', 'v', None, 0.02),
+        ('thickness_factor', 'thickness_fac', 'v', None, 1.0),
+        ('use_weight_factor', 'flag', 'b', (2, False), False),
+        ('use_uniform_thickness', 'flag', 'b', (1, False), False),
+    ),
+    'MOD/GREASE_PENCIL_TIME': (
+        ('tree_node_filter', 'influence.layer_name', 's', None, ''),
+        ('use_layer_pass_filter', 'influence.flag', 'b', (2, False), False),
+        ('layer_pass_filter', 'influence.layer_pass', 'v', None, 0),
+        ('invert_layer_filter', 'influence.flag', 'b', (1, False), False),
+        ('invert_layer_pass_filter', 'influence.flag', 'b', (4, False), False),
+        ('use_layer_group_filter', 'influence.flag', 'b', (256, False), False),
+        ('open_influence_panel', 'modifier.layout_panel_open_flag', 'b', (1, False), False),
+        ('open_custom_range_panel', 'modifier.layout_panel_open_flag', 'b', (2, False), False),
+        ('segment_active_index', 'segment_active_index', 'v', None, 0),
+        ('mode', 'mode', 'e', (0, {0: 'NORMAL', 1: 'REVERSE', 2: 'FIX', 3: 'PINGPONG', 4: 'CHAIN'}), 'NORMAL'),
+        ('offset', 'offset', 'v', None, 1),
+        ('frame_scale', 'frame_scale', 'v', None, 1.0),
+        ('frame_start', 'sfra', 'v', None, 1),
+        ('frame_end', 'efra', 'v', None, 250),
+        ('use_keep_loop', 'flag', 'b', (1, False), True),
+        ('use_custom_frame_range', 'flag', 'b', (2, False), False),
+    ),
+    'MOD/GREASE_PENCIL_TINT': (
+        ('tree_node_filter', 'influence.layer_name', 's', None, ''),
+        ('use_layer_pass_filter', 'influence.flag', 'b', (2, False), False),
+        ('layer_pass_filter', 'influence.layer_pass', 'v', None, 0),
+        ('invert_layer_filter', 'influence.flag', 'b', (1, False), False),
+        ('invert_layer_pass_filter', 'influence.flag', 'b', (4, False), False),
+        ('use_layer_group_filter', 'influence.flag', 'b', (256, False), False),
+        ('use_material_pass_filter', 'influence.flag', 'b', (16, False), False),
+        ('material_pass_filter', 'influence.material_pass', 'v', None, 0),
+        ('invert_material_filter', 'influence.flag', 'b', (8, False), False),
+        ('invert_material_pass_filter', 'influence.flag', 'b', (32, False), False),
+        ('vertex_group_name', 'influence.vertex_group_name', 's', None, ''),
+        ('invert_vertex_group', 'influence.flag', 'b', (64, False), False),
+        ('use_custom_curve', 'influence.flag', 'b', (128, False), False),
+        ('open_influence_panel', 'modifier.layout_panel_open_flag', 'b', (1, False), False),
+        ('color_mode', 'color_mode', 'e', (0, {0: 'STROKE', 1: 'FILL', 2: 'BOTH'}), 'BOTH'),
+        ('factor', 'factor', 'v', None, 0.5),
+        ('tint_mode', 'tint_mode', 'e', (0, {0: 'UNIFORM', 1: 'GRADIENT'}), 'UNIFORM'),
+        ('color', 'color', 'v', None, (1.0, 1.0, 1.0)),
+        ('object', 'object', 'r', None, None),
+        ('radius', 'radius', 'v', None, 1.0),
+        ('use_weight_as_factor', 'flag', 'b', (1, False), False),
+    ),
+    'MOD/GREASE_PENCIL_VERTEX_WEIGHT_ANGLE': (
+        ('tree_node_filter', 'influence.layer_name', 's', None, ''),
+        ('use_layer_pass_filter', 'influence.flag', 'b', (2, False), False),
+        ('layer_pass_filter', 'influence.layer_pass', 'v', None, 0),
+        ('invert_layer_filter', 'influence.flag', 'b', (1, False), False),
+        ('invert_layer_pass_filter', 'influence.flag', 'b', (4, False), False),
+        ('use_layer_group_filter', 'influence.flag', 'b', (256, False), False),
+        ('use_material_pass_filter', 'influence.flag', 'b', (16, False), False),
+        ('material_pass_filter', 'influence.material_pass', 'v', None, 0),
+        ('invert_material_filter', 'influence.flag', 'b', (8, False), False),
+        ('invert_material_pass_filter', 'influence.flag', 'b', (32, False), False),
+        ('vertex_group_name', 'influence.vertex_group_name', 's', None, ''),
+        ('invert_vertex_group', 'influence.flag', 'b', (64, False), False),
+        ('open_influence_panel', 'modifier.layout_panel_open_flag', 'b', (1, False), False),
+        ('target_vertex_group', 'target_vgname', 's', None, ''),
+        ('use_multiply', 'flag', 'b', (32, False), False),
+        ('use_invert_output', 'flag', 'b', (64, False), False),
+        ('angle', 'angle', 'v', None, 0.0),
+        ('axis', 'axis', 'e', (0, {0: 'X', 1: 'Y', 2: 'Z'}), 'Y'),
+        ('space', 'space', 'e', (0, {0: 'LOCAL', 1: 'WORLD'}), 'LOCAL'),
+        ('minimum_weight', 'min_weight', 'v', None, 0.0),
+    ),
+    'MOD/GREASE_PENCIL_VERTEX_WEIGHT_PROXIMITY': (
+        ('tree_node_filter', 'influence.layer_name', 's', None, ''),
+        ('use_layer_pass_filter', 'influence.flag', 'b', (2, False), False),
+        ('layer_pass_filter', 'influence.layer_pass', 'v', None, 0),
+        ('invert_layer_filter', 'influence.flag', 'b', (1, False), False),
+        ('invert_layer_pass_filter', 'influence.flag', 'b', (4, False), False),
+        ('use_layer_group_filter', 'influence.flag', 'b', (256, False), False),
+        ('use_material_pass_filter', 'influence.flag', 'b', (16, False), False),
+        ('material_pass_filter', 'influence.material_pass', 'v', None, 0),
+        ('invert_material_filter', 'influence.flag', 'b', (8, False), False),
+        ('invert_material_pass_filter', 'influence.flag', 'b', (32, False), False),
+        ('vertex_group_name', 'influence.vertex_group_name', 's', None, ''),
+        ('invert_vertex_group', 'influence.flag', 'b', (64, False), False),
+        ('open_influence_panel', 'modifier.layout_panel_open_flag', 'b', (1, False), False),
+        ('use_multiply', 'flag', 'b', (2, False), False),
+        ('use_invert_output', 'flag', 'b', (1, False), False),
+        ('target_vertex_group', 'target_vgname', 's', None, ''),
+        ('object', 'object', 'r', None, None),
+        ('distance_start', 'dist_start', 'v', None, 0.0),
+        ('minimum_weight', 'min_weight', 'v', None, 0.0),
+        ('distance_end', 'dist_end', 'v', None, 20.0),
     ),
     'MOD/HOOK': (
         ('strength', 'force', 'v', None, 1.0),
@@ -3811,6 +5278,14 @@ FIELD_MAPS = {
         ('use_vertex_interpolation', 'read_flag', 'b', (16, False), None),
         ('velocity_scale', 'velocity_scale', 'v', None, 1.0),
     ),
+    'MOD/MESH_TO_VOLUME': (
+        ('object', 'object', 'r', None, None),
+        ('resolution_mode', 'resolution_mode', 'e', (0, {0: 'VOXEL_AMOUNT', 1: 'VOXEL_SIZE'}), 'VOXEL_AMOUNT'),
+        ('voxel_size', 'voxel_size', 'v', None, 0.1),
+        ('voxel_amount', 'voxel_amount', 'v', None, 32),
+        ('interior_band_width', 'interior_band_width', 'v', None, 0.2),
+        ('density', 'density', 'v', None, 1.0),
+    ),
     'MOD/MIRROR': (
         ('use_axis', 'flag', 'B', ((8, 16, 32), False), (True, False, False)),
         ('use_bisect_axis', 'flag', 'B', ((256, 512, 1024), False), (False, False, False)),
@@ -3881,6 +5356,7 @@ FIELD_MAPS = {
         ('random_seed', 'seed', 'v', None, 0),
         ('frame_start', 'bakestart', 'v', None, 1),
         ('frame_end', 'bakeend', 'v', None, 250),
+        ('filepath', 'cachepath', 's', None, None),
     ),
     'MOD/PARTICLE_INSTANCE': (
         ('object', 'ob', 'r', None, None),
@@ -4121,6 +5597,14 @@ FIELD_MAPS = {
         ('mask_tex_map_object', 'mask_tex_map_obj', 'r', None, None),
         ('mask_tex_map_bone', 'mask_tex_map_bone', 's', None, ''),
     ),
+    'MOD/VOLUME_DISPLACE': (
+        ('strength', 'strength', 'v', None, 0.5),
+        ('texture', 'texture', 'r', None, None),
+        ('texture_map_mode', 'texture_map_mode', 'e', (0, {0: 'LOCAL', 1: 'GLOBAL', 2: 'OBJECT'}), 'LOCAL'),
+        ('texture_map_object', 'texture_map_object', 'r', None, None),
+        ('texture_mid_level', 'texture_mid_level', 'v', None, (0.5, 0.5, 0.5)),
+        ('texture_sample_radius', 'texture_sample_radius', 'v', None, 1.0),
+    ),
     'MOD/VOLUME_TO_MESH': (
         ('object', 'object', 'r', None, None),
         ('threshold', 'threshold', 'v', None, 0.1),
@@ -4166,6 +5650,8 @@ FIELD_MAPS = {
         ('vertex_group', 'defgrp_name', 's', None, ''),
         ('invert_vertex_group', 'flag', 'b', (1, False), False),
         ('speed', 'speed', 'v', None, 0.25),
+        ('height', 'height', 'v', None, 0.5),
+        ('width', 'width', 'v', None, 1.5),
         ('narrowness', 'narrow', 'v', None, 1.5),
         ('texture', 'texture', 'r', None, None),
         ('texture_coords', 'texmapping', 'e', (0, {0: 'LOCAL', 1: 'GLOBAL', 2: 'OBJECT', 3: 'UV'}), 'LOCAL'),
@@ -4215,6 +5701,535 @@ FIELD_MAPS = {
         ('label', 'label', 's', None, ''),
         ('color', 'color', 'v', None, (0.608, 0.608, 0.608)),
         ('mute', 'flag', 'b', (512, False), False),
+    ),
+    'NODE/CompositorNodeAlphaOver@4': (
+        ('use_premultiply', 'custom1', 'b', (1, False), False),
+        ('premul', 'custom3', 'v', None, 0.0),
+        ('premul', 'storage.x', 'v', None, 0.0),
+    ),
+    'NODE/CompositorNodeAntiAliasing@4': (
+        ('threshold', 'storage.threshold', 'v', None, None),
+        ('contrast_limit', 'storage.contrast_limit', 'v', None, 0.2),
+        ('corner_rounding', 'storage.corner_rounding', 'v', None, 0.25),
+    ),
+    'NODE/CompositorNodeBilateralblur@4': (
+        ('iterations', 'storage.iter', 'O', 1, None),
+        ('sigma_color', 'storage.sigma_color', 'v', None, 0.3),
+        ('sigma_space', 'storage.sigma_space', 'v', None, 5.0),
+    ),
+    'NODE/CompositorNodeBlur@4': (
+        ('use_variable_size', 'custom1', 'b', (1, False), False),
+        ('use_extended_bounds', 'custom1', 'b', (2, False), False),
+        ('size_x', 'storage.sizex', 'v', None, 0),
+        ('size_y', 'storage.sizey', 'v', None, 0),
+        ('use_relative', 'storage.relative', 'b', (1, False), False),
+        ('aspect_correction', 'storage.aspect', 'e', (0, {0: 'NONE', 1: 'Y', 2: 'X'}), 'NONE'),
+        ('factor', 'storage.fac', 'v', None, 0.0),
+        ('factor_x', 'storage.percentx', 'v', None, 0.0),
+        ('factor_y', 'storage.percenty', 'v', None, 0.0),
+        ('filter_type', 'storage.filtertype', 'e', (0, {0: 'FLAT', 1: 'TENT', 2: 'QUAD', 3: 'CUBIC', 4: 'CATROM', 5: 'GAUSS', 6: 'MITCH', 7: 'FAST_GAUSS'}), 'GAUSS'),
+        ('use_bokeh', 'storage.bokeh', 'b', (1, False), False),
+        ('use_gamma_correction', 'storage.gamma', 'b', (1, False), False),
+    ),
+    'NODE/CompositorNodeBokehBlur@4': (
+        ('use_variable_size', 'custom1', 'b', (1, False), False),
+        ('use_extended_bounds', 'custom1', 'b', (2, False), False),
+        ('blur_max', 'custom4', 'v', None, None),
+    ),
+    'NODE/CompositorNodeBokehImage@4': (
+        ('angle', 'storage.angle', 'v', None, 0.0),
+        ('flaps', 'storage.flaps', 'v', None, 5),
+        ('rounding', 'storage.rounding', 'v', None, 0.0),
+        ('catadioptric', 'storage.catadioptric', 'v', None, 0.0),
+        ('shift', 'storage.lensshift', 'v', None, 0.0),
+    ),
+    'NODE/CompositorNodeBoxMask@4': (
+        ('mask_type', 'custom1', 'e', (0, {0: 'ADD', 1: 'SUBTRACT', 2: 'MULTIPLY', 3: 'NOT'}), 'ADD'),
+        ('x', 'storage.x', 'v', None, 0.5),
+        ('y', 'storage.y', 'v', None, 0.5),
+        ('mask_width', 'storage.width', 'v', None, 0.2),
+        ('mask_height', 'storage.height', 'v', None, 0.1),
+        ('rotation', 'storage.rotation', 'v', None, 0.0),
+    ),
+    'NODE/CompositorNodeBrightContrast@4': (
+        ('use_premultiply', 'custom1', 'b', (1, False), None),
+    ),
+    'NODE/CompositorNodeChannelMatte@4': (
+        ('color_space', 'custom1', 'e', (0, {1: 'RGB', 2: 'HSV', 3: 'YUV', 4: 'YCC'}), 'RGB'),
+        ('matte_channel', 'custom2', 'e', (0, {1: 'R', 2: 'G', 3: 'B'}), 'G'),
+        ('limit_method', 'storage.algorithm', 'e', (0, {0: 'SINGLE', 1: 'MAX'}), 'MAX'),
+        ('limit_channel', 'storage.channel', 'e', (0, {1: 'R', 2: 'G', 3: 'B'}), 'R'),
+        ('limit_max', 'storage.t1', 'v', None, 1.0),
+        ('limit_min', 'storage.t2', 'v', None, 0.0),
+    ),
+    'NODE/CompositorNodeChromaMatte@4': (
+        ('tolerance', 'storage.t1', 'v', None, 0.5235988),
+        ('threshold', 'storage.t2', 'v', None, 0.1745329),
+        ('lift', 'custom4', 'v', None, 0.0),
+        ('gain', 'storage.fstrength', 'v', None, 1.0),
+        ('shadow_adjust', 'custom3', 'v', None, 0.0),
+        ('lift', 'storage.fsize', 'v', None, 0.0),
+        ('shadow_adjust', 'storage.t3', 'v', None, 0.0),
+    ),
+    'NODE/CompositorNodeColorBalance@4': (
+        ('correction_method', 'custom1', 'e', (0, {0: 'LIFT_GAMMA_GAIN', 1: 'OFFSET_POWER_SLOPE', 2: 'WHITEPOINT'}), 'LIFT_GAMMA_GAIN'),
+        ('lift', 'storage.lift', 'v', None, (1.0, 1.0, 1.0)),
+        ('gamma', 'storage.gamma', 'v', None, (1.0, 1.0, 1.0)),
+        ('gain', 'storage.gain', 'v', None, (1.0, 1.0, 1.0)),
+        ('offset', 'storage.offset', 'v', None, (0.0, 0.0, 0.0)),
+        ('power', 'storage.power', 'v', None, (1.0, 1.0, 1.0)),
+        ('slope', 'storage.slope', 'v', None, (1.0, 1.0, 1.0)),
+        ('offset_basis', 'storage.offset_basis', 'v', None, 0.0),
+        ('input_temperature', 'storage.input_temperature', 'v', None, 6500.0),
+        ('input_tint', 'storage.input_tint', 'v', None, 10.0),
+        ('output_temperature', 'storage.output_temperature', 'v', None, 6500.0),
+        ('output_tint', 'storage.output_tint', 'v', None, 10.0),
+        ('slope', 'storage.gain', 'v', None, (1.0, 1.0, 1.0)),
+    ),
+    'NODE/CompositorNodeColorCorrection@4': (
+        ('red', 'custom1', 'b', (1, False), True),
+        ('green', 'custom1', 'b', (2, False), True),
+        ('blue', 'custom1', 'b', (4, False), True),
+        ('master_saturation', 'storage.data.val', 'S', -9.862233e-10, 1.0),
+        ('master_contrast', 'storage.data.val', 'S', -8.707429e-10, 1.0),
+        ('master_gamma', 'storage.data.val', 'S', -9.939627e-10, 1.0),
+        ('master_gain', 'storage.master.gain', 'v', None, 1.0),
+        ('master_lift', 'storage.master.lift', 'v', None, 0.0),
+        ('shadows_lift', 'storage.shadows.lift', 'v', None, 0.0),
+        ('midtones_saturation', 'storage.midtones.saturation', 'v', None, 1.0),
+        ('midtones_contrast', 'storage.midtones.contrast', 'v', None, 1.0),
+        ('midtones_gamma', 'storage.midtones.gamma', 'v', None, 1.0),
+        ('midtones_gain', 'storage.midtones.gain', 'v', None, 1.0),
+        ('midtones_lift', 'storage.midtones.lift', 'v', None, 0.0),
+        ('highlights_saturation', 'storage.highlights.saturation', 'v', None, 1.0),
+        ('highlights_contrast', 'storage.highlights.contrast', 'v', None, 1.0),
+        ('highlights_gamma', 'storage.highlights.gamma', 'v', None, 1.0),
+        ('highlights_gain', 'storage.highlights.gain', 'v', None, 1.0),
+        ('highlights_lift', 'storage.highlights.lift', 'v', None, 0.0),
+        ('midtones_start', 'storage.startmidtones', 'v', None, 0.2),
+        ('midtones_end', 'storage.endmidtones', 'v', None, 0.7),
+        ('master_saturation', 'storage.master.saturation', 'v', None, 1.0),
+        ('master_contrast', 'storage.master.contrast', 'v', None, 1.0),
+        ('master_gamma', 'storage.master.gamma', 'v', None, 1.0),
+        ('shadows_saturation', 'storage.shadows.saturation', 'v', None, 1.0),
+        ('shadows_contrast', 'storage.shadows.contrast', 'v', None, 1.0),
+        ('shadows_gamma', 'storage.shadows.gamma', 'v', None, 1.0),
+        ('shadows_gain', 'storage.shadows.gain', 'v', None, 1.0),
+    ),
+    'NODE/CompositorNodeColorMatte@4': (
+        ('color_hue', 'storage.t1', 'v', None, 0.01),
+        ('color_saturation', 'storage.t2', 'v', None, 0.1),
+        ('color_value', 'storage.t3', 'v', None, 0.1),
+    ),
+    'NODE/CompositorNodeColorSpill@4': (
+        ('channel', 'custom1', 'e', (0, {1: 'R', 2: 'G', 3: 'B'}), 'G'),
+        ('limit_method', 'custom2', 'e', (0, {0: 'SIMPLE', 1: 'AVERAGE'}), 'SIMPLE'),
+        ('limit_channel', 'storage.limchan', 'e', (0, {0: 'R', 1: 'G', 2: 'B'}), 'R'),
+        ('ratio', 'storage.limscale', 'v', None, 1.0),
+        ('use_unspill', 'storage.unspill', 'b', (1, False), False),
+        ('unspill_red', 'storage.uspillr', 'v', None, 0.0),
+        ('unspill_green', 'storage.uspillg', 'v', None, None),
+        ('unspill_blue', 'storage.uspillb', 'v', None, 0.0),
+    ),
+    'NODE/CompositorNodeCombYCCA': (
+        ('mode', 'custom1', 'e', (0, {0: 'ITUBT601', 1: 'ITUBT709', 2: 'JFIF'}), 'ITUBT709'),
+    ),
+    'NODE/CompositorNodeCombineColor': (
+        ('mode', 'storage.mode', 'e', (0, {0: 'RGB', 1: 'HSV', 2: 'HSL', 3: 'YCC', 4: 'YUV'}), 'RGB'),
+        ('ycc_mode', 'storage.ycc_mode', 'e', (0, {0: 'ITUBT601', 1: 'ITUBT709', 2: 'JFIF'}), 'ITUBT709'),
+    ),
+    'NODE/CompositorNodeComposite': (
+        ('use_alpha', 'custom2', 'b', (1, True), True),
+    ),
+    'NODE/CompositorNodeConvertColorSpace': (
+        ('from_color_space', 'storage.from_color_space', 's', None, None),
+        ('to_color_space', 'storage.to_color_space', 's', None, None),
+    ),
+    'NODE/CompositorNodeCornerPin@4': (
+        ('interpolation', 'custom1', 'e', (0, {0: 'NEAREST', 1: 'BILINEAR', 2: 'BICUBIC', 3: 'ANISOTROPIC'}), 'ANISOTROPIC'),
+    ),
+    'NODE/CompositorNodeCrop@4': (
+        ('use_crop_size', 'custom1', 'b', (1, False), None),
+        ('relative', 'custom2', 'b', (1, False), False),
+        ('min_x', 'storage.x1', 'v', None, 0),
+        ('max_x', 'storage.x2', 'v', None, None),
+        ('min_y', 'storage.y1', 'v', None, None),
+        ('max_y', 'storage.y2', 'v', None, 0),
+        ('rel_min_x', 'custom3', 'v', None, 0.0),
+        ('rel_max_x', 'custom3', 'v', None, 0.0),
+        ('rel_min_y', 'custom3', 'v', None, 0.0),
+        ('rel_max_y', 'custom3', 'v', None, 0.0),
+        ('rel_min_x', 'storage.fac_x1', 'v', None, 0.0),
+        ('rel_max_x', 'storage.fac_x2', 'v', None, 0.0),
+        ('rel_min_y', 'storage.fac_y1', 'v', None, 0.0),
+        ('rel_max_y', 'storage.fac_y2', 'v', None, 0.0),
+    ),
+    'NODE/CompositorNodeCryptomatteV2': (
+        ('source', 'custom1', 'e', (0, {0: 'RENDER', 1: 'IMAGE'}), 'RENDER'),
+        ('layer_name', 'storage.layer_name', 's', None, 'ViewLayer.CryptoObject'),
+        ('frame_duration', 'storage.iuser.frames', 'v', None, 0),
+        ('frame_start', 'storage.iuser.sfra', 'v', None, 0),
+        ('frame_offset', 'storage.iuser.offset', 'v', None, 0),
+        ('use_cyclic', 'storage.iuser.cycl', 'b', (1, False), False),
+        ('use_auto_refresh', 'storage.iuser.flag', 'b', (1, False), False),
+        ('scene', 'id', 'r', None, None),
+    ),
+    'NODE/CompositorNodeDBlur@4': (
+        ('iterations', 'storage.iter', 'v', None, 1),
+        ('center_x', 'storage.center_x', 'v', None, 0.5),
+        ('center_y', 'storage.center_y', 'v', None, 0.5),
+        ('distance', 'storage.distance', 'v', None, 0.0),
+        ('angle', 'storage.angle', 'v', None, 0.0),
+        ('spin', 'storage.spin', 'v', None, 0.0),
+        ('zoom', 'storage.zoom', 'v', None, 0.0),
+    ),
+    'NODE/CompositorNodeDefocus': (
+        ('bokeh', 'storage.bktype', 'e', (0, {0: 'CIRCLE', 3: 'TRIANGLE', 4: 'SQUARE', 5: 'PENTAGON', 6: 'HEXAGON', 7: 'HEPTAGON', 8: 'OCTAGON'}), 'CIRCLE'),
+        ('angle', 'storage.rotation', 'v', None, 0.0),
+        ('f_stop', 'storage.fstop', 'v', None, 128.0),
+        ('blur_max', 'storage.maxblur', 'v', None, 16.0),
+        ('use_zbuffer', 'storage.no_zbuf', 'b', (1, True), False),
+        ('z_scale', 'storage.scale', 'v', None, 1.0),
+        ('scene', 'id', 'r', None, None),
+    ),
+    'NODE/CompositorNodeDefocus@4': (
+        ('bokeh', 'storage.bktype', 'e', (0, {0: 'CIRCLE', 3: 'TRIANGLE', 4: 'SQUARE', 5: 'PENTAGON', 6: 'HEXAGON', 7: 'HEPTAGON', 8: 'OCTAGON'}), 'CIRCLE'),
+        ('angle', 'storage.rotation', 'v', None, 0.0),
+        ('f_stop', 'storage.fstop', 'v', None, 128.0),
+        ('blur_max', 'storage.maxblur', 'v', None, 16.0),
+        ('use_zbuffer', 'storage.no_zbuf', 'b', (1, True), False),
+        ('z_scale', 'storage.scale', 'v', None, 1.0),
+        ('use_gamma_correction', 'storage.gamco', 'b', (1, False), False),
+        ('threshold', 'storage.bthresh', 'v', None, None),
+        ('use_preview', 'storage.preview', 'b', (1, False), None),
+        ('scene', 'id', 'r', None, None),
+    ),
+    'NODE/CompositorNodeDenoise@4': (
+        ('use_hdr', 'storage.hdr', 'b', (1, False), True),
+        ('prefilter', 'storage.prefilter', 'e', (0, {0: 'FAST', 1: 'NONE', 2: 'ACCURATE'}), 'ACCURATE'),
+        ('quality', 'storage.quality', 'e', (0, {0: 'FOLLOW_SCENE', 1: 'HIGH', 2: 'BALANCED', 3: 'FAST'}), 'FOLLOW_SCENE'),
+    ),
+    'NODE/CompositorNodeDespeckle@4': (
+        ('threshold', 'custom3', 'v', None, 0.5),
+        ('threshold_neighbor', 'custom4', 'v', None, 0.5),
+    ),
+    'NODE/CompositorNodeDiffMatte@4': (
+        ('tolerance', 'storage.t1', 'v', None, 0.1),
+        ('falloff', 'storage.t2', 'v', None, 0.1),
+    ),
+    'NODE/CompositorNodeDilateErode@4': (
+        ('mode', 'custom1', 'e', (0, {0: 'STEP', 1: 'THRESHOLD', 2: 'DISTANCE', 3: 'FEATHER'}), 'STEP'),
+        ('distance', 'custom2', 'v', None, 0),
+        ('edge', 'custom3', 'v', None, 0.0),
+        ('falloff', 'storage.falloff', 'e', (0, {0: 'SMOOTH', 1: 'SPHERE', 2: 'ROOT', 3: 'SHARP', 4: 'LINEAR', 7: 'INVERSE_SQUARE'}), 'SMOOTH'),
+    ),
+    'NODE/CompositorNodeDistanceMatte@4': (
+        ('channel', 'storage.channel', 'e', (0, {1: 'RGB', 2: 'YCC'}), 'RGB'),
+        ('tolerance', 'storage.t1', 'v', None, 0.1),
+        ('falloff', 'storage.t2', 'v', None, 0.1),
+    ),
+    'NODE/CompositorNodeDoubleEdgeMask@4': (
+        ('inner_mode', 'custom1', 'e', (0, {0: 'ALL', 1: 'ADJACENT_ONLY'}), 'ALL'),
+        ('edge_mode', 'custom2', 'e', (0, {0: 'BLEED_OUT', 1: 'KEEP_IN'}), 'BLEED_OUT'),
+    ),
+    'NODE/CompositorNodeEllipseMask@4': (
+        ('mask_type', 'custom1', 'e', (0, {0: 'ADD', 1: 'SUBTRACT', 2: 'MULTIPLY', 3: 'NOT'}), 'ADD'),
+        ('x', 'storage.x', 'v', None, 0.5),
+        ('y', 'storage.y', 'v', None, 0.5),
+        ('mask_width', 'storage.width', 'v', None, 0.2),
+        ('mask_height', 'storage.height', 'v', None, 0.1),
+        ('rotation', 'storage.rotation', 'v', None, 0.0),
+    ),
+    'NODE/CompositorNodeFilter@4': (
+        ('filter_type', 'custom1', 'e', (0, {0: 'SOFTEN', 1: 'SHARPEN', 2: 'LAPLACE', 3: 'SOBEL', 4: 'PREWITT', 5: 'KIRSCH', 6: 'SHADOW', 7: 'SHARPEN_DIAMOND'}), 'SOFTEN'),
+    ),
+    'NODE/CompositorNodeFlip@4': (
+        ('axis', 'custom1', 'e', (0, {0: 'X', 1: 'Y', 2: 'XY'}), 'X'),
+    ),
+    'NODE/CompositorNodeGlare@4': (
+        ('glare_type', 'storage.type', 'e', (0, {0: 'SIMPLE_STAR', 1: 'FOG_GLOW', 2: 'STREAKS', 3: 'GHOSTS', 4: 'BLOOM', 5: 'SUN_BEAMS'}), 'STREAKS'),
+        ('quality', 'storage.quality', 'e', (0, {0: 'HIGH', 1: 'MEDIUM', 2: 'LOW'}), 'MEDIUM'),
+        ('use_rotate_45', 'storage.star_45', 'b', (1, False), True),
+        ('glare_type', 'storage.type', 'e', (0, {0: 'SIMPLE_STAR', 1: 'FOG_GLOW', 2: 'STREAKS', 3: 'GHOSTS', 4: 'BLOOM', 5: 'SUN_BEAMS'}), 'STREAKS'),
+        ('iterations', 'storage.iter', 'v', None, 3),
+        ('color_modulation', 'storage.colmod', 'v', None, 0.25),
+        ('mix', 'storage.mix', 'v', None, 0.0),
+        ('threshold', 'storage.threshold', 'v', None, 1.0),
+        ('streaks', 'storage.angle', 'v', None, 4),
+        ('angle_offset', 'storage.angle_ofs', 'v', None, 0.0),
+        ('fade', 'storage.fade', 'v', None, 0.9),
+        ('size', 'storage.size', 'v', None, 8),
+    ),
+    'NODE/CompositorNodeGroup': (
+        ('node_tree', 'id', 'r', None, None),
+    ),
+    'NODE/CompositorNodeIDMask@4': (
+        ('index', 'custom1', 'v', None, 0),
+        ('use_antialiasing', 'custom2', 'b', (1, False), False),
+    ),
+    'NODE/CompositorNodeImage': (
+        ('image', 'id', 'r', None, None),
+        ('frame_duration', 'storage.frames', 'v', None, 1),
+        ('frame_start', 'storage.sfra', 'v', None, 1),
+        ('frame_offset', 'storage.offset', 'v', None, 0),
+        ('use_cyclic', 'storage.cycl', 'b', (1, False), False),
+        ('use_auto_refresh', 'storage.flag', 'b', (1, False), True),
+    ),
+    'NODE/CompositorNodeImage@4': (
+        ('image', 'id', 'r', None, None),
+        ('frame_duration', 'storage.frames', 'v', None, 1),
+        ('frame_start', 'storage.sfra', 'v', None, 1),
+        ('frame_offset', 'storage.offset', 'v', None, 0),
+        ('use_cyclic', 'storage.cycl', 'b', (1, False), False),
+        ('use_auto_refresh', 'storage.flag', 'b', (1, False), True),
+        ('use_straight_alpha_output', 'custom1', 'b', (1, False), False),
+    ),
+    'NODE/CompositorNodeInpaint@4': (
+        ('distance', 'custom2', 'v', None, 0),
+    ),
+    'NODE/CompositorNodeInvert@4': (
+        ('invert_rgb', 'custom1', 'b', (1, False), True),
+        ('invert_alpha', 'custom1', 'b', (2, False), False),
+    ),
+    'NODE/CompositorNodeKeying@4': (
+        ('screen_balance', 'storage.screen_balance', 'v', None, 0.5),
+        ('despill_factor', 'storage.despill_factor', 'v', None, 1.0),
+        ('despill_balance', 'storage.despill_balance', 'v', None, 0.5),
+        ('clip_black', 'storage.clip_black', 'v', None, 0.0),
+        ('clip_white', 'storage.clip_white', 'v', None, 1.0),
+        ('blur_pre', 'storage.blur_pre', 'v', None, 0),
+        ('blur_post', 'storage.blur_post', 'v', None, 0),
+        ('dilate_distance', 'storage.dilate_distance', 'v', None, 0),
+        ('edge_kernel_radius', 'storage.edge_kernel_radius', 'v', None, 3),
+        ('edge_kernel_tolerance', 'storage.edge_kernel_tolerance', 'v', None, 0.1),
+        ('feather_falloff', 'storage.feather_falloff', 'e', (0, {0: 'SMOOTH', 1: 'SPHERE', 2: 'ROOT', 3: 'SHARP', 4: 'LINEAR', 7: 'INVERSE_SQUARE'}), 'SMOOTH'),
+        ('feather_distance', 'storage.feather_distance', 'v', None, 0),
+    ),
+    'NODE/CompositorNodeKeyingScreen': (
+        ('tracking_object', 'storage.tracking_object', 's', None, ''),
+    ),
+    'NODE/CompositorNodeKeyingScreen@4': (
+        ('tracking_object', 'storage.tracking_object', 's', None, ''),
+        ('smoothness', 'storage.smoothness', 'v', None, 0.0),
+    ),
+    'NODE/CompositorNodeKuwahara@4': (
+        ('variation', 'storage.variation', 'e', (0, {0: 'CLASSIC', 1: 'ANISOTROPIC'}), None),
+        ('use_high_precision', 'storage.high_precision', 'b', (1, False), False),
+        ('uniformity', 'storage.uniformity', 'v', None, 4),
+        ('sharpness', 'storage.sharpness', 'v', None, None),
+        ('eccentricity', 'storage.eccentricity', 'v', None, 1.0),
+    ),
+    'NODE/CompositorNodeLensdist@4': (
+        ('distortion_type', 'storage.distortion_type', 'e', (1, {0: 'RADIAL', 1: 'HORIZONTAL'}), 'RADIAL'),
+        ('use_projector', 'storage.distortion_type', 'b', (1, False), False),
+        ('use_jitter', 'storage.jit', 'b', (1, False), False),
+        ('use_fit', 'storage.fit', 'b', (1, False), False),
+        ('use_projector', 'storage.proj', 'b', (1, False), False),
+    ),
+    'NODE/CompositorNodeLevels@4': (
+        ('channel', 'custom1', 'e', (0, {1: 'COMBINED_RGB', 2: 'RED', 3: 'GREEN', 4: 'BLUE', 5: 'LUMINANCE'}), 'COMBINED_RGB'),
+    ),
+    'NODE/CompositorNodeLumaMatte@4': (
+        ('limit_max', 'storage.t1', 'v', None, 1.0),
+        ('limit_min', 'storage.t2', 'v', None, 0.0),
+    ),
+    'NODE/CompositorNodeMapRange': (
+        ('use_clamp', 'custom1', 'b', (1, False), False),
+    ),
+    'NODE/CompositorNodeMapUV@4': (
+        ('alpha', 'custom1', 'v', None, 0),
+        ('filter_type', 'custom2', 'e', (0, {0: 'NEAREST', 3: 'ANISOTROPIC'}), 'ANISOTROPIC'),
+    ),
+    'NODE/CompositorNodeMapValue': (
+        ('use_min', 'storage.flag', 'b', (1, False), False),
+        ('use_max', 'storage.flag', 'b', (2, False), False),
+    ),
+    'NODE/CompositorNodeMask@4': (
+        ('use_feather', 'custom1', 'b', (2, True), True),
+        ('use_motion_blur', 'custom1', 'b', (4, False), False),
+        ('motion_blur_samples', 'custom2', 'v', None, 16),
+        ('motion_blur_shutter', 'custom3', 'v', None, 0.5),
+        ('size_source', 'custom1', 'e', (768, {0: 'SCENE', 256: 'FIXED', 512: 'FIXED_SCENE'}), 'SCENE'),
+        ('size_x', 'storage.size_x', 'v', None, 256),
+        ('size_y', 'storage.size_y', 'v', None, 256),
+    ),
+    'NODE/CompositorNodeMath': (
+        ('operation', 'custom1', 'e', (0, {0: 'ADD', 1: 'SUBTRACT', 2: 'MULTIPLY', 3: 'DIVIDE', 4: 'SINE', 5: 'COSINE', 6: 'TANGENT', 7: 'ARCSINE', 8: 'ARCCOSINE', 9: 'ARCTANGENT', 10: 'POWER', 11: 'LOGARITHM', 12: 'MINIMUM', 13: 'MAXIMUM', 14: 'ROUND', 15: 'LESS_THAN', 16: 'GREATER_THAN', 17: 'MODULO', 18: 'ABSOLUTE', 19: 'ARCTAN2', 20: 'FLOOR', 21: 'CEIL', 22: 'FRACT', 23: 'SQRT', 24: 'INVERSE_SQRT', 25: 'SIGN', 26: 'EXPONENT', 27: 'RADIANS', 28: 'DEGREES', 29: 'SINH', 30: 'COSH', 31: 'TANH', 32: 'TRUNC', 33: 'SNAP', 34: 'WRAP', 35: 'COMPARE', 36: 'MULTIPLY_ADD', 37: 'PINGPONG', 38: 'SMOOTH_MIN', 39: 'SMOOTH_MAX', 40: 'FLOORED_MODULO'}), 'ADD'),
+        ('use_clamp', 'custom2', 'b', (1, False), False),
+    ),
+    'NODE/CompositorNodeMixRGB': (
+        ('blend_type', 'custom1', 'e', (0, {0: 'MIX', 1: 'ADD', 2: 'MULTIPLY', 3: 'SUBTRACT', 4: 'SCREEN', 5: 'DIVIDE', 6: 'DIFFERENCE', 7: 'DARKEN', 8: 'LIGHTEN', 9: 'OVERLAY', 10: 'DODGE', 11: 'BURN', 12: 'HUE', 13: 'SATURATION', 14: 'VALUE', 15: 'COLOR', 16: 'SOFT_LIGHT', 17: 'LINEAR_LIGHT', 18: 'EXCLUSION'}), 'MIX'),
+        ('use_alpha', 'custom2', 'b', (1, False), False),
+        ('use_clamp', 'custom2', 'b', (2, False), False),
+    ),
+    'NODE/CompositorNodeMovieDistortion@4': (
+        ('distortion_type', 'custom1', 'e', (0, {0: 'UNDISTORT', 1: 'DISTORT'}), 'UNDISTORT'),
+    ),
+    'NODE/CompositorNodeOutputFile': (
+        ('active_item_index', 'storage.active_input', 'v', None, 0),
+        ('directory', 'storage.base_path', 's', None, '/tmp/'),
+        ('file_name', 'storage.file_name', 's', None, 'file_name'),
+        ('save_as_render', 'storage.save_as_render', 'b', (1, False), True),
+        ('format.media_type', 'storage.format.imtype', 'e', (0, {0: 'IMAGE', 1: 'IMAGE', 4: 'IMAGE', 14: 'IMAGE', 17: 'IMAGE', 20: 'IMAGE', 21: 'IMAGE', 22: 'IMAGE', 23: 'IMAGE', 24: 'VIDEO', 26: 'IMAGE', 27: 'IMAGE', 28: 'MULTI_LAYER_IMAGE', 30: 'IMAGE', 35: 'IMAGE'}), None),
+        ('format.color_mode', 'storage.format.planes', 'e', (0, {8: 'BW', 24: 'RGB', 32: 'RGBA'}), 'RGBA'),
+        ('format.color_depth', 'storage.format.depth', 'e', (0, {1: '8', 2: '8', 4: '10', 8: '12', 16: '16', 64: '32'}), None),
+        ('format.quality', 'storage.format.quality', 'v', None, 90),
+        ('format.compression', 'storage.format.compress', 'v', None, 15),
+        ('format.use_preview', 'storage.format.flag', 'b', (2, False), False),
+        ('format.exr_codec', 'storage.format.exr_codec', 'e', (0, {0: 'NONE', 1: 'PXR24', 2: 'ZIP', 3: 'PIZ', 4: 'RLE', 5: 'ZIPS', 8: 'DWAA', 9: 'DWAB'}), None),
+        ('format.use_exr_interleave', 'storage.format.exr_flag', 'b', (1, True), False),
+        ('format.use_jpeg2k_ycc', 'storage.format.jp2_flag', 'b', (1, False), False),
+        ('format.use_jpeg2k_cinema_preset', 'storage.format.jp2_flag', 'b', (2, False), False),
+        ('format.use_jpeg2k_cinema_48', 'storage.format.jp2_flag', 'b', (4, False), False),
+        ('format.jpeg2k_codec', 'storage.format.jp2_codec', 'e', (0, {0: 'JP2', 1: 'J2K'}), 'JP2'),
+        ('format.tiff_codec', 'storage.format.tiff_codec', 'e', (0, {0: 'DEFLATE', 1: 'LZW', 2: 'PACKBITS', 3: 'NONE'}), 'DEFLATE'),
+        ('format.use_cineon_log', 'storage.format.cineon_flag', 'b', (1, False), False),
+        ('format.cineon_black', 'storage.format.cineon_black', 'v', None, 0),
+        ('format.cineon_white', 'storage.format.cineon_white', 'v', None, 0),
+        ('format.cineon_gamma', 'storage.format.cineon_gamma', 'v', None, 0.0),
+        ('format.views_format', 'storage.format.views_format', 'e', (0, {0: 'INDIVIDUAL', 1: 'STEREO_3D', 2: 'MULTIVIEW'}), 'INDIVIDUAL'),
+        ('format.color_management', 'storage.format.color_management', 'e', (0, {0: 'FOLLOW_SCENE', 1: 'OVERRIDE'}), 'FOLLOW_SCENE'),
+        ('format.file_format', 'storage.format.imtype', 'e', (0, {0: 'TARGA', 1: 'IRIS', 4: 'JPEG', 14: 'TARGA_RAW', 17: 'PNG', 20: 'BMP', 21: 'HDR', 22: 'TIFF', 23: 'OPEN_EXR', 26: 'CINEON', 27: 'DPX', 28: 'OPEN_EXR_MULTILAYER', 30: 'JPEG2000', 35: 'WEBP'}), None),
+    ),
+    'NODE/CompositorNodeOutputFile@4': (
+        ('save_as_render', 'storage.save_as_render', 'b', (1, False), True),
+        ('format.color_mode', 'storage.format.planes', 'e', (0, {8: 'BW', 24: 'RGB', 32: 'RGBA'}), 'RGBA'),
+        ('format.color_depth', 'storage.format.depth', 'e', (0, {1: '8', 2: '8', 4: '10', 8: '12', 16: '16', 64: '32'}), None),
+        ('format.quality', 'storage.format.quality', 'v', None, 90),
+        ('format.compression', 'storage.format.compress', 'v', None, 15),
+        ('format.use_preview', 'storage.format.flag', 'b', (2, False), False),
+        ('format.exr_codec', 'storage.format.exr_codec', 'e', (0, {0: 'NONE', 1: 'PXR24', 2: 'ZIP', 3: 'PIZ', 4: 'RLE', 5: 'ZIPS', 8: 'DWAA', 9: 'DWAB'}), None),
+        ('format.use_jpeg2k_ycc', 'storage.format.jp2_flag', 'b', (1, False), False),
+        ('format.use_jpeg2k_cinema_preset', 'storage.format.jp2_flag', 'b', (2, False), False),
+        ('format.use_jpeg2k_cinema_48', 'storage.format.jp2_flag', 'b', (4, False), False),
+        ('format.jpeg2k_codec', 'storage.format.jp2_codec', 'e', (0, {0: 'JP2', 1: 'J2K'}), 'JP2'),
+        ('format.tiff_codec', 'storage.format.tiff_codec', 'e', (0, {0: 'DEFLATE', 1: 'LZW', 2: 'PACKBITS', 3: 'NONE'}), 'DEFLATE'),
+        ('format.use_cineon_log', 'storage.format.cineon_flag', 'b', (1, False), False),
+        ('format.cineon_black', 'storage.format.cineon_black', 'v', None, 0),
+        ('format.cineon_white', 'storage.format.cineon_white', 'v', None, 0),
+        ('format.cineon_gamma', 'storage.format.cineon_gamma', 'v', None, 0.0),
+        ('format.views_format', 'storage.format.views_format', 'e', (0, {0: 'INDIVIDUAL', 1: 'STEREO_3D', 2: 'MULTIVIEW'}), 'INDIVIDUAL'),
+        ('format.color_management', 'storage.format.color_management', 'e', (0, {0: 'FOLLOW_SCENE', 1: 'OVERRIDE'}), 'FOLLOW_SCENE'),
+        ('base_path', 'storage.base_path', 's', None, '/tmp/'),
+        ('active_input_index', 'storage.active_input', 'v', None, 0),
+        ('format.file_format', 'storage.format.imtype', 'e', (0, {0: 'TARGA', 1: 'IRIS', 4: 'JPEG', 14: 'TARGA_RAW', 17: 'PNG', 20: 'BMP', 21: 'HDR', 22: 'TIFF', 23: 'OPEN_EXR', 26: 'CINEON', 27: 'DPX', 28: 'OPEN_EXR_MULTILAYER', 30: 'JPEG2000', 35: 'WEBP'}), None),
+        ('format.media_type', 'storage.format.imtype', 'e', (0, {0: 'IMAGE', 1: 'IMAGE', 4: 'IMAGE', 14: 'IMAGE', 17: 'IMAGE', 20: 'IMAGE', 21: 'IMAGE', 22: 'IMAGE', 23: 'IMAGE', 24: 'VIDEO', 26: 'IMAGE', 27: 'IMAGE', 28: 'MULTI_LAYER_IMAGE', 30: 'IMAGE', 35: 'IMAGE'}), None),
+    ),
+    'NODE/CompositorNodePixelate@4': (
+        ('pixel_size', 'custom1', 'v', None, 1),
+    ),
+    'NODE/CompositorNodePlaneTrackDeform': (
+        ('tracking_object', 'storage.tracking_object', 's', None, ''),
+        ('plane_track_name', 'storage.plane_track_name', 's', None, ''),
+    ),
+    'NODE/CompositorNodePlaneTrackDeform@4': (
+        ('tracking_object', 'storage.tracking_object', 's', None, ''),
+        ('plane_track_name', 'storage.plane_track_name', 's', None, ''),
+        ('use_motion_blur', 'storage.flag', 'b', (1, False), False),
+        ('motion_blur_samples', 'storage.motion_blur_samples', 'v', None, 16),
+        ('motion_blur_shutter', 'storage.motion_blur_shutter', 'v', None, 0.5),
+    ),
+    'NODE/CompositorNodePremulKey@4': (
+        ('mapping', 'custom1', 'e', (0, {0: 'STRAIGHT_TO_PREMUL', 1: 'PREMUL_TO_STRAIGHT'}), 'STRAIGHT_TO_PREMUL'),
+    ),
+    'NODE/CompositorNodeRLayers': (
+        ('scene', 'id', 'r', None, None),
+    ),
+    'NODE/CompositorNodeRelativeToPixel': (
+        ('data_type', 'custom1', 'e', (0, {0: 'FLOAT', 1: 'VECTOR'}), 'FLOAT'),
+        ('reference_dimension', 'custom2', 'e', (0, {0: 'PER_DIMENSION', 1: 'X', 2: 'Y', 3: 'Greater', 4: 'Smaller', 5: 'Diagonal'}), 'X'),
+    ),
+    'NODE/CompositorNodeRotate@4': (
+        ('filter_type', 'custom1', 'e', (0, {0: 'NEAREST', 1: 'BILINEAR', 2: 'BICUBIC'}), 'BILINEAR'),
+    ),
+    'NODE/CompositorNodeScale@4': (
+        ('space', 'custom1', 'e', (0, {0: 'RELATIVE', 1: 'ABSOLUTE', 2: 'SCENE_SIZE', 3: 'RENDER_SIZE'}), 'RELATIVE'),
+        ('frame_method', 'custom2', 'e', (0, {0: 'STRETCH', 1: 'FIT', 2: 'CROP'}), 'STRETCH'),
+        ('offset_x', 'custom3', 'v', None, 0.0),
+        ('offset_y', 'custom4', 'v', None, 0.0),
+        ('interpolation', 'storage.interpolation', 'e', (0, {0: 'NEAREST', 1: 'BILINEAR', 2: 'BICUBIC'}), 'BILINEAR'),
+    ),
+    'NODE/CompositorNodeSepYCCA': (
+        ('mode', 'custom1', 'e', (0, {0: 'ITUBT601', 1: 'ITUBT709', 2: 'JFIF'}), 'ITUBT709'),
+    ),
+    'NODE/CompositorNodeSeparateColor': (
+        ('mode', 'storage.mode', 'e', (0, {0: 'RGB', 1: 'HSV', 2: 'HSL', 3: 'YCC', 4: 'YUV'}), 'RGB'),
+        ('ycc_mode', 'storage.ycc_mode', 'e', (0, {0: 'ITUBT601', 1: 'ITUBT709', 2: 'JFIF'}), 'ITUBT709'),
+    ),
+    'NODE/CompositorNodeSetAlpha@4': (
+        ('mode', 'storage.mode', 'e', (0, {0: 'APPLY', 1: 'REPLACE_ALPHA'}), 'APPLY'),
+    ),
+    'NODE/CompositorNodeSplit@4': (
+        ('axis', 'custom2', 'e', (0, {0: 'X', 1: 'Y'}), 'X'),
+        ('factor', 'custom1', 'v', None, 50),
+    ),
+    'NODE/CompositorNodeStabilize@4': (
+        ('filter_type', 'custom1', 'e', (0, {0: 'NEAREST', 1: 'BILINEAR', 2: 'BICUBIC'}), 'BILINEAR'),
+        ('invert', 'custom2', 'b', (1, False), False),
+    ),
+    'NODE/CompositorNodeSunBeams': (
+        ('source', 'storage.source', 'v', None, (0.5, 0.5)),
+        ('ray_length', 'storage.ray_length', 'v', None, None),
+    ),
+    'NODE/CompositorNodeSwitch@4': (
+        ('check', 'custom1', 'b', (1, False), False),
+    ),
+    'NODE/CompositorNodeTexture': (
+        ('texture', 'id', 'r', None, None),
+        ('node_output', 'custom1', 'v', None, 0),
+    ),
+    'NODE/CompositorNodeTime@4': (
+        ('frame_start', 'custom1', 'v', None, 1),
+        ('frame_end', 'custom2', 'v', None, 250),
+    ),
+    'NODE/CompositorNodeTonemap@4': (
+        ('tonemap_type', 'storage.type', 'e', (0, {0: 'RH_SIMPLE', 1: 'RD_PHOTORECEPTOR'}), 'RD_PHOTORECEPTOR'),
+        ('key', 'storage.key', 'v', None, 0.18),
+        ('offset', 'storage.offset', 'v', None, 1.0),
+        ('gamma', 'storage.gamma', 'v', None, 1.0),
+        ('intensity', 'storage.f', 'v', None, 0.0),
+        ('contrast', 'storage.m', 'v', None, 0.0),
+        ('adaptation', 'storage.a', 'v', None, None),
+        ('correction', 'storage.c', 'v', None, 0.0),
+    ),
+    'NODE/CompositorNodeTrackPos': (
+        ('tracking_object', 'storage.tracking_object', 's', None, ''),
+        ('track_name', 'storage.track_name', 's', None, ''),
+    ),
+    'NODE/CompositorNodeTrackPos@4': (
+        ('tracking_object', 'storage.tracking_object', 's', None, ''),
+        ('track_name', 'storage.track_name', 's', None, ''),
+        ('position', 'custom1', 'e', (0, {0: 'ABSOLUTE', 1: 'RELATIVE_START', 2: 'RELATIVE_FRAME', 3: 'ABSOLUTE_FRAME'}), 'ABSOLUTE'),
+        ('frame_relative', 'custom2', 'v', None, 0),
+    ),
+    'NODE/CompositorNodeTransform@4': (
+        ('filter_type', 'custom1', 'e', (0, {0: 'NEAREST', 1: 'BILINEAR', 2: 'BICUBIC'}), 'NEAREST'),
+    ),
+    'NODE/CompositorNodeTranslate@4': (
+        ('interpolation', 'storage.interpolation', 'e', (0, {0: ('NEAREST', 'Nearest'), 1: ('BILINEAR', 'Bilinear'), 2: ('BICUBIC', 'Bicubic')}), None),
+        ('use_relative', 'storage.relative', 'b', (1, False), False),
+        ('wrap_axis', 'storage.wrap_axis', 'e', (0, {0: 'NONE', 1: 'XAXIS', 2: 'YAXIS', 3: 'BOTH'}), 'NONE'),
+    ),
+    'NODE/CompositorNodeVecBlur@4': (
+        ('samples', 'storage.samples', 'v', None, 32),
+        ('speed_min', 'custom1', 'v', None, 0),
+        ('speed_max', 'custom2', 'v', None, 0),
+        ('factor', 'storage.fac', 'v', None, 0.25),
+        ('use_curved', 'custom2', 'b', (1, False), False),
+        ('speed_min', 'storage.minspeed', 'v', None, 0),
+        ('speed_max', 'storage.maxspeed', 'v', None, 0),
+        ('use_curved', 'storage.curved', 'b', (1, False), False),
+    ),
+    'NODE/CompositorNodeViewer': (
+        ('ui_shortcut', 'custom1', 'v', None, 0),
+    ),
+    'NODE/CompositorNodeViewer@4': (
+        ('ui_shortcut', 'custom1', 'v', None, 0),
+        ('use_alpha', 'custom2', 'b', (1, True), True),
+    ),
+    'NODE/CompositorNodeZcombine@4': (
+        ('use_alpha', 'custom1', 'b', (1, False), False),
+        ('use_antialias_z', 'custom2', 'b', (1, True), True),
     ),
     'NODE/FunctionNodeAlignEulerToVector': (
         ('axis', 'custom1', 'e', (0, {0: 'X', 1: 'Y', 2: 'Z'}), 'X'),
@@ -4272,7 +6287,7 @@ FIELD_MAPS = {
     'NODE/FunctionNodeIntegerMath': (
         ('operation', 'custom1', 'e', (0, {0: 'ADD', 1: 'SUBTRACT', 2: 'MULTIPLY', 3: 'DIVIDE', 4: 'MULTIPLY_ADD', 5: 'POWER', 6: 'FLOORED_MODULO', 7: 'ABSOLUTE', 8: 'MINIMUM', 9: 'MAXIMUM', 10: 'GCD', 11: 'LCM', 12: 'NEGATE', 13: 'SIGN', 14: 'DIVIDE_FLOOR', 15: 'DIVIDE_CEIL', 16: 'DIVIDE_ROUND', 17: 'MODULO'}), 'ADD'),
     ),
-    'NODE/FunctionNodeMatchString': (
+    'NODE/FunctionNodeMatchString@4': (
         ('operation', 'custom1', 'e', (0, {0: 'STARTS_WITH', 1: 'ENDS_WITH', 2: 'CONTAINS'}), 'STARTS_WITH'),
     ),
     'NODE/FunctionNodeRandomValue': (
@@ -4361,7 +6376,7 @@ FIELD_MAPS = {
     'NODE/GeometryNodeDistributePointsInGrid': (
         ('mode', 'custom1', 'e', (0, {0: 'DENSITY_RANDOM', 1: 'DENSITY_GRID'}), 'DENSITY_RANDOM'),
     ),
-    'NODE/GeometryNodeDistributePointsInVolume': (
+    'NODE/GeometryNodeDistributePointsInVolume@4': (
         ('mode', 'storage.mode', 'e', (0, {0: 'DENSITY_RANDOM', 1: 'DENSITY_GRID'}), 'DENSITY_RANDOM'),
     ),
     'NODE/GeometryNodeDistributePointsOnFaces': (
@@ -4402,13 +6417,20 @@ FIELD_MAPS = {
         ('data_type', 'custom1', 'e', (0, {10: 'FLOAT', 48: 'FLOAT_VECTOR'}), 'FLOAT'),
         ('domain', 'custom2', 'e', (0, {0: 'POINT', 1: 'EDGE', 2: 'FACE', 3: 'CORNER', 4: 'CURVE', 5: 'INSTANCE', 6: 'LAYER'}), 'POINT'),
     ),
-    'NODE/GeometryNodeFillCurve': (
+    'NODE/GeometryNodeFillCurve@4': (
         ('mode', 'storage.mode', 'e', (0, {0: 'TRIANGLES', 1: 'NGONS'}), 'TRIANGLES'),
     ),
-    'NODE/GeometryNodeFilletCurve': (
+    'NODE/GeometryNodeFilletCurve@4': (
         ('mode', 'storage.mode', 'e', (0, {0: 'BEZIER', 1: 'POLY'}), 'BEZIER'),
     ),
     'NODE/GeometryNodeForeachGeometryElementOutput': (
+        ('active_input_index', 'storage.input_items.active_index', 'v', None, 0),
+        ('active_generation_index', 'storage.generation_items.active_index', 'v', None, 0),
+        ('active_main_index', 'storage.main_items.active_index', 'v', None, 0),
+        ('domain', 'storage.domain', 'e', (0, {0: 'POINT', 1: 'EDGE', 2: 'FACE', 3: 'CORNER', 4: 'CURVE', 5: 'INSTANCE', 6: 'LAYER'}), 'POINT'),
+        ('inspection_index', 'storage.inspection_index', 'v', None, 0),
+    ),
+    'NODE/GeometryNodeForeachGeometryElementOutput@4': (
         ('active_input_index', 'storage.input_items.active_index', 'v', None, 0),
         ('active_generation_index', 'storage.generation_items.active_index', 'v', None, 0),
         ('active_main_index', 'storage.main_items.active_index', 'v', None, 0),
@@ -4486,7 +6508,7 @@ FIELD_MAPS = {
         ('active_index', 'storage.enum_definition.active_index', 'v', None, 1),
         ('data_type', 'storage.data_type', 'e', (0, {0: 'FLOAT', 1: 'VECTOR', 2: 'RGBA', 4: 'BOOLEAN', 6: 'INT', 7: 'STRING', 8: 'OBJECT', 9: 'IMAGE', 10: 'GEOMETRY', 11: 'COLLECTION', 13: 'MATERIAL', 14: 'ROTATION', 15: 'MENU', 16: 'MATRIX', 17: 'BUNDLE', 18: 'CLOSURE'}), 'GEOMETRY'),
     ),
-    'NODE/GeometryNodeMergeByDistance': (
+    'NODE/GeometryNodeMergeByDistance@4': (
         ('mode', 'storage.mode', 'e', (0, {0: 'ALL', 1: 'CONNECTED'}), 'ALL'),
     ),
     'NODE/GeometryNodeMergeLayers': (
@@ -4515,13 +6537,13 @@ FIELD_MAPS = {
     'NODE/GeometryNodeMeshToPoints': (
         ('mode', 'storage.mode', 'e', (0, {0: 'VERTICES', 1: 'EDGES', 2: 'FACES', 3: 'CORNERS'}), 'VERTICES'),
     ),
-    'NODE/GeometryNodeMeshToVolume': (
+    'NODE/GeometryNodeMeshToVolume@4': (
         ('resolution_mode', 'storage.resolution_mode', 'e', (0, {0: 'VOXEL_AMOUNT', 1: 'VOXEL_SIZE'}), 'VOXEL_AMOUNT'),
     ),
     'NODE/GeometryNodeObjectInfo': (
         ('transform_space', 'storage.transform_space', 'e', (0, {0: 'ORIGINAL', 1: 'RELATIVE'}), 'ORIGINAL'),
     ),
-    'NODE/GeometryNodePointsToVolume': (
+    'NODE/GeometryNodePointsToVolume@4': (
         ('resolution_mode', 'storage.resolution_mode', 'e', (0, {0: 'VOXEL_AMOUNT', 1: 'VOXEL_SIZE'}), 'VOXEL_AMOUNT'),
     ),
     'NODE/GeometryNodeProximity': (
@@ -4529,16 +6551,26 @@ FIELD_MAPS = {
     ),
     'NODE/GeometryNodeRaycast': (
         ('data_type', 'storage.data_type', 'e', (0, {10: 'FLOAT', 11: 'INT', 20: 'FLOAT4X4', 47: 'FLOAT_COLOR', 48: 'FLOAT_VECTOR', 50: 'BOOLEAN', 52: 'QUATERNION'}), 'FLOAT'),
+    ),
+    'NODE/GeometryNodeRaycast@4': (
+        ('data_type', 'storage.data_type', 'e', (0, {10: 'FLOAT', 11: 'INT', 20: 'FLOAT4X4', 47: 'FLOAT_COLOR', 48: 'FLOAT_VECTOR', 50: 'BOOLEAN', 52: 'QUATERNION'}), 'FLOAT'),
         ('mapping', 'storage.mapping', 'e', (0, {0: 'INTERPOLATED', 1: 'NEAREST'}), 'INTERPOLATED'),
     ),
-    'NODE/GeometryNodeRemoveAttribute': (
+    'NODE/GeometryNodeRemoveAttribute@4': (
         ('pattern_mode', 'custom1', 'e', (0, {0: 'EXACT', 1: 'WILDCARD'}), 'EXACT'),
     ),
     'NODE/GeometryNodeRepeatOutput': (
         ('active_index', 'storage.active_index', 'v', None, 0),
         ('inspection_index', 'storage.inspection_index', 'v', None, 0),
     ),
+    'NODE/GeometryNodeRepeatOutput@4': (
+        ('active_index', 'storage.active_index', 'v', None, 0),
+        ('inspection_index', 'storage.inspection_index', 'v', None, 0),
+    ),
     'NODE/GeometryNodeResampleCurve': (
+        ('keep_last_segment', 'storage.keep_last_segment', 'b', (1, False), True),
+    ),
+    'NODE/GeometryNodeResampleCurve@4': (
         ('keep_last_segment', 'storage.keep_last_segment', 'b', (1, False), True),
         ('mode', 'storage.mode', 'e', (0, {0: 'COUNT', 1: 'LENGTH', 2: 'EVALUATED'}), 'COUNT'),
     ),
@@ -4551,6 +6583,9 @@ FIELD_MAPS = {
         ('data_type', 'storage.data_type', 'e', (0, {10: 'FLOAT', 11: 'INT', 20: 'FLOAT4X4', 47: 'FLOAT_COLOR', 48: 'FLOAT_VECTOR', 50: 'BOOLEAN', 52: 'QUATERNION'}), 'FLOAT'),
     ),
     'NODE/GeometryNodeSampleGrid': (
+        ('data_type', 'custom1', 'e', (0, {0: 'FLOAT', 1: 'VECTOR', 4: 'BOOLEAN', 6: 'INT'}), 'FLOAT'),
+    ),
+    'NODE/GeometryNodeSampleGrid@4': (
         ('data_type', 'custom1', 'e', (0, {0: 'FLOAT', 1: 'VECTOR', 4: 'BOOLEAN', 6: 'INT'}), 'FLOAT'),
         ('interpolation_mode', 'custom2', 'e', (0, {0: 'NEAREST', 1: 'TRILINEAR', 2: 'TRIQUADRATIC'}), 'TRILINEAR'),
     ),
@@ -4573,6 +6608,9 @@ FIELD_MAPS = {
     ),
     'NODE/GeometryNodeScaleElements': (
         ('domain', 'custom1', 'e', (0, {1: 'EDGE', 2: 'FACE'}), 'FACE'),
+    ),
+    'NODE/GeometryNodeScaleElements@4': (
+        ('domain', 'custom1', 'e', (0, {1: 'EDGE', 2: 'FACE'}), 'FACE'),
         ('scale_mode', 'custom2', 'e', (0, {0: 'UNIFORM', 1: 'SINGLE_AXIS'}), 'UNIFORM'),
     ),
     'NODE/GeometryNodeSeparateBundle': (
@@ -4584,7 +6622,7 @@ FIELD_MAPS = {
     'NODE/GeometryNodeSetCurveHandlePositions': (
         ('mode', 'storage.mode', 'e', (0, {1: 'LEFT', 2: 'RIGHT'}), 'LEFT'),
     ),
-    'NODE/GeometryNodeSetCurveNormal': (
+    'NODE/GeometryNodeSetCurveNormal@4': (
         ('mode', 'custom1', 'e', (0, {0: 'MINIMUM_TWIST', 1: 'Z_UP', 2: 'FREE'}), 'MINIMUM_TWIST'),
     ),
     'NODE/GeometryNodeSetGreasePencilColor': (
@@ -4609,6 +6647,9 @@ FIELD_MAPS = {
     'NODE/GeometryNodeSimulationOutput': (
         ('active_index', 'storage.active_index', 'v', None, 0),
     ),
+    'NODE/GeometryNodeSimulationOutput@4': (
+        ('active_index', 'storage.active_index', 'v', None, 0),
+    ),
     'NODE/GeometryNodeSortElements': (
         ('domain', 'custom1', 'e', (0, {0: 'POINT', 1: 'EDGE', 2: 'FACE', 4: 'CURVE', 5: 'INSTANCE'}), 'POINT'),
     ),
@@ -4628,7 +6669,7 @@ FIELD_MAPS = {
         ('align_y', 'storage.align_y', 'e', (0, {0: 'TOP_BASELINE', 1: 'TOP', 2: 'MIDDLE', 3: 'BOTTOM_BASELINE', 4: 'BOTTOM'}), 'TOP_BASELINE'),
         ('pivot_mode', 'storage.pivot_mode', 'e', (0, {0: 'MIDPOINT', 1: 'TOP_LEFT', 2: 'TOP_CENTER', 3: 'TOP_RIGHT', 4: 'BOTTOM_LEFT', 5: 'BOTTOM_CENTER', 6: 'BOTTOM_RIGHT'}), 'BOTTOM_LEFT'),
     ),
-    'NODE/GeometryNodeSubdivisionSurface': (
+    'NODE/GeometryNodeSubdivisionSurface@4': (
         ('uv_smooth', 'storage.uv_smooth', 'e', (0, {0: 'NONE', 1: 'PRESERVE_CORNERS', 2: 'PRESERVE_CORNERS_AND_JUNCTIONS', 3: 'PRESERVE_CORNERS_JUNCTIONS_AND_CONCAVE', 4: 'PRESERVE_BOUNDARIES', 5: 'SMOOTH_ALL'}), 'PRESERVE_BOUNDARIES'),
         ('boundary_smooth', 'storage.boundary_smooth', 'e', (0, {0: 'ALL', 1: 'PRESERVE_CORNERS'}), 'ALL'),
     ),
@@ -4642,26 +6683,30 @@ FIELD_MAPS = {
         ('domain', 'custom1', 'e', (0, {0: 'POINT', 1: 'EDGE', 2: 'FACE', 4: 'CURVE'}), 'POINT'),
         ('selection_type', 'custom2', 'e', (0, {0: 'BOOLEAN', 1: 'FLOAT'}), 'BOOLEAN'),
     ),
-    'NODE/GeometryNodeTransform': (
+    'NODE/GeometryNodeTransform@4': (
         ('mode', 'custom1', 'e', (0, {0: 'COMPONENTS', 1: 'MATRIX'}), 'COMPONENTS'),
     ),
-    'NODE/GeometryNodeTriangulate': (
+    'NODE/GeometryNodeTriangulate@4': (
         ('quad_method', 'custom1', 'e', (0, {0: 'BEAUTY', 1: 'FIXED', 2: 'FIXED_ALTERNATE', 3: 'SHORTEST_DIAGONAL', 4: 'LONGEST_DIAGONAL'}), 'SHORTEST_DIAGONAL'),
         ('ngon_method', 'custom2', 'e', (0, {0: 'BEAUTY', 1: 'CLIP'}), 'BEAUTY'),
     ),
     'NODE/GeometryNodeTrimCurve': (
         ('mode', 'storage.mode', 'e', (0, {0: 'FACTOR', 1: 'LENGTH'}), 'FACTOR'),
     ),
-    'NODE/GeometryNodeUVUnwrap': (
+    'NODE/GeometryNodeUVUnwrap@4': (
         ('method', 'storage.method', 'e', (0, {0: 'ANGLE_BASED', 1: 'CONFORMAL'}), 'ANGLE_BASED'),
     ),
     'NODE/GeometryNodeViewer': (
         ('ui_shortcut', 'custom1', 'v', None, 0),
         ('active_index', 'storage.active_index', 'v', None, 0),
         ('domain', 'storage.domain', 'e', (0, {-1: 'AUTO', 0: 'POINT', 1: 'EDGE', 2: 'FACE', 3: 'CORNER', 4: 'CURVE', 5: 'INSTANCE', 6: 'LAYER'}), 'AUTO'),
+    ),
+    'NODE/GeometryNodeViewer@4': (
+        ('ui_shortcut', 'custom1', 'v', None, 0),
+        ('domain', 'storage.domain', 'e', (0, {-1: 'AUTO', 0: 'POINT', 1: 'EDGE', 2: 'FACE', 3: 'CORNER', 4: 'CURVE', 5: 'INSTANCE', 6: 'LAYER'}), 'AUTO'),
         ('data_type', 'storage.data_type', 'e', (0, {10: 'FLOAT', 11: 'INT', 20: 'FLOAT4X4', 47: 'FLOAT_COLOR', 48: 'FLOAT_VECTOR', 50: 'BOOLEAN', 52: 'QUATERNION'}), 'FLOAT'),
     ),
-    'NODE/GeometryNodeVolumeToMesh': (
+    'NODE/GeometryNodeVolumeToMesh@4': (
         ('resolution_mode', 'storage.resolution_mode', 'e', (0, {0: 'GRID', 1: 'VOXEL_AMOUNT', 2: 'VOXEL_SIZE'}), 'GRID'),
     ),
     'NODE/GeometryNodeWarning': (
@@ -4755,7 +6800,14 @@ FIELD_MAPS = {
     'NODE/ShaderNodeOutputAOV': (
         ('aov_name', 'storage.name', 's', None, ''),
     ),
+    'NODE/ShaderNodeOutputAOV@4': (
+        ('aov_name', 'storage.name', 's', None, ''),
+    ),
     'NODE/ShaderNodeOutputLight': (
+        ('is_active_output', 'flag', 'b', (64, False), None),
+        ('target', 'custom1', 'e', (0, {0: 'ALL', 1: 'EEVEE', 2: 'CYCLES'}), 'ALL'),
+    ),
+    'NODE/ShaderNodeOutputLight@4': (
         ('is_active_output', 'flag', 'b', (64, False), None),
         ('target', 'custom1', 'e', (0, {0: 'ALL', 1: 'EEVEE', 2: 'CYCLES'}), 'ALL'),
     ),
@@ -4765,11 +6817,26 @@ FIELD_MAPS = {
         ('use_alpha', 'custom2', 'b', (1, False), False),
         ('use_clamp', 'custom2', 'b', (2, False), False),
     ),
+    'NODE/ShaderNodeOutputLineStyle@4': (
+        ('is_active_output', 'flag', 'b', (64, False), None),
+        ('target', 'custom1', 'e', (3, {0: 'ALL', 1: 'EEVEE', 2: 'CYCLES'}), 'ALL'),
+        ('blend_type', 'custom1', 'e', (31, {0: 'MIX', 1: 'ADD', 2: 'MULTIPLY', 3: 'SUBTRACT', 4: 'SCREEN', 5: 'DIVIDE', 6: 'DIFFERENCE', 7: 'DARKEN', 8: 'LIGHTEN', 9: 'OVERLAY', 10: 'DODGE', 11: 'BURN', 12: 'HUE', 13: 'SATURATION', 14: 'VALUE', 15: 'COLOR', 16: 'SOFT_LIGHT', 17: 'LINEAR_LIGHT', 18: 'EXCLUSION'}), 'MIX'),
+        ('use_alpha', 'custom2', 'b', (1, False), False),
+        ('use_clamp', 'custom2', 'b', (2, False), False),
+    ),
     'NODE/ShaderNodeOutputMaterial': (
         ('is_active_output', 'flag', 'b', (64, False), None),
         ('target', 'custom1', 'e', (0, {0: 'ALL', 1: 'EEVEE', 2: 'CYCLES'}), 'ALL'),
     ),
+    'NODE/ShaderNodeOutputMaterial@4': (
+        ('is_active_output', 'flag', 'b', (64, False), None),
+        ('target', 'custom1', 'e', (0, {0: 'ALL', 1: 'EEVEE', 2: 'CYCLES'}), 'ALL'),
+    ),
     'NODE/ShaderNodeOutputWorld': (
+        ('is_active_output', 'flag', 'b', (64, False), None),
+        ('target', 'custom1', 'e', (0, {0: 'ALL', 1: 'EEVEE', 2: 'CYCLES'}), 'ALL'),
+    ),
+    'NODE/ShaderNodeOutputWorld@4': (
         ('is_active_output', 'flag', 'b', (64, False), None),
         ('target', 'custom1', 'e', (0, {0: 'ALL', 1: 'EEVEE', 2: 'CYCLES'}), 'ALL'),
     ),
@@ -4859,6 +6926,21 @@ FIELD_MAPS = {
         ('sun_direction', 'storage.sun_direction', 'v', None, (0.0, 0.0, 1.0)),
         ('turbidity', 'storage.turbidity', 'v', None, 2.2),
         ('ground_albedo', 'storage.ground_albedo', 'v', None, 0.3),
+    ),
+    'NODE/ShaderNodeTexSky@4': (
+        ('sky_type', 'storage.sky_model', 'e', (0, {0: 'PREETHAM', 1: 'HOSEK_WILKIE', 2: ('SINGLE_SCATTERING', 'NISHITA'), 3: 'MULTIPLE_SCATTERING'}), None),
+        ('sun_disc', 'storage.sun_disc', 'b', (1, False), True),
+        ('sun_size', 'storage.sun_size', 'v', None, 0.009512044),
+        ('sun_intensity', 'storage.sun_intensity', 'v', None, 1.0),
+        ('sun_elevation', 'storage.sun_elevation', 'v', None, 0.2617994),
+        ('sun_rotation', 'storage.sun_rotation', 'v', None, 0.0),
+        ('altitude', 'storage.altitude', 'v', None, None),
+        ('air_density', 'storage.air_density', 'v', None, 1.0),
+        ('ozone_density', 'storage.ozone_density', 'v', None, 1.0),
+        ('sun_direction', 'storage.sun_direction', 'v', None, (0.0, 0.0, 1.0)),
+        ('turbidity', 'storage.turbidity', 'v', None, 2.2),
+        ('ground_albedo', 'storage.ground_albedo', 'v', None, 0.3),
+        ('dust_density', 'storage.dust_density', 'v', None, 1.0),
     ),
     'NODE/ShaderNodeTexVoronoi': (
         ('voronoi_dimensions', 'storage.dimensions', 'e', (0, {1: '1D', 2: '2D', 3: '3D', 4: '4D'}), '3D'),
@@ -4953,10 +7035,320 @@ FIELD_MAPS = {
         ('show_transparent', 'dtx', 'b', (128, False), False),
         ('show_in_front', 'dtx', 'b', (64, False), False),
     ),
+    'PARTICLES': (
+        ('active_texture_index', 'texact', 'v', None, 0),
+        ('use_react_start_end', 'flag', 'b', (1, False), False),
+        ('use_react_multiple', 'flag', 'b', (2, False), False),
+        ('use_regrow_hair', 'flag', 'b', (16, False), False),
+        ('show_unborn', 'flag', 'b', (32, False), False),
+        ('use_dead', 'flag', 'b', (64, False), False),
+        ('use_emit_random', 'flag', 'b', (128, False), True),
+        ('use_even_distribution', 'flag', 'b', (256, False), True),
+        ('use_die_on_collision', 'flag', 'b', (4096, False), False),
+        ('use_size_deflect', 'flag', 'b', (8192, False), False),
+        ('use_rotations', 'flag', 'b', (512, False), False),
+        ('use_dynamic_rotation', 'flag', 'b', (16384, False), False),
+        ('use_multiply_size_mass', 'flag', 'b', (65536, False), False),
+        ('use_advanced_hair', 'flag', 'b', (32768, True), False),
+        ('lock_boids_to_surface', 'flag', 'b', (524288, False), False),
+        ('use_hair_bspline', 'flag', 'b', (1024, False), False),
+        ('invert_grid', 'flag', 'b', (67108864, False), False),
+        ('hexagonal_grid', 'flag', 'b', (16777216, False), False),
+        ('apply_effector_to_children', 'flag', 'b', (134217728, False), False),
+        ('create_long_hair_children', 'flag', 'b', (268435456, False), False),
+        ('apply_guide_to_children', 'flag', 'b', (1073741824, False), False),
+        ('use_self_effect', 'flag', 'b', (4194304, False), False),
+        ('type', 'type', 'e', (0, {0: 'EMITTER', 2: 'HAIR'}), 'EMITTER'),
+        ('emit_from', 'from_', 'e', (0, {0: 'VERT', 1: 'FACE', 2: 'VOLUME'}), 'FACE'),
+        ('distribution', 'distr', 'e', (0, {0: 'JIT', 1: 'RAND', 2: 'GRID'}), 'JIT'),
+        ('physics_type', 'phystype', 'e', (0, {0: 'NO', 1: 'NEWTON', 2: 'KEYED', 3: 'BOIDS', 4: 'FLUID'}), 'NEWTON'),
+        ('rotation_mode', 'rotmode', 'e', (0, {0: 'NONE', 1: 'NOR', 2: 'VEL', 3: 'GLOB_X', 4: 'GLOB_Y', 5: 'GLOB_Z', 6: 'OB_X', 7: 'OB_Y', 8: 'OB_Z', 9: 'NOR_TAN'}), 'VEL'),
+        ('angular_velocity_mode', 'avemode', 'e', (0, {0: 'NONE', 1: 'VELOCITY', 2: 'RAND', 3: 'HORIZONTAL', 4: 'VERTICAL', 5: 'GLOBAL_X', 6: 'GLOBAL_Y', 7: 'GLOBAL_Z'}), 'VELOCITY'),
+        ('react_event', 'reactevent', 'e', (0, {0: 'DEATH', 1: 'COLLIDE', 2: 'NEAR'}), 'DEATH'),
+        ('show_guide_hairs', 'draw', 'b', (131072, False), False),
+        ('show_hair_grid', 'draw', 'b', (262144, False), False),
+        ('show_velocity', 'draw', 'b', (1, False), False),
+        ('show_size', 'draw', 'b', (4, False), False),
+        ('show_health', 'draw', 'b', (16, False), False),
+        ('use_absolute_path_time', 'draw', 'b', (32, False), False),
+        ('use_parent_particles', 'draw', 'b', (256, False), False),
+        ('show_number', 'draw', 'b', (512, False), False),
+        ('use_collection_pick_random', 'draw', 'b', (1024, False), False),
+        ('use_collection_count', 'draw', 'b', (64, False), False),
+        ('use_global_instance', 'draw', 'b', (2, False), False),
+        ('use_rotation_instance', 'draw', 'b', (128, False), False),
+        ('use_scale_instance', 'draw', 'b', (65536, True), True),
+        ('use_render_adaptive', 'draw', 'b', (2048, False), False),
+        ('use_velocity_length', 'draw', 'b', (4096, False), False),
+        ('use_whole_collection', 'draw', 'b', (16384, False), False),
+        ('use_strand_primitive', 'draw', 'b', (32768, False), False),
+        ('display_method', 'draw_as', 'e', (0, {0: 'NONE', 1: 'DOT', 2: 'CIRC', 3: 'CROSS', 4: 'AXIS', 10: 'RENDER'}), 'RENDER'),
+        ('render_type', 'ren_as', 'e', (0, {0: 'NONE', 1: 'HALO', 5: 'LINE', 6: 'PATH', 7: 'OBJECT', 8: 'COLLECTION'}), 'HALO'),
+        ('display_color', 'draw_col', 'e', (0, {0: 'NONE', 1: 'MATERIAL', 2: 'VELOCITY', 3: 'ACCELERATION'}), 'MATERIAL'),
+        ('display_size', 'draw_size', 'v', None, 0.1),
+        ('child_type', 'childtype', 'e', (0, {0: 'NONE', 1: 'SIMPLE', 2: 'INTERPOLATED'}), 'NONE'),
+        ('display_step', 'draw_step', 'v', None, 2),
+        ('render_step', 'ren_step', 'v', None, 3),
+        ('hair_step', 'hair_step', 'v', None, 5),
+        ('bending_random', 'bending_random', 'v', None, 0.0),
+        ('keys_step', 'keys_step', 'v', None, 5),
+        ('adaptive_angle', 'adapt_angle', 'v', None, 5),
+        ('adaptive_pixel', 'adapt_pix', 'v', None, 3),
+        ('display_percentage', 'disp', 'v', None, 100),
+        ('material', 'omat', 'v', None, 1),
+        ('integrator', 'integrator', 'e', (0, {0: 'EULER', 1: 'MIDPOINT', 2: 'RK4', 3: 'VERLET'}), 'MIDPOINT'),
+        ('kink', 'kink', 'e', (0, {0: 'NO', 1: 'CURL', 2: 'RADIAL', 3: 'WAVE', 4: 'BRAID', 5: 'SPIRAL'}), 'NO'),
+        ('kink_axis', 'kink_axis', 'e', (0, {0: 'X', 1: 'Y', 2: 'Z'}), 'Z'),
+        ('color_maximum', 'color_vec_max', 'v', None, 1.0),
+        ('frame_start', 'sta', 'v', None, 1.0),
+        ('frame_end', 'end', 'v', None, 200.0),
+        ('lifetime', 'lifetime', 'v', None, 50.0),
+        ('lifetime_random', 'randlife', 'v', None, 0.0),
+        ('time_tweak', 'timetweak', 'v', None, 1.0),
+        ('timestep', 'timetweak', 'S', 0.04, 0.04),
+        ('use_adaptive_subframes', 'time_flag', 'b', (1, False), False),
+        ('subframes', 'subframes', 'v', None, 0),
+        ('courant_target', 'courant_target', 'v', None, 0.2),
+        ('jitter_factor', 'jitfac', 'v', None, 1.0),
+        ('effect_hair', 'eff_hair', 'v', None, 0.0),
+        ('count', 'totpart', 'v', None, 1000),
+        ('userjit', 'userjit', 'v', None, 0),
+        ('grid_resolution', 'grid_res', 'v', None, 10),
+        ('grid_random', 'grid_rand', 'v', None, 0.0),
+        ('effector_amount', 'effector_amount', 'v', None, 0),
+        ('normal_factor', 'normfac', 'v', None, 1.0),
+        ('object_factor', 'obfac', 'v', None, 0.0),
+        ('factor_random', 'randfac', 'v', None, 0.0),
+        ('particle_factor', 'partfac', 'v', None, 0.0),
+        ('tangent_factor', 'tanfac', 'v', None, 0.0),
+        ('tangent_phase', 'tanphase', 'v', None, 0.0),
+        ('reactor_factor', 'reactfac', 'v', None, 0.0),
+        ('object_align_factor', 'ob_vel', 'v', None, (0.0, 0.0, 0.0)),
+        ('angular_velocity_factor', 'avefac', 'v', None, 0.0),
+        ('phase_factor', 'phasefac', 'v', None, 0.0),
+        ('rotation_factor_random', 'randrotfac', 'v', None, 0.0),
+        ('phase_factor_random', 'randphasefac', 'v', None, 0.0),
+        ('hair_length', 'normfac', 'S', 4.0, 4.0),
+        ('mass', 'mass', 'v', None, 1.0),
+        ('particle_size', 'size', 'v', None, 0.05),
+        ('size_random', 'randsize', 'v', None, 0.0),
+        ('collision_collection', 'collision_group', 'r', None, None),
+        ('drag_factor', 'dragfac', 'v', None, 0.0),
+        ('brownian_factor', 'brownfac', 'v', None, 0.0),
+        ('damping', 'dampfac', 'v', None, 0.0),
+        ('length_random', 'randlength', 'v', None, 0.0),
+        ('child_percent', 'child_nbr', 'v', None, 10),
+        ('rendered_child_count', 'ren_child_nbr', 'v', None, 100),
+        ('virtual_parents', 'parents', 'v', None, 0.0),
+        ('child_size', 'childsize', 'v', None, 1.0),
+        ('child_size_random', 'childrandsize', 'v', None, 0.0),
+        ('child_radius', 'childrad', 'v', None, 0.2),
+        ('child_roundness', 'childflat', 'v', None, 0.0),
+        ('clump_factor', 'clumpfac', 'v', None, 0.0),
+        ('clump_shape', 'clumppow', 'v', None, 0.0),
+        ('use_clump_curve', 'child_flag', 'b', (2, False), False),
+        ('use_clump_noise', 'child_flag', 'b', (1, False), False),
+        ('clump_noise_size', 'clump_noise_size', 'v', None, 1.0),
+        ('kink_amplitude', 'kink_amp', 'v', None, 0.2),
+        ('kink_amplitude_clump', 'kink_amp_clump', 'v', None, 1.0),
+        ('kink_amplitude_random', 'kink_amp_random', 'v', None, 0.0),
+        ('kink_frequency', 'kink_freq', 'v', None, 2.0),
+        ('kink_shape', 'kink_shape', 'v', None, 0.0),
+        ('kink_flat', 'kink_flat', 'v', None, 0.0),
+        ('kink_extra_steps', 'kink_extra_steps', 'v', None, 4),
+        ('kink_axis_random', 'kink_axis_random', 'v', None, 0.0),
+        ('roughness_1', 'rough1', 'v', None, 0.0),
+        ('roughness_1_size', 'rough1_size', 'v', None, 1.0),
+        ('roughness_2', 'rough2', 'v', None, 0.0),
+        ('roughness_2_size', 'rough2_size', 'v', None, 1.0),
+        ('roughness_2_threshold', 'rough2_thres', 'v', None, 0.0),
+        ('roughness_endpoint', 'rough_end', 'v', None, 0.0),
+        ('roughness_end_shape', 'rough_end_shape', 'v', None, 1.0),
+        ('use_roughness_curve', 'child_flag', 'b', (4, False), False),
+        ('child_length', 'clength', 'v', None, 1.0),
+        ('child_length_threshold', 'clength_thres', 'v', None, 0.0),
+        ('child_parting_factor', 'parting_fac', 'v', None, 0.0),
+        ('child_parting_min', 'parting_min', 'v', None, 0.0),
+        ('child_parting_max', 'parting_max', 'v', None, 0.0),
+        ('branch_threshold', 'branch_thres', 'v', None, 0.0),
+        ('line_length_tail', 'draw_line.0', 'v', None, 0.5),
+        ('line_length_head', 'draw_line.1', 'v', None, 0.0),
+        ('path_start', 'path_start', 'v', None, 0.0),
+        ('trail_count', 'trail_count', 'v', None, 0),
+        ('keyed_loops', 'keyed_loops', 'v', None, 1),
+        ('use_modifier_stack', 'use_modifier_stack', 'b', (1, False), False),
+        ('instance_collection', 'dup_group', 'r', None, None),
+        ('instance_object', 'dup_ob', 'r', None, None),
+        ('twist', 'twist', 'v', None, 0.0),
+        ('use_twist_curve', 'child_flag', 'b', (8, False), False),
+        ('use_close_tip', 'shape_flag', 'b', (1, False), True),
+        ('shape', 'shape', 'v', None, 0.0),
+        ('root_radius', 'rad_root', 'v', None, 1.0),
+        ('tip_radius', 'rad_tip', 'v', None, 0.0),
+        ('radius_scale', 'rad_scale', 'v', None, 0.01),
+        ('effector_weights.apply_to_hair_growing', 'effector_weights.flag', 'b', (1, False), False),
+        ('effector_weights.collection', 'effector_weights.group', 'r', None, None),
+        ('effector_weights.gravity', 'effector_weights.global_gravity', 'v', None, 1.0),
+        ('effector_weights.all', 'effector_weights.weight.0', 'v', None, 1.0),
+        ('effector_weights.force', 'effector_weights.weight.1', 'v', None, 1.0),
+        ('effector_weights.vortex', 'effector_weights.weight.2', 'v', None, 1.0),
+        ('effector_weights.magnetic', 'effector_weights.weight.3', 'v', None, 1.0),
+        ('effector_weights.wind', 'effector_weights.weight.4', 'v', None, 1.0),
+        ('effector_weights.curve_guide', 'effector_weights.weight.5', 'v', None, 1.0),
+        ('effector_weights.texture', 'effector_weights.weight.6', 'v', None, 1.0),
+        ('effector_weights.harmonic', 'effector_weights.weight.7', 'v', None, 1.0),
+        ('effector_weights.charge', 'effector_weights.weight.8', 'v', None, 1.0),
+        ('effector_weights.lennardjones', 'effector_weights.weight.9', 'v', None, 1.0),
+        ('effector_weights.boid', 'effector_weights.weight.10', 'v', None, 1.0),
+        ('effector_weights.turbulence', 'effector_weights.weight.11', 'v', None, 1.0),
+        ('effector_weights.drag', 'effector_weights.weight.12', 'v', None, 1.0),
+        ('effector_weights.smokeflow', 'effector_weights.weight.13', 'v', None, 1.0),
+    ),
+    'PARTICLESYSTEM': (
+        ('seed', 'seed', 'v', None, 0),
+        ('child_seed', 'child_seed', 'v', None, 0),
+        ('reactor_target_object', 'target_ob', 'r', None, None),
+        ('reactor_target_particle_system', 'target_psys', 'v', None, 0),
+        ('use_keyed_timing', 'flag', 'b', (8, False), False),
+        ('vertex_group_density', 'vgroup.0', 'g', None, ''),
+        ('invert_vertex_group_density', 'vg_neg', 'b', (1, False), False),
+        ('vertex_group_velocity', 'vgroup.1', 'g', None, ''),
+        ('invert_vertex_group_velocity', 'vg_neg', 'b', (2, False), False),
+        ('vertex_group_length', 'vgroup.2', 'g', None, ''),
+        ('invert_vertex_group_length', 'vg_neg', 'b', (4, False), False),
+        ('vertex_group_clump', 'vgroup.3', 'g', None, ''),
+        ('invert_vertex_group_clump', 'vg_neg', 'b', (8, False), False),
+        ('vertex_group_kink', 'vgroup.4', 'g', None, ''),
+        ('invert_vertex_group_kink', 'vg_neg', 'b', (16, False), False),
+        ('vertex_group_roughness_1', 'vgroup.5', 'g', None, ''),
+        ('invert_vertex_group_roughness_1', 'vg_neg', 'b', (32, False), False),
+        ('vertex_group_roughness_2', 'vgroup.6', 'g', None, ''),
+        ('invert_vertex_group_roughness_2', 'vg_neg', 'b', (64, False), False),
+        ('vertex_group_roughness_end', 'vgroup.7', 'g', None, ''),
+        ('invert_vertex_group_roughness_end', 'vg_neg', 'b', (128, False), False),
+        ('vertex_group_size', 'vgroup.8', 'g', None, ''),
+        ('invert_vertex_group_size', 'vg_neg', 'b', (256, False), False),
+        ('vertex_group_tangent', 'vgroup.9', 'g', None, ''),
+        ('invert_vertex_group_tangent', 'vg_neg', 'b', (512, False), False),
+        ('vertex_group_rotation', 'vgroup.10', 'g', None, ''),
+        ('invert_vertex_group_rotation', 'vg_neg', 'b', (1024, False), False),
+        ('vertex_group_field', 'vgroup.11', 'g', None, ''),
+        ('invert_vertex_group_field', 'vg_neg', 'b', (2048, False), False),
+        ('vertex_group_twist', 'vgroup.12', 'g', None, ''),
+        ('invert_vertex_group_twist', 'vg_neg', 'b', (4096, False), False),
+        ('parent', 'parent', 'r', None, None),
+        ('use_hair_dynamics', 'flag', 'b', (4, False), False),
+    ),
+    'POSEBONE': (
+        ('bbone_rollin', 'roll1', 'v', None, 0.0),
+        ('bbone_rollout', 'roll2', 'v', None, 0.0),
+        ('bbone_curveinx', 'curveInX', 'v', None, 0.0),
+        ('bbone_curveinz', 'curveInY', 'v', None, 0.0),
+        ('bbone_curveoutx', 'curveOutX', 'v', None, 0.0),
+        ('bbone_curveoutz', 'curveOutY', 'v', None, 0.0),
+        ('bbone_easein', 'ease1', 'v', None, 0.0),
+        ('bbone_easeout', 'ease2', 'v', None, 0.0),
+        ('bbone_scalein', 'scale_in', 'v', None, (1.0, 1.0, 1.0)),
+        ('bbone_scaleout', 'scale_out', 'v', None, (1.0, 1.0, 1.0)),
+        ('lock_ik_x', 'ikflag', 'b', (1, False), False),
+        ('lock_ik_y', 'ikflag', 'b', (2, False), False),
+        ('lock_ik_z', 'ikflag', 'b', (4, False), False),
+        ('use_ik_limit_x', 'ikflag', 'b', (8, False), False),
+        ('use_ik_limit_y', 'ikflag', 'b', (16, False), False),
+        ('use_ik_limit_z', 'ikflag', 'b', (32, False), False),
+        ('use_ik_rotation_control', 'ikflag', 'b', (64, False), False),
+        ('use_ik_linear_control', 'ikflag', 'b', (128, False), False),
+        ('ik_min_x', 'limitmin.0', 'v', None, -3.141593),
+        ('ik_max_x', 'limitmax.0', 'v', None, 3.141593),
+        ('ik_min_y', 'limitmin.1', 'v', None, -3.141593),
+        ('ik_max_y', 'limitmax.1', 'v', None, 3.141593),
+        ('ik_min_z', 'limitmin.2', 'v', None, -3.141593),
+        ('ik_max_z', 'limitmax.2', 'v', None, 3.141593),
+        ('ik_stiffness_x', 'stiffness.0', 'v', None, 0.0),
+        ('ik_stiffness_y', 'stiffness.1', 'v', None, 0.0),
+        ('ik_stiffness_z', 'stiffness.2', 'v', None, 0.0),
+        ('ik_stretch', 'ikstretch', 'v', None, 0.0),
+        ('ik_rotation_weight', 'ikrotweight', 'v', None, 0.0),
+        ('ik_linear_weight', 'iklinweight', 'v', None, 0.0),
+        ('custom_shape', 'custom', 'r', None, None),
+        ('custom_shape_scale_xyz', 'custom_scale_xyz', 'v', None, (1.0, 1.0, 1.0)),
+        ('custom_shape_translation', 'custom_translation', 'v', None, (0.0, 0.0, 0.0)),
+        ('custom_shape_rotation_euler', 'custom_rotation_euler', 'v', None, (0.0, 0.0, 0.0)),
+        ('use_transform_at_custom_shape', 'flag', 'b', (16, False), False),
+        ('use_transform_around_custom_shape', 'flag', 'b', (32, False), False),
+        ('use_custom_shape_bone_size', 'drawflag', 'b', (1, True), True),
+        ('custom_shape_wire_width', 'custom_shape_wire_width', 'v', None, 1.0),
+        ('lock_location', 'protectflag', 'B', ((1, 2, 4), False), (False, False, False)),
+        ('lock_rotation', 'protectflag', 'B', ((8, 16, 32), False), (False, False, False)),
+        ('lock_rotation_w', 'protectflag', 'b', (512, False), False),
+        ('lock_rotations_4d', 'protectflag', 'b', (1024, False), True),
+        ('lock_scale', 'protectflag', 'B', ((64, 128, 256), False), (False, False, False)),
+        ('color.palette', 'color.palette_index', 'e', (0, {-1: 'CUSTOM', 0: 'DEFAULT', 1: 'THEME01', 2: 'THEME02', 3: 'THEME03', 4: 'THEME04', 5: 'THEME05', 6: 'THEME06', 7: 'THEME07', 8: 'THEME08', 9: 'THEME09', 10: 'THEME10', 11: 'THEME11', 12: 'THEME12', 13: 'THEME13', 14: 'THEME14', 15: 'THEME15', 16: 'THEME16', 17: 'THEME17', 18: 'THEME18', 19: 'THEME19', 20: 'THEME20'}), 'DEFAULT'),
+    ),
+    'PROBE/*': (
+        ('show_clip', 'flag', 'b', (8, False), False),
+        ('show_influence', 'flag', 'b', (2, False), True),
+        ('visibility_buffer_bias', 'vis_bias', 'v', None, 1.0),
+        ('visibility_bleed_bias', 'vis_bleedbias', 'v', None, 0.0),
+        ('visibility_blur', 'vis_blur', 'v', None, 0.2),
+        ('invert_visibility_collection', 'flag', 'b', (32, False), False),
+        ('show_data', 'flag', 'b', (16, False), False),
+        ('use_data_display', 'flag', 'b', (16, False), False),
+        ('data_display_size', 'data_display_size', 'v', None, 0.1),
+    ),
+    'PROBE/PLANE': (
+        ('clip_start', 'clipsta', 'v', None, 0.001),
+        ('influence_distance', 'distinf', 'v', None, 0.1),
+    ),
+    'PROBE/SPHERE': (
+        ('clip_start', 'clipsta', 'v', None, 0.8),
+        ('influence_distance', 'distinf', 'v', None, 2.5),
+        ('influence_type', 'attenuation_type', 'e', (0, {0: 'ELIPSOID', 1: 'BOX'}), 'ELIPSOID'),
+        ('falloff', 'falloff', 'v', None, 0.2),
+        ('clip_end', 'clipend', 'v', None, 20.0),
+        ('use_custom_parallax', 'flag', 'b', (1, False), False),
+        ('show_parallax', 'flag', 'b', (4, False), False),
+        ('parallax_type', 'parallax_type', 'e', (0, {0: 'ELIPSOID', 1: 'BOX'}), 'ELIPSOID'),
+        ('parallax_distance', 'distpar', 'v', None, 2.5),
+    ),
+    'PROBE/VOLUME': (
+        ('clip_start', 'clipsta', 'v', None, 0.01),
+        ('influence_distance', 'distinf', 'v', None, 0.3),
+        ('intensity', 'intensity', 'v', None, 1.0),
+        ('resolution_x', 'grid_resolution_x', 'v', None, 4),
+        ('resolution_y', 'grid_resolution_y', 'v', None, 4),
+        ('resolution_z', 'grid_resolution_z', 'v', None, 4),
+        ('capture_distance', 'clipend', 'v', None, 20.0),
+        ('normal_bias', 'grid_normal_bias', 'v', None, 0.3),
+        ('view_bias', 'grid_view_bias', 'v', None, 0.0),
+        ('facing_bias', 'grid_facing_bias', 'v', None, 0.5),
+        ('bake_samples', 'grid_bake_samples', 'v', None, 2048),
+        ('surface_bias', 'grid_surface_bias', 'v', None, 0.05),
+        ('escape_bias', 'grid_escape_bias', 'v', None, 0.1),
+        ('surfel_density', 'grid_surfel_density', 'v', None, 20),
+        ('validity_threshold', 'grid_validity_threshold', 'v', None, 0.4),
+        ('dilation_threshold', 'grid_dilation_threshold', 'v', None, 0.5),
+        ('dilation_radius', 'grid_dilation_radius', 'v', None, 1.0),
+        ('capture_world', 'grid_flag', 'b', (1, False), False),
+        ('capture_indirect', 'grid_flag', 'b', (2, False), True),
+        ('capture_emission', 'grid_flag', 'b', (4, False), True),
+        ('clamp_direct', 'grid_clamp_direct', 'v', None, 0.0),
+        ('clamp_indirect', 'grid_clamp_indirect', 'v', None, 10.0),
+    ),
     'SCENE': (
         ('frame_step', 'r.frame_step', 'v', None, 1),
+        ('use_preview_range', 'r.flag', 'b', (1, False), False),
+        ('frame_preview_start', 'r.psfra', 'v', None, 0),
+        ('frame_preview_end', 'r.pefra', 'v', None, 0),
+        ('show_subframe', 'r.flag', 'b', (8, False), False),
+        ('sync_mode', 'audio.flag', 'e', (2, {0: 'NONE', 2: 'AUDIO_SYNC'}), None),
         ('gravity', 'physics_settings.gravity', 'v', None, (0.0, 0.0, -9.81)),
         ('use_gravity', 'physics_settings.flag', 'b', (1, False), True),
+        ('use_audio_scrub', 'audio.flag', 'b', (4, False), False),
+        ('audio_doppler_speed', 'audio.speed_of_sound', 'v', None, 343.3),
+        ('audio_doppler_factor', 'audio.doppler_factor', 'v', None, 1.0),
+        ('audio_distance_model', 'audio.distance_model', 'e', (0, {0: 'NONE', 1: 'INVERSE', 2: 'INVERSE_CLAMPED', 3: 'LINEAR', 4: 'LINEAR_CLAMPED', 5: 'EXPONENT', 6: 'EXPONENT_CLAMPED'}), 'INVERSE_CLAMPED'),
+        ('audio_volume', 'audio.volume', 'v', None, 1.0),
         ('render.resolution_percentage', 'r.size', 'v', None, 100),
         ('render.preview_pixel_size', 'r.preview_pixel_size', 'e', (0, {0: 'AUTO', 1: '1', 2: '2', 4: '4', 8: '8'}), 'AUTO'),
         ('render.pixel_aspect_x', 'r.xasp', 'v', None, 1.0),
@@ -5036,10 +7428,10 @@ FIELD_MAPS = {
         ('render.compositor_denoise_device', 'r.compositor_denoise_device', 'e', (0, {0: 'AUTO', 1: 'CPU', 2: 'GPU'}), 'AUTO'),
         ('render.compositor_denoise_preview_quality', 'r.compositor_denoise_preview_quality', 'e', (0, {0: 'HIGH', 1: 'BALANCED', 2: 'FAST'}), 'BALANCED'),
         ('render.compositor_denoise_final_quality', 'r.compositor_denoise_final_quality', 'e', (0, {0: 'HIGH', 1: 'BALANCED', 2: 'FAST'}), 'HIGH'),
-        ('render.image_settings.media_type', 'r.im_format.imtype', 'e', (13, {1: 'IMAGE', 8: 'VIDEO', 12: 'MULTI_LAYER_IMAGE'}), 'IMAGE'),
+        ('render.image_settings.media_type', 'r.im_format.imtype', 'e', (0, {0: 'IMAGE', 1: 'IMAGE', 4: 'IMAGE', 14: 'IMAGE', 17: 'IMAGE', 20: 'IMAGE', 21: 'IMAGE', 22: 'IMAGE', 23: 'IMAGE', 24: 'VIDEO', 26: 'IMAGE', 27: 'IMAGE', 28: 'MULTI_LAYER_IMAGE', 30: 'IMAGE', 35: 'IMAGE'}), 'IMAGE'),
         ('render.image_settings.file_format', 'r.im_format.imtype', 'e', (63, {0: 'TARGA', 1: 'IRIS', 4: 'JPEG', 14: 'TARGA_RAW', 17: 'PNG', 20: 'BMP', 21: 'HDR', 22: 'TIFF', 23: 'OPEN_EXR', 24: 'FFMPEG', 26: 'CINEON', 27: 'DPX', 28: 'OPEN_EXR_MULTILAYER', 30: 'JPEG2000', 35: 'WEBP'}), 'PNG'),
         ('render.image_settings.color_mode', 'r.im_format.planes', 'e', (0, {8: 'BW', 24: 'RGB', 32: 'RGBA'}), 'RGBA'),
-        ('render.image_settings.color_depth', 'r.im_format.depth', 'e', (0, {2: '8', 16: '16'}), '8'),
+        ('render.image_settings.color_depth', 'r.im_format.depth', 'e', (0, {1: '8', 2: '8', 4: '10', 8: '12', 16: '16', 64: '32'}), None),
         ('render.image_settings.quality', 'r.im_format.quality', 'v', None, 90),
         ('render.image_settings.compression', 'r.im_format.compress', 'v', None, 15),
         ('render.image_settings.use_preview', 'r.im_format.flag', 'b', (2, False), False),
@@ -5122,6 +7514,67 @@ FIELD_MAPS = {
         ('eevee.overscan_size', 'eevee.overscan', 'v', None, 3.0),
         ('eevee.use_raytracing', 'eevee.flag', 'b', (16384, False), False),
         ('eevee.shadow_resolution_scale', 'eevee.shadow_resolution_scale', 'v', None, 1.0),
+        ('render.border_min_x', 'r.border.xmin', 'v', None, 0.0),
+    ),
+    'SOFTBODY': (
+        ('friction', 'soft.mediafrict', 'v', None, 0.5),
+        ('mass', 'soft.nodemass', 'v', None, 1.0),
+        ('vertex_group_mass', 'soft.namedVG_Mass', 's', None, ''),
+        ('gravity', 'soft.grav', 'v', None, 9.8),
+        ('speed', 'soft.physics_speed', 'v', None, 1.0),
+        ('vertex_group_goal', 'soft.vertgroup', 'g', None, ''),
+        ('goal_min', 'soft.mingoal', 'v', None, 0.0),
+        ('goal_max', 'soft.maxgoal', 'v', None, 1.0),
+        ('goal_default', 'soft.defgoal', 'v', None, 0.7),
+        ('goal_spring', 'soft.goalspring', 'v', None, 0.5),
+        ('goal_friction', 'soft.goalfrict', 'v', None, 0.0),
+        ('pull', 'soft.inspring', 'v', None, 0.5),
+        ('push', 'soft.inpush', 'v', None, 0.5),
+        ('damping', 'soft.infrict', 'v', None, 0.5),
+        ('spring_length', 'soft.springpreload', 'v', None, 0),
+        ('aero', 'soft.aeroedge', 'v', None, 0),
+        ('plastic', 'soft.plastic', 'v', None, 0),
+        ('bend', 'soft.secondspring', 'v', None, 0.0),
+        ('shear', 'soft.shearstiff', 'v', None, 1.0),
+        ('vertex_group_spring', 'soft.namedVG_Spring_K', 's', None, ''),
+        ('collision_type', 'soft.sbc_mode', 'e', (0, {0: 'MANUAL', 1: 'AVERAGE', 2: 'MINIMAL', 3: 'MAXIMAL', 4: 'MINMAX'}), 'AVERAGE'),
+        ('ball_size', 'soft.colball', 'v', None, 0.49),
+        ('ball_stiff', 'soft.ballstiff', 'v', None, 1.0),
+        ('ball_damp', 'soft.balldamp', 'v', None, 0.5),
+        ('error_threshold', 'soft.rklimit', 'v', None, 0.1),
+        ('step_min', 'soft.minloops', 'v', None, 10),
+        ('step_max', 'soft.maxloops', 'v', None, 300),
+        ('choke', 'soft.choke', 'v', None, 3),
+        ('fuzzy', 'soft.fuzzyness', 'v', None, None),
+        ('use_auto_step', 'soft.solverflags', 'b', (2, False), True),
+        ('use_diagnose', 'soft.solverflags', 'b', (1, False), False),
+        ('use_estimate_matrix', 'soft.solverflags', 'b', (4, False), False),
+        ('location_mass_center', 'soft.lcom', 'v', None, (0.0, 0.0, 0.0)),
+        ('use_goal', 'softflag', 'b', (2, False), True),
+        ('use_edges', 'softflag', 'b', (4, False), True),
+        ('use_stiff_quads', 'softflag', 'b', (8, False), False),
+        ('use_edge_collision', 'softflag', 'b', (2048, False), False),
+        ('use_face_collision', 'softflag', 'b', (1024, False), False),
+        ('aerodynamics_type', 'softflag', 'e', (16384, {0: 'SIMPLE', 16384: 'LIFT_FORCE'}), 'SIMPLE'),
+        ('use_self_collision', 'softflag', 'b', (512, False), False),
+        ('collision_collection', 'soft.collision_group', 'r', None, None),
+        ('effector_weights.apply_to_hair_growing', 'soft.effector_weights.flag', 'b', (1, False), False),
+        ('effector_weights.collection', 'soft.effector_weights.group', 'r', None, None),
+        ('effector_weights.gravity', 'soft.effector_weights.global_gravity', 'v', None, 1.0),
+        ('effector_weights.all', 'soft.effector_weights.weight.0', 'v', None, 1.0),
+        ('effector_weights.force', 'soft.effector_weights.weight.1', 'v', None, 1.0),
+        ('effector_weights.vortex', 'soft.effector_weights.weight.2', 'v', None, 1.0),
+        ('effector_weights.magnetic', 'soft.effector_weights.weight.3', 'v', None, 1.0),
+        ('effector_weights.wind', 'soft.effector_weights.weight.4', 'v', None, 1.0),
+        ('effector_weights.curve_guide', 'soft.effector_weights.weight.5', 'v', None, 1.0),
+        ('effector_weights.texture', 'soft.effector_weights.weight.6', 'v', None, 1.0),
+        ('effector_weights.harmonic', 'soft.effector_weights.weight.7', 'v', None, 1.0),
+        ('effector_weights.charge', 'soft.effector_weights.weight.8', 'v', None, 1.0),
+        ('effector_weights.lennardjones', 'soft.effector_weights.weight.9', 'v', None, 1.0),
+        ('effector_weights.boid', 'soft.effector_weights.weight.10', 'v', None, 1.0),
+        ('effector_weights.turbulence', 'soft.effector_weights.weight.11', 'v', None, 1.0),
+        ('effector_weights.drag', 'soft.effector_weights.weight.12', 'v', None, 1.0),
+        ('effector_weights.smokeflow', 'soft.effector_weights.weight.13', 'v', None, 1.0),
     ),
     'SPEAKER': (
         ('muted', 'flag', 'b', (2, False), False),
@@ -5149,6 +7602,198 @@ FIELD_MAPS = {
         ('use_bezier_u', 'flagu', 'b', (4, False), False),
         ('use_bezier_v', 'flagv', 'b', (4, False), False),
         ('use_smooth', 'flag', 'b', (1, False), True),
+        ('hide', 'hide', 'b', (1, False), False),
+    ),
+    'STRIP': (
+        ('extrapolation', 'extendmode', 'e', (0, {0: 'HOLD', 1: 'HOLD_FORWARD', 2: 'NOTHING'}), 'HOLD'),
+        ('blend_type', 'blendmode', 'e', (0, {0: 'REPLACE', 1: 'ADD', 2: 'SUBTRACT', 3: 'MULTIPLY', 4: 'COMBINE'}), 'REPLACE'),
+        ('frame_start_raw', 'start', 'v', None, 1.0),
+        ('frame_end_raw', 'end', 'v', None, 11.0),
+        ('blend_in', 'blendin', 'v', None, 0.0),
+        ('blend_out', 'blendout', 'v', None, 0.0),
+        ('use_auto_blend', 'flag', 'b', (1024, False), False),
+        ('use_animated_influence', 'flag', 'b', (32, False), False),
+        ('use_animated_time', 'flag', 'b', (64, False), False),
+        ('use_animated_time_cyclic', 'flag', 'b', (128, False), False),
+        ('mute', 'flag', 'b', (4096, False), False),
+        ('use_reverse', 'flag', 'b', (2048, False), False),
+        ('use_sync_length', 'flag', 'b', (512, False), True),
+    ),
+    'TEXTURE/*': (
+        ('use_clamp', 'flag', 'b', (1024, True), False),
+        ('use_color_ramp', 'flag', 'b', (1, False), False),
+        ('intensity', 'bright', 'v', None, 1.0),
+        ('contrast', 'contrast', 'v', None, 1.0),
+        ('saturation', 'saturation', 'v', None, 1.0),
+        ('factor_red', 'rfac', 'v', None, 1.0),
+        ('factor_green', 'gfac', 'v', None, 1.0),
+        ('factor_blue', 'bfac', 'v', None, 1.0),
+        ('use_preview_alpha', 'flag', 'b', (32, False), False),
+    ),
+    'TEXTURE/BLEND': (
+        ('progression', 'stype', 'e', (0, {0: 'LINEAR', 1: 'QUADRATIC', 2: 'EASING', 3: 'DIAGONAL', 4: 'SPHERICAL', 5: 'QUADRATIC_SPHERE', 6: 'RADIAL'}), 'LINEAR'),
+        ('use_flip_axis', 'flag', 'e', (2, {0: 'HORIZONTAL', 2: 'VERTICAL'}), 'HORIZONTAL'),
+    ),
+    'TEXTURE/CLOUDS': (
+        ('noise_scale', 'noisesize', 'v', None, 0.25),
+        ('noise_depth', 'noisedepth', 'v', None, 2),
+        ('noise_basis', 'noisebasis', 'e', (0, {0: 'BLENDER_ORIGINAL', 1: 'ORIGINAL_PERLIN', 2: 'IMPROVED_PERLIN', 3: 'VORONOI_F1', 4: 'VORONOI_F2', 5: 'VORONOI_F3', 6: 'VORONOI_F4', 7: 'VORONOI_F2_F1', 8: 'VORONOI_CRACKLE', 14: 'CELL_NOISE'}), 'BLENDER_ORIGINAL'),
+        ('noise_type', 'noisetype', 'e', (0, {0: 'SOFT_NOISE', 1: 'HARD_NOISE'}), 'SOFT_NOISE'),
+        ('cloud_type', 'stype', 'e', (0, {0: 'GRAYSCALE', 1: 'COLOR'}), 'GRAYSCALE'),
+        ('nabla', 'nabla', 'v', None, 0.025),
+    ),
+    'TEXTURE/DISTORTED_NOISE': (
+        ('distortion', 'dist_amount', 'v', None, 1.0),
+        ('noise_scale', 'noisesize', 'v', None, 0.25),
+        ('noise_basis', 'noisebasis2', 'e', (0, {0: 'BLENDER_ORIGINAL', 1: 'ORIGINAL_PERLIN', 2: 'IMPROVED_PERLIN', 3: 'VORONOI_F1', 4: 'VORONOI_F2', 5: 'VORONOI_F3', 6: 'VORONOI_F4', 7: 'VORONOI_F2_F1', 8: 'VORONOI_CRACKLE', 14: 'CELL_NOISE'}), 'BLENDER_ORIGINAL'),
+        ('noise_distortion', 'noisebasis', 'e', (0, {0: 'BLENDER_ORIGINAL', 1: 'ORIGINAL_PERLIN', 2: 'IMPROVED_PERLIN', 3: 'VORONOI_F1', 4: 'VORONOI_F2', 5: 'VORONOI_F3', 6: 'VORONOI_F4', 7: 'VORONOI_F2_F1', 8: 'VORONOI_CRACKLE', 14: 'CELL_NOISE'}), 'BLENDER_ORIGINAL'),
+        ('nabla', 'nabla', 'v', None, 0.025),
+    ),
+    'TEXTURE/IMAGE': (
+        ('use_interpolation', 'imaflag', 'b', (1, False), True),
+        ('use_flip_axis', 'imaflag', 'b', (16, False), False),
+        ('use_alpha', 'imaflag', 'b', (2, False), True),
+        ('use_calculate_alpha', 'imaflag', 'b', (32, False), False),
+        ('invert_alpha', 'flag', 'b', (4, False), False),
+        ('filter_size', 'filtersize', 'v', None, 1.0),
+        ('extension', 'extend', 'e', (0, {1: 'EXTEND', 2: 'CLIP', 3: 'REPEAT', 4: 'CLIP_CUBE', 5: 'CHECKER'}), 'REPEAT'),
+        ('repeat_x', 'xrepeat', 'v', None, 1),
+        ('repeat_y', 'yrepeat', 'v', None, 1),
+        ('use_mirror_x', 'flag', 'b', (128, False), False),
+        ('use_mirror_y', 'flag', 'b', (256, False), False),
+        ('use_checker_odd', 'flag', 'b', (8, False), True),
+        ('use_checker_even', 'flag', 'b', (16, False), False),
+        ('checker_distance', 'checkerdist', 'v', None, 0.0),
+        ('crop_min_x', 'cropxmin', 'v', None, 0.0),
+        ('crop_min_y', 'cropymin', 'v', None, 0.0),
+        ('crop_max_x', 'cropxmax', 'v', None, 1.0),
+        ('crop_max_y', 'cropymax', 'v', None, 1.0),
+        ('image', 'ima', 'r', None, None),
+    ),
+    'TEXTURE/MAGIC': (
+        ('turbulence', 'turbul', 'v', None, 5.0),
+        ('noise_depth', 'noisedepth', 'v', None, 2),
+    ),
+    'TEXTURE/MARBLE': (
+        ('noise_scale', 'noisesize', 'v', None, 0.25),
+        ('turbulence', 'turbul', 'v', None, 5.0),
+        ('noise_depth', 'noisedepth', 'v', None, 2),
+        ('noise_type', 'noisetype', 'e', (0, {0: 'SOFT_NOISE', 1: 'HARD_NOISE'}), 'SOFT_NOISE'),
+        ('marble_type', 'stype', 'e', (0, {0: 'SOFT', 1: 'SHARP', 2: 'SHARPER'}), 'SOFT'),
+        ('noise_basis', 'noisebasis', 'e', (0, {0: 'BLENDER_ORIGINAL', 1: 'ORIGINAL_PERLIN', 2: 'IMPROVED_PERLIN', 3: 'VORONOI_F1', 4: 'VORONOI_F2', 5: 'VORONOI_F3', 6: 'VORONOI_F4', 7: 'VORONOI_F2_F1', 8: 'VORONOI_CRACKLE', 14: 'CELL_NOISE'}), 'BLENDER_ORIGINAL'),
+        ('noise_basis_2', 'noisebasis2', 'e', (0, {0: 'SIN', 1: 'SAW', 2: 'TRI'}), 'SIN'),
+        ('nabla', 'nabla', 'v', None, 0.025),
+    ),
+    'TEXTURE/MUSGRAVE': (
+        ('musgrave_type', 'stype', 'e', (0, {0: 'MULTIFRACTAL', 1: 'RIDGED_MULTIFRACTAL', 2: 'HYBRID_MULTIFRACTAL', 3: 'FBM', 4: 'HETERO_TERRAIN'}), 'MULTIFRACTAL'),
+        ('dimension_max', 'mg_H', 'v', None, 1.0),
+        ('lacunarity', 'mg_lacunarity', 'v', None, 2.0),
+        ('octaves', 'mg_octaves', 'v', None, 2.0),
+        ('offset', 'mg_offset', 'v', None, 1.0),
+        ('gain', 'mg_gain', 'v', None, 1.0),
+        ('noise_intensity', 'ns_outscale', 'v', None, 1.0),
+        ('noise_scale', 'noisesize', 'v', None, 0.25),
+        ('noise_basis', 'noisebasis', 'e', (0, {0: 'BLENDER_ORIGINAL', 1: 'ORIGINAL_PERLIN', 2: 'IMPROVED_PERLIN', 3: 'VORONOI_F1', 4: 'VORONOI_F2', 5: 'VORONOI_F3', 6: 'VORONOI_F4', 7: 'VORONOI_F2_F1', 8: 'VORONOI_CRACKLE', 14: 'CELL_NOISE'}), 'BLENDER_ORIGINAL'),
+        ('nabla', 'nabla', 'v', None, 0.025),
+    ),
+    'TEXTURE/STUCCI': (
+        ('turbulence', 'turbul', 'v', None, 5.0),
+        ('noise_basis', 'noisebasis', 'e', (0, {0: 'BLENDER_ORIGINAL', 1: 'ORIGINAL_PERLIN', 2: 'IMPROVED_PERLIN', 3: 'VORONOI_F1', 4: 'VORONOI_F2', 5: 'VORONOI_F3', 6: 'VORONOI_F4', 7: 'VORONOI_F2_F1', 8: 'VORONOI_CRACKLE', 14: 'CELL_NOISE'}), 'BLENDER_ORIGINAL'),
+        ('noise_scale', 'noisesize', 'v', None, 0.25),
+        ('noise_type', 'noisetype', 'e', (0, {0: 'SOFT_NOISE', 1: 'HARD_NOISE'}), 'SOFT_NOISE'),
+        ('stucci_type', 'stype', 'e', (0, {0: 'PLASTIC', 1: 'WALL_IN', 2: 'WALL_OUT'}), 'PLASTIC'),
+    ),
+    'TEXTURE/VORONOI': (
+        ('weight_1', 'vn_w1', 'v', None, 1.0),
+        ('weight_2', 'vn_w2', 'v', None, 0.0),
+        ('weight_3', 'vn_w3', 'v', None, 0.0),
+        ('weight_4', 'vn_w4', 'v', None, 0.0),
+        ('minkovsky_exponent', 'vn_mexp', 'v', None, 2.5),
+        ('distance_metric', 'vn_distm', 'e', (0, {0: 'DISTANCE', 1: 'DISTANCE_SQUARED', 2: 'MANHATTAN', 3: 'CHEBYCHEV', 4: 'MINKOVSKY_HALF', 5: 'MINKOVSKY_FOUR', 6: 'MINKOVSKY'}), 'DISTANCE'),
+        ('color_mode', 'vn_coltype', 'e', (0, {0: 'INTENSITY', 1: 'POSITION', 2: 'POSITION_OUTLINE', 3: 'POSITION_OUTLINE_INTENSITY'}), 'INTENSITY'),
+        ('noise_intensity', 'ns_outscale', 'v', None, 1.0),
+        ('noise_scale', 'noisesize', 'v', None, 0.25),
+        ('nabla', 'nabla', 'v', None, 0.025),
+    ),
+    'TEXTURE/WOOD': (
+        ('noise_scale', 'noisesize', 'v', None, 0.25),
+        ('turbulence', 'turbul', 'v', None, 5.0),
+        ('noise_basis', 'noisebasis', 'e', (0, {0: 'BLENDER_ORIGINAL', 1: 'ORIGINAL_PERLIN', 2: 'IMPROVED_PERLIN', 3: 'VORONOI_F1', 4: 'VORONOI_F2', 5: 'VORONOI_F3', 6: 'VORONOI_F4', 7: 'VORONOI_F2_F1', 8: 'VORONOI_CRACKLE', 14: 'CELL_NOISE'}), 'BLENDER_ORIGINAL'),
+        ('noise_type', 'noisetype', 'e', (0, {0: 'SOFT_NOISE', 1: 'HARD_NOISE'}), 'SOFT_NOISE'),
+        ('wood_type', 'stype', 'e', (0, {0: 'BANDS', 1: 'RINGS', 2: 'BANDNOISE', 3: 'RINGNOISE'}), 'BANDS'),
+        ('noise_basis_2', 'noisebasis2', 'e', (0, {0: 'SIN', 1: 'SAW', 2: 'TRI'}), 'SIN'),
+        ('nabla', 'nabla', 'v', None, 0.025),
+    ),
+    'VIEWLAYER': (
+        ('material_override', 'mat_override', 'r', None, None),
+        ('world_override', 'world_override', 'r', None, None),
+        ('samples', 'samples', 'v', None, 0),
+        ('pass_alpha_threshold', 'pass_alpha_threshold', 'v', None, 0.5),
+        ('use_pass_cryptomatte_object', 'cryptomatte_flag', 'b', (1, False), False),
+        ('use_pass_cryptomatte_material', 'cryptomatte_flag', 'b', (2, False), False),
+        ('use_pass_cryptomatte_asset', 'cryptomatte_flag', 'b', (4, False), False),
+        ('pass_cryptomatte_depth', 'cryptomatte_levels', 'v', None, 6),
+        ('use_pass_cryptomatte_accurate', 'cryptomatte_flag', 'b', (8, False), True),
+        ('use_solid', 'layflag', 'b', (1, False), True),
+        ('use_sky', 'layflag', 'b', (16, False), True),
+        ('use_ao', 'layflag', 'b', (128, False), True),
+        ('use_strand', 'layflag', 'b', (32, False), True),
+        ('use_volumes', 'layflag', 'b', (256, False), True),
+        ('use_motion_blur', 'layflag', 'b', (512, False), True),
+        ('use_grease_pencil', 'layflag', 'b', (1024, False), True),
+        ('use_pass_combined', 'passflag', 'b', (1, False), True),
+        ('use_pass_z', 'passflag', 'b', (2, False), False),
+        ('use_pass_vector', 'passflag', 'b', (512, False), False),
+        ('use_pass_position', 'passflag', 'b', (128, False), False),
+        ('use_pass_normal', 'passflag', 'b', (256, False), False),
+        ('use_pass_uv', 'passflag', 'b', (4096, False), False),
+        ('use_pass_mist', 'passflag', 'b', (16384, False), False),
+        ('use_pass_object_index', 'passflag', 'b', (2048, False), False),
+        ('use_pass_material_index', 'passflag', 'b', (262144, False), False),
+        ('use_pass_shadow', 'passflag', 'b', (32, False), False),
+        ('use_pass_ambient_occlusion', 'passflag', 'b', (64, False), False),
+        ('use_pass_emit', 'passflag', 'b', (65536, False), False),
+        ('use_pass_environment', 'passflag', 'b', (131072, False), False),
+        ('use_pass_diffuse_direct', 'passflag', 'b', (524288, False), False),
+        ('use_pass_diffuse_indirect', 'passflag', 'b', (1048576, False), False),
+        ('use_pass_diffuse_color', 'passflag', 'b', (2097152, False), False),
+        ('use_pass_glossy_direct', 'passflag', 'b', (4194304, False), False),
+        ('use_pass_glossy_indirect', 'passflag', 'b', (8388608, False), False),
+        ('use_pass_glossy_color', 'passflag', 'b', (16777216, False), False),
+        ('use_pass_transmission_direct', 'passflag', 'b', (33554432, False), False),
+        ('use_pass_transmission_indirect', 'passflag', 'b', (67108864, False), False),
+        ('use_pass_transmission_color', 'passflag', 'b', (134217728, False), False),
+        ('use_pass_subsurface_direct', 'passflag', 'b', (268435456, False), False),
+        ('use_pass_subsurface_indirect', 'passflag', 'b', (536870912, False), False),
+        ('use_pass_subsurface_color', 'passflag', 'b', (1073741824, False), False),
+        ('use', 'flag', 'b', (1, False), True),
+        ('use_freestyle', 'flag', 'b', (4, False), True),
+        ('use_pass_grease_pencil', 'grease_pencil_flags', 'b', (1, False), False),
+        ('eevee.use_pass_volume_direct', 'eevee.render_passes', 'b', (512, False), False),
+        ('eevee.use_pass_bloom', 'eevee.render_passes', 'b', (1, False), False),
+        ('eevee.use_pass_transparent', 'eevee.render_passes', 'b', (1048576, False), False),
+        ('eevee.ambient_occlusion_distance', 'eevee.ambient_occlusion_distance', 'v', None, 10.0),
+    ),
+    'VOLUME': (
+        ('is_sequence', 'is_sequence', 'b', (1, False), False),
+        ('frame_start', 'frame_start', 'v', None, 1),
+        ('frame_duration', 'frame_duration', 'v', None, 0),
+        ('frame_offset', 'frame_offset', 'v', None, 0),
+        ('sequence_mode', 'sequence_mode', 'e', (0, {0: 'CLIP', 1: 'EXTEND', 2: 'REPEAT', 3: 'PING_PONG'}), 'CLIP'),
+        ('velocity_grid', 'velocity_grid', 's', None, 'velocity'),
+        ('velocity_unit', 'velocity_unit', 'e', (0, {0: 'FRAME', 1: 'SECOND'}), 'FRAME'),
+        ('velocity_scale', 'velocity_scale', 'v', None, 1.0),
+        ('display.density', 'display.density', 'v', None, 1.0),
+        ('display.wireframe_type', 'display.wireframe_type', 'e', (0, {0: 'NONE', 1: 'BOUNDS', 2: 'BOXES', 3: 'POINTS'}), 'BOXES'),
+        ('display.wireframe_detail', 'display.wireframe_detail', 'e', (0, {0: 'COARSE', 1: 'FINE'}), 'COARSE'),
+        ('display.interpolation_method', 'display.interpolation_method', 'e', (0, {0: 'LINEAR', 1: 'CUBIC', 2: 'CLOSEST'}), 'LINEAR'),
+        ('display.use_slice', 'display.axis_slice_method', 'b', (1, False), False),
+        ('display.slice_axis', 'display.slice_axis', 'e', (0, {0: 'AUTO', 1: 'X', 2: 'Y', 3: 'Z'}), 'AUTO'),
+        ('display.slice_depth', 'display.slice_depth', 'v', None, 0.5),
+        ('render.precision', 'render.precision', 'e', (0, {0: 'HALF', 1: 'FULL', 2: 'VARIABLE'}), 'HALF'),
+        ('render.space', 'render.space', 'e', (0, {0: 'OBJECT', 1: 'WORLD'}), 'OBJECT'),
+        ('render.step_size', 'render.step_size', 'v', None, 0.0),
+        ('render.clipping', 'render.clipping', 'v', None, 0.001),
     ),
     'WORLD': (
         ('use_eevee_finite_volume', 'flag', 'b', (8, False), False),
@@ -5161,6 +7806,14 @@ FIELD_MAPS = {
         ('sun_shadow_filter_radius', 'sun_shadow_filter_radius', 'v', None, 1.0),
         ('use_sun_shadow_jitter', 'flag', 'b', (32, False), False),
         ('sun_shadow_jitter_overblur', 'sun_shadow_jitter_overblur', 'v', None, 10.0),
+        ('mist_settings.use_mist', 'mode', 'b', (1, False), False),
+        ('mist_settings.intensity', 'misi', 'v', None, 0.0),
+        ('mist_settings.start', 'miststa', 'v', None, 5.0),
+        ('mist_settings.depth', 'mistdist', 'v', None, 25.0),
+        ('mist_settings.height', 'misthi', 'v', None, 0.0),
+        ('mist_settings.falloff', 'mistype', 'e', (0, {0: 'QUADRATIC', 1: 'LINEAR', 2: 'INVERSE_QUADRATIC'}), 'QUADRATIC'),
+        ('light_settings.ao_factor', 'aoenergy', 'v', None, 1.0),
+        ('light_settings.distance', 'aodist', 'v', None, 10.0),
     ),
 }
 # END GENERATED FIELD MAPS
@@ -5262,11 +7915,25 @@ def _mapped_value(raw, kind, arg):
     return None
 
 
-def read_mapped(key, struct_obj):
+def texture_space(data):
+    """Own texture space of a mesh, curve or metaball: the base of
+    "Generated" coordinates. Without one Blender computes it."""
+    flag = safe_get(data, "texspace_flag", safe_get(data, "texflag"))
+    if flag is None or int_val(flag) & 1:
+        return []
+    return [("use_auto_texspace", False)] + [
+        (attr, _stored_value(data, path))
+        for attr, path in (("texspace_size", "texspace_size|size"),
+                           ("texspace_location", "texspace_location|loc"))
+        if isinstance(_stored_value(data, path), tuple)]
+
+
+def read_mapped(key, struct_obj, groups=()):
     """[(python_attribute, value)] of all settings that differ from
     Blender's defaults, for one parsed struct. A tuple of strings for an
     enum means: try these identifiers in order (renamed between versions).
-    Set-type enums come back as frozenset."""
+    Set-type enums come back as frozenset. "groups": names of the vertex
+    groups of the object, for fields that store the number of a group."""
     entries = _FIELD_MAP_CACHE.get(key)
     if entries is None:
         own = FIELD_MAPS.get(key, ())
@@ -5282,7 +7949,11 @@ def read_mapped(key, struct_obj):
         raw = _stored_value(struct_obj, path)
         if raw is None:
             continue
-        val = _mapped_value(raw, kind, arg)
+        if kind == "g":
+            val = (groups[raw - 1] if isinstance(raw, int)
+                   and 0 < raw <= len(groups) else None)
+        else:
+            val = _mapped_value(raw, kind, arg)
         if val is None:
             continue
         done.add(attr)
@@ -5301,6 +7972,219 @@ PRINCIPLED_RENAMED = {
 
 # Helper functions for the generated script; only those in use are written.
 SCRIPT_HELPERS = {
+    "_cycles": '''
+def _cycles(owner, group, props):
+    """Settings of Cycles; enums are given by their number."""
+    target = getattr(owner, group, None)
+    if target is None:
+        if not hasattr(bpy.context.scene, 'cycles'):
+            print(f'Not set: {owner!r}.{group} (the add-on Cycles is not enabled)')
+        return
+    for name, value in props.items():
+        prop = target.bl_rna.properties.get(name)
+        if prop is None or prop.is_readonly:  # removed in this version
+            continue
+        if prop.type == 'ENUM':
+            value = next((i.identifier for i in prop.enum_items if i.value == value), None)
+            if value is None:
+                continue
+        try:
+            setattr(target, name, value)
+        except Exception as e:
+            print(f'Not set: {owner!r}.{group}.{name} = {value!r} ({e})')
+''',
+    "_file": '''
+def _file(collection, name, path, suffix='', data=None):
+    """Load a font or sound from its file or from embedded base64 data."""
+    import base64, os, tempfile
+    temp = None
+    try:
+        if data:
+            handle, temp = tempfile.mkstemp(suffix=suffix)
+            with os.fdopen(handle, 'wb') as fh:
+                fh.write(base64.b64decode(data))
+        block = collection.load(temp or bpy.path.abspath(path))
+        if data:
+            block.pack()
+            block.filepath = path
+        block.name = name
+        return block
+    except Exception as e:
+        print(f'Not loaded: {name} from {path!r} ({e})')
+    finally:
+        if temp:
+            os.unlink(temp)
+''',
+    "_layers": '''
+def _layers(mesh, active_uv='', render_uv='', active_color='', render_color=''):
+    """Choose the active and the rendered UV map and color attribute."""
+    if active_uv in mesh.uv_layers:
+        mesh.uv_layers.active = mesh.uv_layers[active_uv]
+    if render_uv in mesh.uv_layers:
+        mesh.uv_layers[render_uv].active_render = True
+    colors = mesh.color_attributes
+    if active_color in colors:
+        colors.active_color_name = active_color
+    if render_color in colors:
+        colors.render_color_index = colors.find(render_color)
+''',
+    "_grid": '''
+def _grid(curve, rows, columns):
+    """Add a grid of surface points. bpy can only create single rows, an
+    operator joins them."""
+    for spline in curve.splines:
+        for p in spline.points:
+            p.select = False
+    for _ in range(rows):
+        spline = curve.splines.new('NURBS')
+        spline.points.add(columns - 1)
+        for i, p in enumerate(spline.points):
+            p.co, p.select = (i, _, 0, 1), True
+    obj = bpy.data.objects.new('grid', curve)
+    state = _begin(obj)
+    bpy.ops.object.mode_set(mode='EDIT')
+    bpy.ops.curve.make_segment()
+    bpy.ops.object.mode_set(mode='OBJECT')
+    _end(obj, state)
+    bpy.data.objects.remove(obj)
+    return curve.splines[-1]
+''',
+    "_points": '''
+def _points(cloud, count):
+    """Give a point cloud its number of points; without the function resize()
+    only Geometry Nodes can do that."""
+    if hasattr(cloud, 'resize'):
+        cloud.resize(count)
+        return
+    mesh = bpy.data.meshes.new('points')
+    mesh.vertices.add(count)
+    source = bpy.data.objects.new('points', mesh)
+    obj = bpy.data.objects.new('cloud', cloud)
+    group = bpy.data.node_groups.new('points', 'GeometryNodeTree')
+    group.interface.new_socket('Geometry', in_out='OUTPUT', socket_type='NodeSocketGeometry')
+    info, convert, out = (group.nodes.new(n) for n in (
+        'GeometryNodeObjectInfo', 'GeometryNodeMeshToPoints', 'NodeGroupOutput'))
+    info.inputs['Object'].default_value = source
+    group.links.new(info.outputs['Geometry'], convert.inputs[0])
+    group.links.new(convert.outputs[0], out.inputs[0])
+    obj.modifiers.new('points', 'NODES').node_group = group
+    state = _begin(obj)
+    bpy.ops.object.modifier_apply(modifier='points')
+    _end(obj, state)
+    for name in ('radius', '.select_vert'):
+        if name in cloud.attributes:
+            cloud.attributes.remove(cloud.attributes[name])
+    for obj in (obj, source):
+        bpy.data.objects.remove(obj)
+    bpy.data.meshes.remove(mesh)
+    bpy.data.node_groups.remove(group)
+''',
+    "_text_boxes": '''
+def _text_boxes(curve, boxes):
+    """boxes: (x, y, width, height)"""
+    if len(boxes) > 1:
+        obj = bpy.data.objects.new('boxes', curve)
+        state = _begin(obj)
+        bpy.ops.object.mode_set(mode='EDIT')
+        for _ in boxes[1:]:
+            bpy.ops.font.textbox_add()
+        bpy.ops.object.mode_set(mode='OBJECT')
+        _end(obj, state)
+        bpy.data.objects.remove(obj)
+    for box, (x, y, width, height) in zip(curve.text_boxes, boxes):
+        box.x, box.y, box.width, box.height = x, y, width, height
+''',
+    "_text_format": '''
+def _text_format(curve, parts):
+    """parts: (first character, end, styles, material index, kerning)"""
+    for first, end, styles, material, kerning in parts:
+        for char in curve.body_format[first:end]:
+            for name in styles:
+                setattr(char, name, True)
+            char.material_index, char.kerning = material, kerning
+''',
+    "_shape_keys": '''
+def _shape_keys(obj, keys, relative=True, eval_time=0.0):
+    """Shape keys of a curve or lattice: (name, properties, relative key,
+    values per point)"""
+    for name, props, _, points in keys:
+        block = obj.shape_key_add(name=name, from_mix=False)
+        for p, v in zip(block.data, points):
+            if len(v) > 5:
+                p.handle_left, p.co, p.handle_right = v[:3], v[3:6], v[6:9]
+            else:
+                p.co = v[:3]
+            if len(v) > 3:
+                p.tilt, p.radius = v[-2:]
+        _set(block, props)
+    blocks = obj.data.shape_keys.key_blocks
+    for name, _, base, _ in keys:
+        if base:
+            blocks[name].relative_key = blocks[base]
+    if not relative:
+        obj.data.shape_keys.use_relative = False
+        obj.data.shape_keys.eval_time = eval_time
+''',
+    "_particles": '''
+def _particles(modifier, name, settings):
+    system = modifier.particle_system
+    own = system.settings
+    system.name = name
+    if settings:
+        system.settings = settings
+        bpy.data.particles.remove(own)
+''',
+    "_field": '''
+def _field(obj, props):
+    """Force field; only the operator can create it."""
+    if obj.field is None or obj.field.type == 'NONE':
+        state = _begin(obj)
+        bpy.ops.object.forcefield_toggle()
+        _end(obj, state)
+    _set(obj.field, props)
+''',
+    "_hide_bone": '''
+def _hide_bone(bone):
+    if 'hide' not in bone.bl_rna.properties:  # before Blender 5.0
+        bone = bone.bone
+    bone.hide = True
+''',
+    "_bone_collections": '''
+def _bone_collections(armature, items):
+    """items: (name, index of the parent, visible, solo, bones)"""
+    if not hasattr(armature, 'collections'):  # before Blender 4.0
+        return
+    for old in list(armature.collections):
+        armature.collections.remove(old)
+    made = {}
+    todo = dict(enumerate(items))
+    while todo:  # parents first
+        for i, (name, parent, visible, solo, bones) in list(todo.items()):
+            if parent in todo:
+                continue
+            made[i] = c = armature.collections.new(name, parent=made.get(parent))
+            c.is_visible, c.is_solo = visible, solo
+            for bone in bones:
+                c.assign(armature.bones[bone])
+            del todo[i]
+    return [made[i] for i in range(len(items))]
+''',
+    "_view_layer": '''
+def _view_layer(layer, collections=(), hidden=(), active=None):
+    """collections: (path of names, properties)"""
+    for path, props in collections:
+        item = layer.layer_collection
+        for name in path:
+            item = item.children.get(name) if item else None
+        for name, value in props.items() if item else ():
+            setattr(item, name, value)
+    layer.update()
+    for name in hidden:
+        if name in layer.objects:
+            bpy.data.objects[name].hide_set(True, view_layer=layer)
+    if active and active in layer.objects:
+        layer.objects.active = layer.objects[active]
+''',
     "Matrix": "from mathutils import Matrix",
     "_set": '''
 def _set(owner, props):
@@ -5313,6 +8197,8 @@ def _set(owner, props):
         for name in parents:
             target = getattr(target, name, None)
         attr = next((a for a in attr.split('|') if hasattr(target, a)), attr)
+        if attr == 'media_type' and not hasattr(target, attr):
+            continue  # since Blender 5.0
         for v in value if isinstance(value, list) else [value]:
             try:
                 setattr(target, attr, v)
@@ -5320,7 +8206,32 @@ def _set(owner, props):
             except Exception as e:
                 error = e
         else:
-            print(f'Not set: {owner!r}.{path} = {value!r} ({error})')
+            if not _as_input(target, attr, value):
+                print(f'Not set: {owner!r}.{path} = {value!r} ({error})')
+
+def _as_input(node, attr, value):
+    """Many node settings became inputs in Blender 5.0."""
+    if hasattr(node, attr):
+        return False
+    def plain(text):
+        return text.upper().replace(' ', '_').replace('-', '_')
+    for s in getattr(node, 'inputs', ()):
+        if not isinstance(value, str):
+            if plain(s.name) in (attr.upper(), attr.upper().removeprefix('USE_')):
+                try:
+                    s.default_value = value
+                    return True
+                except TypeError:
+                    pass
+        elif s.type == 'MENU' and attr.upper().endswith(plain(s.name)):
+            try:
+                s.default_value = '?'
+            except TypeError as e:  # the message lists the entries
+                for name in str(e).split('not found in')[-1].split("'")[1::2]:
+                    if plain(name) == value:
+                        s.default_value = name
+                        return True
+    return False
 ''',
     "_new": '''
 def _new(collection, *args, **kwargs):
@@ -5363,7 +8274,22 @@ def _image(name, size, path='', colorspace='', alpha='', generated=None,
                                    ('alpha_mode', alpha)) if v})
 ''',
     "_node": '''
+# Nodes that Blender 5.0 replaced
+_RENAMED = {
+    'CompositorNodeComposite': ('NodeGroupOutput', None),
+    'CompositorNodeCurveVec': ('ShaderNodeVectorCurve', None),
+    **{'CompositorNode' + n: ('ShaderNode' + n, None) for n in (
+        'CombineXYZ', 'SeparateXYZ', 'Gamma', 'MapRange', 'Math', 'MixRGB', 'ValToRGB', 'Value')},
+    **{f'CompositorNode{a}{c}A': (f'CompositorNode{b}Color', c) for c in ('RGB', 'HSV', 'YCC', 'YUV')
+       for a, b in (('Comb', 'Combine'), ('Sep', 'Separate'))},
+    **{f'ShaderNode{a}{c}': (f'ShaderNode{a}Color', c) for c in ('RGB', 'HSV')
+       for a in ('Combine', 'Separate')},
+}
+
 def _node(tree, idname, name, location, props):
+    if not hasattr(bpy.types, idname) or idname in _RENAMED and bpy.app.version >= (5, 0):
+        idname, mode = _RENAMED.get(idname, (idname, None))
+        props = {'mode': mode, **props} if mode else props
     node = _new(tree.nodes, idname)
     _set(node, {'name': name, 'location': location, **props})
     return node
@@ -5374,6 +8300,8 @@ def _sock(sockets, key):
     'old_name|new_name' if the name depends on the Blender version."""
     if isinstance(key, int):
         return sockets[key] if key < len(sockets) else None
+    if isinstance(key, tuple):  # position and name; newer versions add sockets in front
+        return next((s for s in sockets[key[0]:] if s.name == key[1]), _sock(sockets, key[0]))
     for name in key.split('|'):
         for s in sockets:
             if s.identifier == name:
@@ -5390,6 +8318,30 @@ def _inputs(node, values, sockets='inputs'):
         except Exception as e:
             print(f'Not set: {node.name}.{sockets}[{key!r}] = {value!r} ({e})')
 ''',
+    "_items": '''
+def _items(node, name, rows):
+    """Fill an item list of a node with rows of (arguments of new, settings)."""
+    items = next((i for i in (_get(node, n) for n in name.split('|')) if i is not None), None)
+    if items is None:
+        print(f'Not set: {node.name}.{name}')
+        return
+    try:
+        while len(items) > len(rows):
+            items.remove(items[-1])
+        for i, (args, props) in enumerate(rows):
+            if i < len(items):
+                _set(items[i], dict(zip(('socket_type', 'name')[2 - len(args):], args)))
+            else:
+                items.new(*args)
+            _set(items[i], props)
+    except Exception as e:
+        print(f'Not set: {node.name}.{name} ({e})')
+
+def _get(owner, path):
+    for name in path.split('.'):
+        owner = getattr(owner, name, None)
+    return owner
+''',
     "_link": '''
 def _link(tree, node_a, output, node_b, input):
     if node_a and node_b:
@@ -5399,22 +8351,76 @@ def _link(tree, node_a, output, node_b, input):
         else:
             print(f'Not linked: {node_a.name}[{output!r}] -> {node_b.name}[{input!r}]')
 ''',
+    "_panel": '''
+def _panel(tree, name, description, closed, parent=None):
+    """Add a panel to the interface of a node group (since Blender 4.0)."""
+    if not hasattr(tree, 'interface'):
+        return None
+    panel = tree.interface.new_panel(name, description=description, default_closed=closed)
+    if parent:
+        try:
+            tree.interface.move_to_parent(panel, parent, len(parent.interface_items))
+        except Exception as e:
+            print(f'Not moved: panel {name!r} ({e})')
+    return panel
+''',
+    "_compositor": '''
+def _compositor(scene, use):
+    """Empty compositor tree of a scene, a node group since Blender 5.0."""
+    if hasattr(scene, 'node_tree'):
+        scene.use_nodes = True
+        tree = scene.node_tree
+        scene.use_nodes = use
+    else:
+        tree = bpy.data.node_groups.new('Compositing', 'CompositorNodeTree')
+        tree.interface.new_socket('Image', in_out='OUTPUT', socket_type='NodeSocketColor')
+        scene.compositing_node_group = tree if use else None
+        tree.use_fake_user = not use
+    tree.nodes.clear()
+    return tree
+''',
+    "_file_slots": '''
+def _file_slots(node, slots):
+    """Files of a File Output node: (path, settings, layer)"""
+    if hasattr(node, 'file_output_items'):  # Blender 5.0+
+        node.file_output_items.clear()
+        for path, props, layer in slots:
+            node.file_output_items.new('RGBA', path).save_as_render = props.get('save_as_render', True)
+        return
+    layers = node.format.file_format == 'OPEN_EXR_MULTILAYER'
+    files = node.layer_slots if layers else node.file_slots
+    files.clear()
+    for path, props, layer in slots:
+        files.new(layer if layers else path)
+        if not layers:
+            _set(files[-1], props)
+''',
+    "_menu": '''
+def _menu(tree, index, value):
+    """Default of a menu input; its entries exist once the group is linked."""
+    try:
+        [i for i in tree.interface.items_tree if i.item_type == 'SOCKET' and
+         i.in_out == 'INPUT'][index].default_value = value
+    except Exception as e:
+        print(f'Not set: {tree.name} input {index} = {value!r} ({e})')
+''',
     "_interface": '''
-def _interface(tree, name, in_out, socket_type, default=None):
+def _interface(tree, name, in_out, socket_type, default=None, props=None, panel=None):
     """Add an input or output to a node group."""
     try:
         if hasattr(tree, 'interface'):
-            s = tree.interface.new_socket(name=name, in_out=in_out, socket_type=socket_type)
+            s = tree.interface.new_socket(name=name, in_out=in_out, socket_type=socket_type, parent=panel)
         else:  # before Blender 4.0
             s = (tree.inputs if in_out == 'INPUT' else tree.outputs).new(socket_type, name)
+        _set(s, props or {})
         if default is not None:
             s.default_value = default
     except Exception as e:
         print(f'Not created: {tree.name} {in_out} {name!r} {socket_type} ({e})')
 ''',
     "_ramp": '''
-def _ramp(node, stops, color_mode, interpolation, hue_interpolation):
-    ramp = getattr(node, 'color_ramp', None)
+def _ramp(owner, stops, color_mode, interpolation, hue_interpolation):
+    ramp = getattr(owner, 'color_ramp', None)
     if ramp is None:
         return
     while len(ramp.elements) > 1:
@@ -5427,10 +8433,12 @@ def _ramp(node, stops, color_mode, interpolation, hue_interpolation):
     ramp.hue_interpolation = hue_interpolation
 ''',
     "_curves": '''
-def _curves(node, curves):
-    mapping = getattr(node, 'mapping', None)
+def _curves(owner, curves, props=(), attr='mapping'):
+    mapping = getattr(owner, attr, None)
     if mapping is None:
         return
+    for key, value in dict(props).items():
+        setattr(mapping, key, value)
     for curve, points in zip(mapping.curves, curves):
         while len(curve.points) > 2:
             curve.points.remove(curve.points[1])
@@ -5441,6 +8449,33 @@ def _curves(node, curves):
         for p, (x, y, handle) in zip(curve.points, points):
             p.location, p.handle_type = (x, y), handle
     mapping.update()
+''',
+    "_profile": '''
+def _profile(profile, points):
+    """Custom profile of a bevel: x, y and the types of both handles."""
+    while len(profile.points) > 2:
+        profile.points.remove(profile.points[1])
+    for x, y, _a, _b in points[1:-1]:
+        profile.points.add(x, y)
+    for p, (x, y, first, second) in zip(profile.points, points):
+        p.location, p.handle_type_1, p.handle_type_2 = (x, y), first, second
+    profile.update()
+''',
+    "_bind": '''
+def _bind(obj, name, operator):
+    """Bind a modifier to its target, with all armatures at rest."""
+    rigs = [(a, a.pose_position) for a in bpy.data.armatures]
+    for a, _ in rigs:
+        a.pose_position = 'REST'
+    state = _begin(obj)
+    try:
+        with bpy.context.temp_override(object=obj, active_object=obj):
+            getattr(bpy.ops.object, operator)(modifier=name)
+    except RuntimeError as e:
+        print("Not bound:", obj.name, name, e)
+    _end(obj, state)
+    for a, position in rigs:
+        a.pose_position = position
 ''',
     "_gn_inputs": '''
 def _gn_inputs(modifier, values):
@@ -5502,20 +8537,57 @@ def _use_action(owner, action, like=None):
     """Assign an action; `like` is an owner that uses the same slot."""
     data = owner.animation_data or owner.animation_data_create()
     data.action = action
-    if like and hasattr(data, 'action_slot'):
-        try:
-            data.action_slot = like.animation_data.action_slot
-        except Exception as e:
-            print(f'Not set: action slot of {owner.name} ({e})')
+    slot = _use_action.slots.get((like, action))
+    if slot is not None:
+        data.action_slot = next(s for s in action.slots if s.handle == slot)
+
+
+_use_action.slots = {}
+''',
+    "_modifiers": '''
+def _modifiers(curve, items):
+    """Modifiers of an F-Curve: (type, properties, coefficients or points)"""
+    for kind, props, extra in items:
+        m = curve.modifiers.new(kind)
+        for _ in range(2):  # limits are clamped against each other
+            _set(m, props)
+        if kind == 'GENERATOR' and extra:
+            m.coefficients = extra
+        elif kind == 'ENVELOPE':
+            for frame, low, high in extra:
+                p = m.control_points.add(frame)
+                p.min, p.max = low, high
 ''',
     "_keys": '''
-def _keys(owner, action, path, index, keys, linear_extend=False, cycles=None):
+def _keys(owner, action, path, index, keys, linear_extend=False, modifiers=(), mute=False, group=None):
     """Create one F-Curve. keys: (frame, value, interpolation, easing,
-    left handle, right handle, left type, right type)"""
+    left handle, right handle, left type, right type). owner is a data-block
+    or, for an action without one, (type, slot name)."""
     if hasattr(action, 'fcurve_ensure_for_datablock'):  # Blender 4.4+
-        curve = action.fcurve_ensure_for_datablock(owner, path, index=index)
+        if isinstance(owner, tuple):
+            slot = next((s for s in action.slots if (s.target_id_type, s.name_display) == owner), None)
+            slot = slot or action.slots.new(*owner)
+            layer = action.layers[0] if action.layers else action.layers.new('Layer')
+            strip = layer.strips[0] if layer.strips else layer.strips.new(type='KEYFRAME')
+            home = strip.channelbag(slot, ensure=True)
+            curve = home.fcurves.new(path, index=index)
+        else:
+            curve = action.fcurve_ensure_for_datablock(owner, path, index=index)
+            slot = owner.animation_data.action_slot
+            _use_action.slots[owner, action] = slot.handle
+            home = action.layers[0].strips[0].channelbag(slot)
     else:
+        if isinstance(owner, tuple):
+            action.id_root = owner[0]
+        home = action
         curve = action.fcurves.find(path, index=index) or action.fcurves.new(path, index=index)
+    if group:
+        curve.group = home.groups.get(group) or home.groups.new(group)
+    _fill_curve(curve, keys, linear_extend, modifiers)
+    curve.mute = mute
+''',
+    "_fill_curve": '''
+def _fill_curve(curve, keys, linear_extend, modifiers):
     curve.keyframe_points.add(len(keys))
     for p, (frame, value, interpolation, easing, left, right, lt, rt) in zip(
             curve.keyframe_points, keys):
@@ -5524,15 +8596,28 @@ def _keys(owner, action, path, index, keys, linear_extend=False, cycles=None):
         p.handle_left_type, p.handle_right_type = lt, rt
         if left:
             p.handle_left, p.handle_right = left, right
-    if linear_extend:
-        curve.extrapolation = 'LINEAR'
-    if cycles:
-        m = curve.modifiers.new('CYCLES')
-        m.mode_before, m.mode_after, m.cycles_before, m.cycles_after = cycles
+    curve.extrapolation = 'LINEAR' if linear_extend else 'CONSTANT'
+    _modifiers(curve, modifiers)
     curve.update()
 ''',
+    "_nla": '''
+def _nla(owner, tracks):
+    """tracks: (name, properties, [(strip, action, start, properties)])"""
+    data = owner.animation_data or owner.animation_data_create()
+    data.action = None
+    for name, props, strips in tracks:
+        track = data.nla_tracks.new()
+        track.name = name
+        for strip_name, action, start, strip_props in strips:
+            strip = track.strips.new(strip_name, int(start), action)
+            slot = _use_action.slots.get((owner, action))
+            if slot is not None:
+                strip.action_slot = next(s for s in action.slots if s.handle == slot)
+            _set(strip, strip_props)
+        _set(track, props)
+''',
     "_driver": '''
-def _driver(owner, path, index, kind, expression, use_self, variables):
+def _driver(owner, path, index, kind, expression, use_self, variables, curve_data=None):
     """variables: (name, type, [target properties])"""
     try:
         try:
@@ -5550,25 +8635,177 @@ def _driver(owner, path, index, kind, expression, use_self, variables):
         for target, props in zip(var.targets, targets):
             _set(target, props)
     driver.expression = expression
+    if curve_data:
+        curve.keyframe_points.clear()
+        for m in list(curve.modifiers):
+            curve.modifiers.remove(m)
+        _fill_curve(curve, *curve_data)
 ''',
 }
 # What each helper needs besides itself
 SCRIPT_HELPER_NEEDS = {
-    "_node": ("_new", "_set"), "_image": ("_set",), "_inputs": ("_sock",), "_link": ("_sock",),
-    "_driver": ("_set",),
+    "_node": ("_new", "_set"), "_items": ("_set",), "_file_slots": ("_set",), "_interface": ("_set",), "_image": ("_set",), "_inputs": ("_sock",), "_link": ("_sock",),
+    "_driver": ("_set", "_fill_curve", "_modifiers"), "_modifiers": ("_set",),
+    "_keys": ("_fill_curve", "_modifiers", "_set", "_use_action"),
+    "_nla": ("_set", "_use_action"), "_field": ("_begin", "_end", "_set"),
+    "_text_boxes": ("_begin", "_end"), "_grid": ("_begin", "_end"),
+    "_points": ("_begin", "_end"), "_bind": ("_begin", "_end"),
+    "_shape_keys": ("_set",),
 }
 
 # Node groups get new socket identifiers, so their sockets go by position.
+# Sockets that Blender 5.0 renamed: node -> (inputs, outputs)
+_FIRST_COLORS = {"Image": "Color1", "Image_001": "Color2"}
+SOCKETS_RENAMED = {
+    "CompositorNodeAlphaOver": (
+        {"Image": "Background", "Image_001": "Foreground"}, {}),
+    "CompositorNodeBokehBlur": ({"Bounding box": "Mask"}, {}),
+    "CompositorNodeColorCorrection": (
+        {f"{k} Lift": f"{k} Offset" for k in (
+            "Master", "Highlights", "Midtones", "Shadows")}, {}),
+    "CompositorNodeDisplace": ({"Vector": "Displacement"}, {}),
+    "CompositorNodeLevels": ({}, {"Std Dev": "Standard Deviation"}),
+    "CompositorNodeRGB": ({}, {"RGBA": "Color"}),
+    "CompositorNodeRotate": ({"Degr": "Angle"}, {}),
+    "CompositorNodeZcombine": (
+        {"Image": "A", "Z": "Depth A", "Image_001": "B", "Z_001": "Depth B"},
+        {"Image": "Result", "Z": "Depth"}),
+    "CompositorNodeGamma": ({"Image": "Color"}, {"Image": "Color"}),
+    "CompositorNodeMixRGB": (_FIRST_COLORS, {"Image": "Color"}),
+    "CompositorNodeValToRGB": ({}, {"Image": "Color"}),
+}
+for _names in ("R G B", "H S V", "Y Cb Cr", "Y U V"):
+    _kind = "".join(n[0] for n in _names.split())
+    _parts = dict(zip(_names.split(), ("Red", "Green", "Blue")))
+    SOCKETS_RENAMED[f"CompositorNodeSep{_kind}A"] = ({}, _parts)
+    SOCKETS_RENAMED[f"CompositorNodeComb{_kind}A"] = (_parts, {})
+    if _kind in ("RGB", "HSV"):
+        SOCKETS_RENAMED[f"ShaderNodeSeparate{_kind}"] = (
+            {"Image": "Color"}, _parts)
+        SOCKETS_RENAMED[f"ShaderNodeCombine{_kind}"] = (
+            _parts, {"Image": "Color"})
 SOCKETS_BY_POSITION = {"ShaderNodeGroup", "GeometryNodeGroup",
+                       "CompositorNodeGroup",
                        "NodeGroupInput", "NodeGroupOutput"}
-# Nodes whose sockets are defined by an item list that is not exported.
-DYNAMIC_NODES = {
-    "GeometryNodeSimulationInput", "GeometryNodeSimulationOutput",
-    "GeometryNodeRepeatInput", "GeometryNodeRepeatOutput",
-    "GeometryNodeForeachGeometryElementInput",
-    "GeometryNodeForeachGeometryElementOutput", "GeometryNodeBake",
-    "GeometryNodeCaptureAttribute", "GeometryNodeMenuSwitch",
-    "GeometryNodeIndexSwitch", "GeometryNodeViewer",
+# Nodes whose sockets come from item lists:
+# (RNA name, stored list, stored length, arguments of "new", further fields)
+DOMAINS = {0: "POINT", 1: "EDGE", 2: "FACE", 3: "CORNER", 4: "CURVE",
+           5: "INSTANCE", 6: "LAYER"}
+STRUCTURE_TYPES = {0: "AUTO", 1: "SINGLE", 2: "DYNAMIC", 3: "FIELD", 4: "GRID"}
+SOCKET_TYPES = {0: "FLOAT", 1: "VECTOR", 2: "RGBA", 3: "SHADER", 4: "BOOLEAN",
+                6: "INT", 7: "STRING", 8: "OBJECT", 9: "IMAGE",
+                10: "GEOMETRY", 11: "COLLECTION", 12: "TEXTURE",
+                13: "MATERIAL", 14: "ROTATION", 15: "MENU", 16: "MATRIX",
+                17: "BUNDLE", 18: "CLOSURE"}
+# Capture Attribute stores the type of the attribute instead of the socket
+ATTRIBUTE_SOCKETS = {10: "FLOAT", 11: "INT", 17: "RGBA", 20: "MATRIX",
+                     47: "RGBA", 48: "VECTOR", 50: "BOOLEAN", 52: "ROTATION"}
+_ITEM_STRUCTURE = (("structure_type", "structure_type", STRUCTURE_TYPES),)
+NODE_ITEMS = {
+    "GeometryNodeRepeatOutput": (
+        ("repeat_items", "items", "items_num", "socket_type", ()),),
+    "GeometryNodeSimulationOutput": (
+        ("state_items", "items", "items_num", "socket_type",
+         (("attribute_domain", "attribute_domain", DOMAINS),)),),
+    "GeometryNodeForeachGeometryElementOutput": (
+        ("input_items", "input_items.items", "input_items.items_num",
+         "socket_type", ()),
+        ("main_items", "main_items.items", "main_items.items_num",
+         "socket_type", ()),
+        ("generation_items", "generation_items.items",
+         "generation_items.items_num", "socket_type",
+         (("domain", "domain", DOMAINS),))),
+    "GeometryNodeBake": (
+        ("bake_items", "items", "items_num", "socket_type",
+         (("attribute_domain", "attribute_domain", DOMAINS),
+          ("is_attribute", "flag", 1))),),
+    "GeometryNodeCaptureAttribute": (
+        ("capture_items", "capture_items", "capture_items_num",
+         "data_type", ()),),
+    "GeometryNodeMenuSwitch": (
+        ("enum_items|enum_definition.enum_items",
+         "enum_definition.items_array", "enum_definition.items_num", "name",
+         (("description", "description", None),)),),
+    "GeometryNodeIndexSwitch": (
+        ("index_switch_items", "items", "items_num", "", ()),),
+    "GeometryNodeViewer": (
+        ("viewer_items", "items", "items_num", "socket_type", ()),),
+    "GeometryNodeFieldToGrid": (
+        ("grid_items", "items", "items_num", "data_type", ()),),
+    "FunctionNodeFormatString": (
+        ("format_items", "items", "items_num", "socket_type", ()),),
+    "CompositorNodeOutputFile": (
+        ("file_output_items", "items", "items_count", "socket_type",
+         (("save_as_render", "save_as_render", "bool"),
+          ("override_node_format", "override_node_format", "bool"))),),
+    "NodeCombineBundle": (
+        ("bundle_items", "items", "items_num", "socket_type",
+         _ITEM_STRUCTURE),),
+    "NodeSeparateBundle": (
+        ("bundle_items", "items", "items_num", "socket_type",
+         _ITEM_STRUCTURE),),
+    "NodeClosureOutput": (
+        ("input_items", "input_items.items", "input_items.items_num",
+         "socket_type", _ITEM_STRUCTURE),
+        ("output_items", "output_items.items", "output_items.items_num",
+         "socket_type", _ITEM_STRUCTURE)),
+    "NodeEvaluateClosure": (
+        ("input_items", "input_items.items", "input_items.items_num",
+         "socket_type", _ITEM_STRUCTURE),
+        ("output_items", "output_items.items", "output_items.items_num",
+         "socket_type", _ITEM_STRUCTURE)),
+}
+# Settings of node group sockets
+INTERFACE_FLAGS = (("hide_value", 4), ("hide_in_modifier", 8),
+                   ("force_non_field", 32), ("layer_selection_field", 64),
+                   ("is_inspect_output", 128), ("is_panel_toggle", 256),
+                   ("menu_expanded", 512), ("optional_label", 1024))
+INTERFACE_DEFAULTS = {1: "INDEX", 2: "ID_OR_INDEX", 3: "NORMAL",
+                      4: "POSITION", 5: "INSTANCE_TRANSFORM",
+                      6: "HANDLE_LEFT", 7: "HANDLE_RIGHT"}
+SOCKET_SUBTYPES = {1: "FILE_PATH", 14: "PERCENTAGE", 15: "FACTOR",
+                   327696: "ANGLE", 393233: "TIME", 458769: "TIME_ABSOLUTE",
+                   65554: "DISTANCE", 852012: "WAVELENGTH",
+                   917549: "COLOR_TEMPERATURE", 983086: "FREQUENCY",
+                   65557: "TRANSLATION", 22: "DIRECTION", 524311: "VELOCITY",
+                   589848: "ACCELERATION", 327706: "EULER", 29: "XYZ"}
+# Curves in settings: (RNA name, DNA path, (setting, values with the curve))
+CURVE_MAPS = {
+    "MOD/HOOK": (("falloff_curve", "curfalloff",
+                  ("falloff_type", ("CURVE",))),),
+    "MOD/WARP": (("falloff_curve", "curfalloff",
+                  ("falloff_type", ("CURVE",))),),
+    "MOD/VERTEX_WEIGHT_EDIT": (("map_curve", "cmap_curve",
+                                ("falloff_type", ("CURVE",))),),
+    "MOD/VERTEX_WEIGHT_PROXIMITY": (("map_curve", "cmap_curve",
+                                     ("falloff_type", ("CURVE",))),),
+    "PARTICLES": (
+        ("clump_curve", "clumpcurve", ("use_clump_curve", (True,))),
+        ("roughness_curve", "roughcurve", ("use_roughness_curve", (True,))),
+        ("twist_curve", "twistcurve", ("use_twist_curve", (True,)))),
+    "SCENE": (("view_settings.curve_mapping", "view_settings.curve_mapping",
+               ("view_settings.use_curve_mapping", (True,))),),
+}
+CURVE_MAPS.update({
+    "MOD/GREASE_PENCIL_" + kind: ((
+        "custom_curve", "influence.custom_curve",
+        ("use_custom_curve", (True,))),)
+    for kind in ("COLOR", "HOOK", "NOISE", "OPACITY", "SMOOTH", "THICKNESS",
+                 "TINT")})
+# Modifiers that store how the mesh is attached to a target: DNA fields that
+# show it and the operator that does it again
+BINDINGS = {
+    "SURFACE_DEFORM": ("verts", "surfacedeform_bind"),
+    "MESH_DEFORM": ("bindcagecos", "meshdeform_bind"),
+    "LAPLACIANDEFORM": ("vertexco", "laplaciandeform_bind"),
+    "CORRECTIVE_SMOOTH": ("bind_coords", "correctivesmooth_bind"),
+}
+# Modifiers with parts that are not converted
+INCOMPLETE_MODIFIERS = {
+    "DYNAMIC_PAINT": "the settings of canvas and brush",
+    "GREASE_PENCIL_DASH": "the list of segments",
+    "GREASE_PENCIL_TIME": "the list of segments",
+    "GREASE_PENCIL_TINT": "the color ramp",
 }
 # DNA struct -> bpy.data collection, for references between data-blocks
 DATA_COLLECTIONS = {
@@ -5578,18 +8815,23 @@ DATA_COLLECTIONS = {
     "Mesh": "meshes", "Curve": "curves", "Lamp": "lights",
     "Camera": "cameras", "bArmature": "armatures", "World": "worlds",
     "Scene": "scenes", "Lattice": "lattices", "Speaker": "speakers",
-    "MetaBall": "metaballs",
+    "MetaBall": "metaballs", "Tex": "textures",
+    "ParticleSettings": "particles", "VFont": "fonts", "bSound": "sounds",
 }
 # Properties that decide which values others accept are set first.
 SET_FIRST = {k: i for i, k in enumerate((
-    "dimensions", "data_type", "display_settings.display_device",
+    "dimensions", "data_type", "fluid_type", "render.use_preview_range", "display_settings.display_device",
     "view_settings.view_transform", "render.image_settings.media_type",
-    "render.image_settings.file_format"))}
+    "render.image_settings.file_format", "format.media_type",
+    "format.file_format"))}
 
 # Value and RGB nodes keep their setting in the output socket.
-VALUE_IN_OUTPUT_NODES = {"ShaderNodeValue", "ShaderNodeRGB", "ShaderNodeNormal"}
+VALUE_IN_OUTPUT_NODES = {
+    "ShaderNodeValue", "ShaderNodeRGB", "ShaderNodeNormal",
+    "CompositorNodeValue", "CompositorNodeRGB", "CompositorNodeNormal"}
 KNOWN_NODE_TYPES |= {"NodeFrame", "NodeReroute", "NodeGroupInput",
-                     "NodeGroupOutput", "ShaderNodeGroup", "GeometryNodeGroup"}
+                     "NodeGroupOutput", "ShaderNodeGroup", "GeometryNodeGroup",
+                     "CompositorNodeGroup"}
 
 
 def modifier_bpy_type(class_name):
@@ -5719,7 +8961,7 @@ def as_list(v):
     """tinyblend returns a single object instead of a tuple for count == 1."""
     if v is None:
         return []
-    if isinstance(v, tuple):
+    if isinstance(v, (tuple, list)):
         return list(v)
     return [v]
 
@@ -5846,16 +9088,6 @@ def _m4_apply(M, v):
             M[2][0] * x + M[2][1] * y + M[2][2] * z + M[2][3])
 
 
-def _m4_from_flat16(seq):
-    try:
-        s = [float(x) for x in (seq or ())]
-    except Exception:
-        return _m4_identity()
-    if len(s) != 16:
-        return _m4_identity()
-    return tuple(tuple(s[r * 4:r * 4 + 4]) for r in range(4))
-
-
 def _v3(seq, dflt):
     try:
         s = [float(x) for x in (seq or ())]
@@ -5873,15 +9105,6 @@ def _rot_axis_mat(ax, ang):
     if ax == 1:
         return ((c, 0, s, 0), (0, 1, 0, 0), (-s, 0, c, 0), (0, 0, 0, 1))
     return ((c, -s, 0, 0), (s, c, 0, 0), (0, 0, 1, 0), (0, 0, 0, 1))
-
-
-def _euler_mat(rx, ry, rz, order):
-    angs = {'X': rx, 'Y': ry, 'Z': rz}
-    idx = {'X': 0, 'Y': 1, 'Z': 2}
-    M = _m4_identity()
-    for ax in reversed(order):
-        M = _m4_mul(_rot_axis_mat(idx[ax], angs[ax]), M)
-    return M
 
 
 def _quat_mat(q):
@@ -5906,38 +9129,6 @@ def _axisangle_mat(axis, angle):
         (t * ax * az - s * ay, t * ay * az + s * ax, t * az * az + c, 0.0),
         (0.0, 0.0, 0.0, 1.0))
 
-
-_EULER_ORDERS = {2: 'XYZ', 3: 'XZY', 4: 'YXZ', 5: 'YZX', 6: 'ZXY', 7: 'ZYX'}
-
-
-def _obj_local_matrix(info):
-    loc = _v3(info.get("loc"), (0, 0, 0))
-    dloc = _v3(info.get("dloc"), (0, 0, 0))
-    rot = _v3(info.get("rot"), (0, 0, 0))
-    drot = _v3(info.get("drot"), (0, 0, 0))
-    scale = _v3(info.get("scale"), (1, 1, 1))
-    dsize = _v3(info.get("dsize"), (1, 1, 1))
-    mode = info.get("rotmode")
-    if mode == 0:
-        qq = info.get("quat") or (1, 0, 0, 0)
-        R = _quat_mat((float(qq[0]), float(qq[1]), float(qq[2]), float(qq[3])))
-        if any(drot):
-            R = _m4_mul(_euler_mat(drot[0], drot[1], drot[2], 'XYZ'), R)
-    elif mode == 1:
-        R = _axisangle_mat(info.get("rot_axis") or (0, 0, 1), info.get("rot_angle") or 0.0)
-        if any(drot):
-            R = _m4_mul(_euler_mat(drot[0], drot[1], drot[2], 'XYZ'), R)
-    else:
-        order = _EULER_ORDERS.get(mode, 'XYZ')
-        R = _euler_mat(rot[0] + drot[0], rot[1] + drot[1], rot[2] + drot[2], order)
-    sx = scale[0] * dsize[0]; sy = scale[1] * dsize[1]; sz = scale[2] * dsize[2]
-    S = ((sx, 0, 0, 0), (0, sy, 0, 0), (0, 0, sz, 0), (0, 0, 0, 1))
-    T = ((1, 0, 0, loc[0] + dloc[0]), (0, 1, 0, loc[1] + dloc[1]),
-         (0, 0, 1, loc[2] + dloc[2]), (0, 0, 0, 1))
-    return _m4_mul(T, _m4_mul(R, S))
-
-
-_PREVIEW_PALETTE = [[198, 110, 78], [96, 150, 196], [120, 178, 120], [206, 170, 90], [160, 130, 196], [90, 180, 190], [196, 120, 150], [150, 160, 110]]
 
 def _eval_fcurve_keys(keys, frame):
     """Evaluate sorted fcurve keyframes at ``frame`` (constant hold at the
@@ -6075,19 +9266,19 @@ DEFAULT_SCENE = {
 
 
 def _vertex_shares(sizes, cap):
-    """Vertex budget per mesh, proportional to its size. Small meshes keep
-    a minimum, so that they do not end up empty. sizes: [(name, vertices)]"""
+    """Vertex budget per mesh. Every mesh may keep a minimum, so that small
+    ones stay as they are; the rest is shared in proportion to the size.
+    sizes: [(name, vertices)]"""
+    sizes = [(name, n) for name, n in sizes if n > 0]
     total = sum(n for _name, n in sizes)
     if total <= cap:
         return dict(sizes)
-    count = sum(1 for _name, n in sizes if n > 0) or 1
-    minimum = max(1, min(24, cap // count // 2))
-    shares = {name: min(n, max(int(cap * n / total), min(n, minimum)))
-              for name, n in sizes if n > 0}
-    used = sum(shares.values())
-    if used > cap:
-        shares = {k: max(1, int(v * cap / used)) for k, v in shares.items()}
-    return shares
+    minimum = max(1, min(100, cap // len(sizes) // 2))
+    shares = {name: min(n, minimum) for name, n in sizes}
+    room = max(0, cap - sum(shares.values()))
+    over = sum(n - shares[name] for name, n in sizes) or 1
+    return {name: shares[name] + room * (n - shares[name]) // over
+            for name, n in sizes}
 
 
 class BlendExporter:
@@ -6112,7 +9303,7 @@ class BlendExporter:
         self.bf = None
         self.reader = None
         self._progress_cb = None
-        self.version_str = "unknown"
+        self.version_str, self.version = "unknown", 0
         self.objects_info = []
         self.meshes = {}       # name -> info
         self.curves = {}
@@ -6126,6 +9317,8 @@ class BlendExporter:
         self.lamps = {}
         self.cameras = {}
         self.collections = {}
+        self.fonts, self.sounds = {}, {}  # name -> path, packed content
+        self.textures, self.particles = {}, {}
         self.simple_data = {}  # lattice/meta/pointcloud/volume/speaker/gpencil...
         self.scenes_info = []
         self.worlds = {}
@@ -6138,6 +9331,7 @@ class BlendExporter:
         self._truncated = False
         self._reduced = False
         self._auto_target = None
+        self._old_vgroups = None  # mesh name -> group names (before 3.0)
 
     # -- Warnings -------------------------------------------------------------
     def _progress(self, percent, text):
@@ -6162,6 +9356,7 @@ class BlendExporter:
                 "and save it again.") from e
         v = self.bf.header.version
         self.version_str = f"{v.major}.{v.minor}.{v.rev}"
+        self.version = v.major * 100 + v.minor
         self.reader = Reader(self.bf)
 
     def close(self):
@@ -6181,6 +9376,19 @@ class BlendExporter:
 
     # -- ID properties --------------------------------------------------------
     def extract_idprops(self, idfield):
+        """Custom properties of a data-block. The settings of Cycles are
+        stored in the same way and come back as "cycles..." dicts."""
+        result = self._idprop_group(idfield)
+        # Blender >= 5.0 keeps settings of add-ons apart
+        system = safe_get(idfield, "system_properties")
+        if system is not None:
+            result.update(
+                (k, v) for k, v in self._idprop_group(
+                    type("_Props", (), {"properties": system})).items()
+                if k.startswith("cycles"))
+        return result
+
+    def _idprop_group(self, idfield):
         result = {}
         root = safe_get(idfield, "properties")
         if root is None:
@@ -6282,11 +9490,13 @@ class BlendExporter:
                         int_val(safe_get(data_obj, "val")) if data_obj else None)
                 prop = safe_get(prop, "next")
 
-        walk(root, result)
-        if len(result) == 1:
-            _only = next(iter(result))
-            if _only in ("user_properties", "") and isinstance(result[_only], dict):
-                return result[_only]
+        # the root is a group whose name depends on the version of Blender
+        group = safe_get(safe_get(root, "data"), "group")
+        walk(safe_get(group, "first") if int_val(
+            safe_get(root, "type"), -1) == 6 else root, result)
+        if len(result) == 1 and isinstance(
+                result.get("RNA_struct_idprops"), dict):
+            return result["RNA_struct_idprops"]
         return result
 
     # -- Mesh geometry --------------------------------------------------------
@@ -6309,6 +9519,11 @@ class BlendExporter:
             return None
         if stride is None:
             stride = max(1, len(raw) // count) if count else 4
+        if stride == 4 and array("i").itemsize == 4:
+            vals = array("i", bytes(raw[: min(count, len(raw) // 4) * 4]))
+            if (self.reader.endian == ">") != (sys.byteorder == "big"):
+                vals.byteswap()
+            return vals.tolist()
         out = []
         for i in range(count):
             o = i * stride
@@ -6324,8 +9539,10 @@ class BlendExporter:
         need = count * 2
         if len(raw) < need * 4:
             return None
-        vals = struct.unpack(self.reader.endian + "f" * need, raw[: need * 4])
-        return [tuple(vals[i:i + 2]) for i in range(0, len(vals), 2)]
+        vals = array("f", bytes(raw[: need * 4]))
+        if (self.reader.endian == ">") != (sys.byteorder == "big"):
+            vals.byteswap()
+        return _Pairs(vals)
 
     def _cd_layers(self, mesh, domain):
         cd = safe_get(mesh, domain)
@@ -6483,18 +9700,21 @@ class BlendExporter:
         entries, arr_off = self._attribute_entries(obj, ast)
         if not entries:
             return []
-        dom_map = {"vdata": 0, "edata": 1, "pdata": 2, "ldata": 3, "fdata": 2}
+        dom_map = {"vdata": 0, "edata": 1, "pdata": 2, "ldata": 3, "fdata": 2,
+                   "point_data": 0, "curve_data": 4}
         want = dom_map.get(domain)
         is_mesh = safe_get(obj, "totvert") is not None
         counts = {0: int_val(safe_get(obj, "totvert"))
                      or int_val(safe_get(obj, "totpoint")),
                   1: int_val(safe_get(obj, "totedge")),
                   2: int_val(safe_get(obj, "totpoly")),
-                  3: int_val(safe_get(obj, "totloop"))}
+                  3: int_val(safe_get(obj, "totloop")),
+                  4: int_val(safe_get(obj, "curve_size"))}
         out = []
         for e in entries:
             adom = e[2]
-            if is_mesh and want is not None and adom != want:
+            if (is_mesh or want in (0, 4)) and want is not None \
+                    and adom != want:
                 continue
             out.append(self._make_attr_layer(e, counts.get(adom, 0), arr_off))
         return out
@@ -6577,13 +9797,20 @@ class BlendExporter:
         for vg in listbase_items(safe_get(mesh, "vertex_group_names")):
             names.append(cstr(safe_get(vg, "name")))
         if not names:
-            # Altdateien (< 2.80): Gruppennamen in Object.defbase
-            _mn = obj_name(mesh)
-            for _ob in self.list_struct("Object"):
-                if obj_name(safe_get(_ob, "data")) == _mn:
-                    for vg in listbase_items(safe_get(_ob, "defbase")):
-                        names.append(cstr(safe_get(vg, "name")))
-                    break
+            # Old files: the names of the groups are in Object.defbase
+            # (indexed once: reading all objects for each mesh is quadratic)
+            if self._old_vgroups is None:
+                self._old_vgroups = {}
+                if any("defbase" in self.bf.index.field_names[f[1]]
+                       for st in self.bf.index.structures
+                       if self.bf.index.type_names[st[0]] == "Object"
+                       for f in st[1]):
+                    for _ob in self.list_struct("Object"):
+                        self._old_vgroups.setdefault(
+                            obj_name(safe_get(_ob, "data")),
+                            [cstr(safe_get(vg, "name")) for vg in
+                             listbase_items(safe_get(_ob, "defbase"))])
+            names.extend(self._old_vgroups.get(obj_name(mesh), ()))
         weights = [[] for _ in range(totvert)] if 0 < totvert <= 5000000 else []
         if not weights:
             return names, weights
@@ -6669,7 +9896,7 @@ class BlendExporter:
         return out
 
     def _extract_mesh_colors(self, mesh, info):
-        """Farb-Attribute: Typ 47 = FLOAT_COLOR (float4), Typ 17 = BYTE_COLOR."""
+        """Color attributes: type 47 = FLOAT_COLOR, type 17 = BYTE_COLOR."""
         out = []
         seen = set()
         jobs = (("ldata", "CORNER", info["totloop"]),
@@ -6874,6 +10101,28 @@ class BlendExporter:
                     self.reader.endian + "%d%s" % (n, char), raw[:size])))
         return out
 
+    def _active_layers(self, mesh):
+        """Properties that choose the active and the rendered layer."""
+        found = {}
+        for prop, field in (
+                ("active_uv", "active_uv_map_attribute"),
+                ("render_uv", "default_uv_map_attribute"),
+                ("active_color", "active_color_attribute"),
+                ("render_color", "default_color_attribute")):
+            name = safe_get(mesh, field)
+            if isinstance(name, bytes) and cstr(name):
+                found[prop] = cstr(name)
+        if "active_uv" not in found:  # before Blender 5.0
+            maps = [lay for lay in self._cd_layers(mesh, "ldata")
+                    if int_val(safe_get(lay, "type")) in (16, 49)]
+            if maps:
+                for prop, field in (("active_uv", "active"),
+                                    ("render_uv", "active_rnd")):
+                    i = int_val(safe_get(maps[0], field))
+                    found[prop] = cstr(safe_get(
+                        maps[i if i < len(maps) else 0], "name"))
+        return found
+
     def extract_mesh(self, mesh):
         name = obj_name(mesh) or "Mesh"
         if name in self.meshes:
@@ -6890,8 +10139,10 @@ class BlendExporter:
             "vertex_groups": [], "vgroup_weights": [],
             "shape_keys": [], "color_attributes": [],
             "edges": None, "attributes": [],
-            "key_action": None, "key_drivers": [],
+            "key_action": None, "key_drivers": [], "key_nla": [],
+            "active": self._active_layers(mesh), "fields": texture_space(mesh),
             "idprops": self.extract_idprops(safe_get(mesh, "id")),
+            "fake_user": has_fake_user(mesh),
         }
         # Material slots (Mesh.mat, ** pointer array)
         totcol = int_val(safe_get(mesh, "totcol"))
@@ -7050,6 +10301,11 @@ class BlendExporter:
             polys = mface_polys
         elif corners is not None and offsets is not None:
             polys = []
+            if len(corners) > 100000 and min(corners) >= 0 \
+                    and max(corners) < info["totvert"]:
+                # one number object per vertex instead of one per corner
+                corners = list(map(list(range(info["totvert"])).__getitem__,
+                                   corners))
             for i in range(info["totpoly"]):
                 a, b = offsets[i], offsets[i + 1]
                 if 0 <= a <= b <= len(corners):
@@ -7137,6 +10393,7 @@ class BlendExporter:
                         info["key_slot"] = int_val(safe_get(_kadt, "slot_handle"))
                     if self.options.get("include_animation", True):
                         info["key_drivers"] = self.extract_drivers(_kadt)
+                        info["key_nla"] = self._extract_nla(_kadt)
             except Exception as e:
                 self.warn(f"Mesh '{name}': shape key animation could not be read ({e}).")
         if verts:
@@ -7155,7 +10412,10 @@ class BlendExporter:
         info = {
             "name": name, "bpy_type": ctype, "type_int": ctype_int,
             "splines": [], "body": None,
-            "fields": read_mapped("CURVE/" + ctype, curve),
+            "fields": [f for f in read_mapped("CURVE/" + ctype, curve)
+                       if f[0] != "use_auto_texspace"] + texture_space(curve),
+            "profile": self._bevel_profile(safe_get(curve, "bevel_profile"))
+            if int_val(safe_get(curve, "bevel_mode")) == 2 else None,
             "anim": self._extract_anim(curve), "fake_user": has_fake_user(curve),
             "props": simple_props(curve, skip=("id", "adt", "ipo", "key")),
             "idprops": self.extract_idprops(safe_get(curve, "id")),
@@ -7226,8 +10486,51 @@ class BlendExporter:
                 else:
                     sinfo["kind"] = SPLINE_TYPE_MAP.get(sinfo["type_int"], "POLY")
             info["splines"].append(sinfo)
+        if ctype == "FONT":
+            self._extract_text_format(curve, info)
+        else:
+            info["keys"] = self._extract_curve_keys(curve, [
+                12 if sp["kind"] == "BEZIER" else 6
+                for sp in info["splines"] for _p in sp["points"]])
         self.curves[name] = info
         return info
+
+    def _extract_text_format(self, curve, info):
+        """Fonts, text boxes and the format of single characters."""
+        for prop, field in (("font", "vfont"), ("font_bold", "vfontb"),
+                            ("font_italic", "vfonti"),
+                            ("font_bold_italic", "vfontbi")):
+            font = safe_get(curve, field)
+            if font is not None and cstr(_stored_value(
+                    font, "filepath|name") or b"") != "<builtin>":
+                info["fields"].append((prop, DataRef("VFont", obj_name(font))))
+        boxes = as_list(safe_get(curve, "tb"))
+        info["boxes"] = [tuple(safe_get(b, f) or 0.0 for f in "xywh") for b in
+                         boxes[:max(1, int_val(safe_get(curve, "totbox")))]]
+        _b, raw = self.reader.block_bytes(ptr_of(curve, "strinfo"))
+        offs, size = self._sdna_field_offsets("CharInfo")
+        text = info["body"] or ""
+        info["format"] = []
+        if not raw or not offs or not size:
+            return
+        en, last = self.reader.endian, (0, (), 0, 0.0)
+        for i in range(min(len(text), len(raw) // size)):
+            at = i * size
+            kern = struct.unpack_from(  # an integer in old files
+                en + ("f" if offs["mat_nr"] - offs["kern"] >= 4 else "h"),
+                raw, at + offs["kern"])[0]
+            mat = struct.unpack_from(en + "h", raw, at + offs["mat_nr"])[0]
+            flag = raw[at + offs["flag"]]
+            style = tuple(name for name, bit in (
+                ("use_bold", 1), ("use_italic", 2), ("use_underline", 4),
+                ("use_small_caps", 16)) if flag & bit)
+            if (style, mat, kern) == last[1:]:
+                continue
+            if last[1:] != ((), 0, 0.0):
+                info["format"].append((last[0], i) + last[1:])
+            last = (i, style, mat, kern)
+        if last[1:] != ((), 0, 0.0):
+            info["format"].append((last[0], len(text)) + last[1:])
 
     # -- Node trees (material / world) ----------------------------------------
     def _socket_default(self, sock):
@@ -7255,7 +10558,7 @@ class BlendExporter:
                     return struct.unpack_from(e + "ffff", raw, 0)
                 if stype == 4:  # Bool
                     return bool(raw[4] if len(raw) > 4 else raw[0])
-                if stype == 5 and len(raw) >= 8:  # Int
+                if stype == 6 and len(raw) >= 8:  # Int
                     return struct.unpack_from(e + "i", raw, 4)[0]
             except Exception:
                 return None
@@ -7431,6 +10734,10 @@ class BlendExporter:
         for info in self.objects_info:
             for mod in info.get("modifiers", []):
                 wanted.append((mod.get("refs") or {}).get("node_group"))
+        for scene in self.scenes_info:
+            comp = scene.get("compositor") or {}
+            wanted.append(comp.get("group"))
+            trees += [comp["tree"]] if comp.get("tree") else []
 
         def used_by(tree):
             return [n.get("group") for n in tree.get("nodes", [])]
@@ -7460,11 +10767,12 @@ class BlendExporter:
         action = self.reader.obj_from_addr(ptr_of(adt, "action")) \
             if ptr_of(adt, "action") else None
         drivers = self.extract_drivers(adt)
-        if action is None and not drivers:
+        nla = self._extract_nla(adt)
+        if action is None and not drivers and not nla:
             return None
         return {"action": obj_name(action),
                 "slot": int_val(safe_get(adt, "slot_handle")),
-                "drivers": drivers}
+                "drivers": drivers, "nla": nla}
 
     def _extract_curve_mapping(self, mapping):
         """CurveMapping (RGB Curves, Float Curve ...) as point lists."""
@@ -7481,6 +10789,52 @@ class BlendExporter:
         while curves and not curves[-1]:
             curves.pop()
         return curves
+
+    @staticmethod
+    def _curve_mapping_props(mapping):
+        """Settings of a CurveMapping that differ from those of a new one."""
+        flag, props = int_val(safe_get(mapping, "flag"), 17), {}
+        if not flag & 1:
+            props["use_clip"] = False
+        if not flag & 16:
+            props["extend"] = "HORIZONTAL"
+        clip = safe_get(mapping, "clipr")
+        for i, axis in enumerate("xy"):
+            for end, default in (("min", 0.0), ("max", 1.0)):
+                value = safe_get(clip, axis + end)
+                if isinstance(value, float) and value != default:
+                    props[f"clip_{end}_{axis}"] = value
+        for name, default in (("black", 0.0), ("white", 1.0)):
+            value = safe_get(mapping, name)
+            if isinstance(value, tuple) and any(v != default for v in value):
+                props[name + "_level"] = value[:3]
+        return props
+
+    def _curve_maps(self, key, struct):
+        """Curves that belong to the settings of a data-block or modifier:
+        [(RNA name, points, settings)]."""
+        out = []
+        for attr, path, switch in CURVE_MAPS.get(key, ()):
+            found = struct
+            for part in path.split("."):
+                found = safe_get(found, part)
+            if found is None:
+                continue
+            name, value = switch
+            now = dict(read_mapped(key, struct)).get(name)
+            if (now[0] if isinstance(now, tuple) else now) not in value:
+                continue  # not in use
+            out.append((attr, self._extract_curve_mapping(found),
+                        self._curve_mapping_props(found)))
+        return out
+
+    @staticmethod
+    def _bevel_profile(profile):
+        kinds = {1: "AUTO", 2: "VECTOR", 3: "ALIGN", 5: "FREE", 0: "FREE"}
+        return [(safe_get(p, "x"), safe_get(p, "y"),
+                 kinds.get(int_val(safe_get(p, "h1")), "AUTO"),
+                 kinds.get(int_val(safe_get(p, "h2")), "AUTO"))
+                for p in as_list(safe_get(profile, "path"))]
 
     def extract_nodetree(self, tree):
         result = {"nodes": [], "links": [],
@@ -7512,7 +10866,14 @@ class BlendExporter:
                 "group": None, "group_id": None,
                 "parent": cstr(safe_get(safe_get(node, "parent"), "name")),
             }
-            ninfo["fields"] = read_mapped("NODE/" + ninfo["idname"], node)
+            key = "NODE/" + ninfo["idname"]
+            compositor = ninfo["idname"].startswith("CompositorNode")
+            if self.version < 500 and key + "@4" in FIELD_MAPS:
+                key += "@4"
+            elif ninfo["idname"] == "CompositorNodeComposite" and \
+                    self.version >= 500:
+                ninfo["skip"] = True  # only there for older versions
+            ninfo["fields"] = read_mapped(key, node)
             if ninfo["idname"] not in KNOWN_NODE_TYPES:
                 self.warn(f"Node '{ninfo['name']}' ({ninfo['idname']}): "
                           "settings of this node type are not known, only "
@@ -7525,6 +10886,9 @@ class BlendExporter:
                     "identifier": cstr(safe_get(sock, "identifier")),
                     "type": int_val(safe_get(sock, "type")),
                     "default": dv,
+                    "menu": int_val(safe_get(safe_get(
+                        sock, "default_value"), "value"), None)
+                    if int_val(safe_get(sock, "type")) == 15 else None,
                 })
             for sock in listbase_items(safe_get(node, "outputs")):
                 dv = None
@@ -7543,9 +10907,17 @@ class BlendExporter:
                 ninfo["ramp"] = self._extract_colorband(storage)
             elif type(storage).__name__ == "CurveMapping":
                 ninfo["curves"] = self._extract_curve_mapping(storage)
+                ninfo["curve_props"] = self._curve_mapping_props(storage)
             elif safe_get(storage, "mapping") is not None:
-                ninfo["curves"] = self._extract_curve_mapping(
-                    safe_get(storage, "mapping"))
+                mapping = safe_get(storage, "mapping")
+                ninfo["curves"] = self._extract_curve_mapping(mapping)
+                ninfo["curve_props"] = self._curve_mapping_props(mapping)
+            ninfo["id"] = int_val(safe_get(node, "identifier"), None)
+            if safe_get(storage, "output_node_id") is not None:
+                ninfo["pair"] = int_val(safe_get(storage, "output_node_id"))
+            self._extract_node_items(ninfo, storage)
+            if compositor:
+                self._extract_compositor_node(ninfo, node, storage)
             _orig_idn = ninfo["idname"]
             if _orig_idn in ("ShaderNodeMaterial", "ShaderNodeInputMaterial"):
                 ninfo["skip"] = True
@@ -7575,11 +10947,11 @@ class BlendExporter:
                 continue
             result["links"].append((src["name"], fi, dst["name"], ti))
         # Interface-Sockets (Group Input/Output, v.a. Geometry Nodes)
-        _iface = []
+        _iface, _panels = [], []
         try:
             _ti = safe_get(tree, "tree_interface")
             if _ti is not None:
-                def _walk_panel(_panel, _depth=0):
+                def _walk_panel(_panel, _depth=0, _parent=None):
                     if _panel is None or _depth > 8:
                         return
                     _arrp = ptr_of(_panel, "items_array")
@@ -7601,14 +10973,25 @@ class BlendExporter:
                                 "default": self._interface_default(_it, cstr(_st)),
                                 "socket_type": cstr(_st),
                                 "flag": int_val(safe_get(_it, "flag"), 1),
+                                "props": self._interface_props(_it, cstr(_st)),
+                                "panel": _parent,
+                                "menu": int_val(safe_get(safe_get(
+                                    _it, "socket_data"), "value"), None)
+                                if cstr(_st) == "NodeSocketMenu" else None,
                             })
                         else:
-                            _walk_panel(_it, _depth + 1)
+                            _panels.append({
+                                "name": cstr(safe_get(_it, "name")),
+                                "description": cstr(safe_get(_it, "description")),
+                                "closed": bool(int_val(safe_get(_it, "flag")) & 1),
+                                "parent": _parent, "before": len(_iface)})
+                            _walk_panel(_it, _depth + 1, len(_panels) - 1)
                 _walk_panel(safe_get(_ti, "root_panel"))
         except Exception as e:
             self.warn("The inputs and outputs of a node group could not be "
                       f"read: {e}")
         result["interface"] = _iface
+        result["panels"] = _panels
         return result
 
     @staticmethod
@@ -7621,6 +11004,162 @@ class BlendExporter:
         for i, inf in enumerate(infos):
             if inf["name"] == name:
                 return i
+        return None
+
+    def _extract_compositor_node(self, ninfo, node, storage):
+        idname = ninfo["idname"]
+        if idname == "CompositorNodeRLayers":
+            ninfo["view_layer"] = int_val(safe_get(node, "custom1"))
+        elif idname == "CompositorNodeCryptomatteV2":
+            names = [cstr(safe_get(e, "name")) for e in listbase_items(
+                safe_get(storage, "entries"))]
+            if any(names):
+                ninfo["fields"].append(("matte_id", ",".join(names)))
+        elif idname == "CompositorNodeOutputFile" and "items" not in ninfo:
+            # before 5.0: one input per file
+            slots = [safe_get(sock, "storage") for sock in listbase_items(
+                safe_get(node, "inputs"))]
+            ninfo["file_slots"] = [
+                (cstr(safe_get(slot, "path")), {
+                    k: bool(int_val(v)) for k, v in (
+                        ("use_node_format", safe_get(slot, "use_node_format")),
+                        ("save_as_render", safe_get(slot, "save_as_render")))
+                    if v is not None}, cstr(safe_get(slot, "layer")))
+                for slot in slots if slot is not None]
+
+    def _compositor(self, scene):
+        """The compositor of a scene: a node group since Blender 5.0, before
+        that a tree of its own."""
+        group = data_ref(safe_get(scene, "compositing_node_group"))
+        if group is not None:
+            return {"group": group.name}
+        tree = safe_get(scene, "nodetree")
+        if tree is None:
+            return None
+        tree = self.extract_nodetree(tree)
+        return {"tree": tree, "use": bool(int_val(safe_get(
+            scene, "use_nodes")))} if tree["nodes"] else None
+
+    @staticmethod
+    def _extract_node_items(ninfo, storage):
+        """Item lists that define the sockets of a node."""
+        for rna, path, count, first, more in NODE_ITEMS.get(ninfo["idname"], ()):
+            total = _stored_value(storage, count)
+            if total is None:  # file from before the list existed
+                continue
+            rows, ids = [], []
+            for item in as_list(_stored_value(storage, path))[:int_val(total)]:
+                name = cstr(safe_get(item, "name"))
+                args = (name,) if first else ()
+                if first == "socket_type" or ninfo["idname"] == \
+                        "GeometryNodeFieldToGrid":
+                    args = (SOCKET_TYPES.get(
+                        int_val(safe_get(item, first)), "FLOAT"), name)
+                elif first == "data_type":
+                    args = (ATTRIBUTE_SOCKETS.get(
+                        int_val(safe_get(item, first)), "FLOAT"), name)
+                props = []
+                for attr, field, kind in more:
+                    v = safe_get(item, field)
+                    if v is None:
+                        continue
+                    if kind is None:
+                        v = cstr(v)
+                    elif kind == "bool":
+                        props.append((attr, bool(int_val(v))))
+                        continue
+                    elif isinstance(kind, int):
+                        v = bool(int_val(v) & kind)
+                    else:
+                        v = kind.get(int_val(v)) if int_val(v) else None
+                    if v:
+                        props.append((attr, v))
+                rows.append((args, props))
+                ids.append(int_val(safe_get(item, "identifier")))
+            ninfo.setdefault("items", []).append((rna, rows, ids))
+
+    @staticmethod
+    def _interface_props(item, socket_type):
+        """Settings of a node group socket that differ from the defaults."""
+        props = []
+        data = safe_get(item, "socket_data")
+        flag = int_val(safe_get(item, "flag"))
+        subtype = SOCKET_SUBTYPES.get(int_val(safe_get(data, "subtype")))
+        if subtype:
+            props.append(("subtype", subtype))
+        dim = int_val(safe_get(data, "dimensions"), 3)
+        if socket_type.startswith("NodeSocketVector") and dim in (2, 4):
+            props.append(("dimensions", dim))
+        low, high = safe_get(data, "min"), safe_get(data, "max")
+        for attr, v, unlimited in (("min_value", low, isinstance(low, float) and low < -3e38 or low == -2147483648),
+                                   ("max_value", high, isinstance(high, float) and high > 3e38 or high == 2147483647)):
+            if v is not None and not unlimited and \
+                    socket_type.startswith(("NodeSocketFloat", "NodeSocketInt",
+                                            "NodeSocketVector")):
+                props.append((attr, v))
+        description = cstr(safe_get(item, "description"))
+        if description:
+            props.append(("description", description))
+        structure = STRUCTURE_TYPES.get(int_val(safe_get(item, "structure_type")))
+        if structure not in (None, "AUTO", "SINGLE"):  # SINGLE: also a flag
+            props.append(("structure_type", structure))
+        for attr, bit in INTERFACE_FLAGS:
+            if flag & bit:
+                props.append((attr, True))
+        domain = int_val(safe_get(item, "attribute_domain"))
+        if domain in DOMAINS and domain:
+            props.append(("attribute_domain", DOMAINS[domain]))
+        attribute = cstr(safe_get(item, "default_attribute_name"))
+        if attribute:
+            props.append(("default_attribute_name", attribute))
+        default = INTERFACE_DEFAULTS.get(int_val(safe_get(item, "default_input")))
+        if default:
+            props.append(("default_input", default))
+        return props
+
+    def _menu_entry(self, tree, node, index, value, depth=0):
+        """Name and position of a menu entry: a menu socket stores only a
+        number, the entries come from a Menu Switch node further down."""
+        if value is None or depth > 20 or not node:
+            return None
+        follow = None
+        if node.get("items") and node["idname"] == "GeometryNodeMenuSwitch":
+            if index == 0:
+                _rna, rows, ids = node["items"][0]
+                if value in ids:
+                    at = ids.index(value)
+                    return rows[at][0][0], at
+        elif index < len(node["inputs"]) and value in MENU_INPUTS.get(
+                node["idname"], {}).get(node["inputs"][index]["identifier"], ()):
+            return MENU_INPUTS[node["idname"]][
+                node["inputs"][index]["identifier"]][value], value
+        elif node.get("group"):
+            follow = self.node_groups.get(node["group"])
+            if index < len(node["inputs"]):
+                return self._menu_of_group(
+                    follow, node["inputs"][index]["identifier"], value, depth + 1)
+        elif node["idname"] in ("NodeReroute", "GeometryNodeSwitch"):
+            return self._menu_follow(tree, node["name"], 0, value, depth + 1)
+        return None
+
+    def _menu_follow(self, tree, name, output, value, depth):
+        nodes = {n["name"]: n for n in tree["nodes"]}
+        for fn, fi, tn, ti in tree["links"]:
+            if fn == name and fi == output:
+                found = self._menu_entry(tree, nodes.get(tn), ti, value, depth)
+                if found:
+                    return found
+        return None
+
+    def _menu_of_group(self, tree, identifier, value, depth=0):
+        for node in tree["nodes"] if tree and value is not None else ():
+            if node["idname"] == "NodeGroupInput":
+                for i, sock in enumerate(node["outputs"]):
+                    if sock["identifier"] == identifier:
+                        found = self._menu_follow(tree, node["name"], i,
+                                                  value, depth)
+                        if found:
+                            return found
         return None
 
     def _interface_default(self, item, socket_type):
@@ -7725,6 +11264,39 @@ class BlendExporter:
         self.cameras[name] = info
         return info
 
+    @staticmethod
+    def _bone_color(bone):
+        """The colors of a bone with the palette "CUSTOM"."""
+        if _stored_value(bone, "color.palette_index") != -1:
+            return []
+        custom = safe_get(safe_get(bone, "color"), "custom")
+        return [("color.custom." + prop, tuple(
+            c / 255 for c in bytes(safe_get(custom, field) or b"\0\0\0")[:3]))
+            for prop, field in (("normal", "solid"), ("select", "select"),
+                                ("active", "active"))]
+
+    def _bone_collections(self, arm):
+        """[(name, index of the parent, visible, solo, bones, properties)],
+        since Blender 4.0."""
+        items = listbase_items(safe_get(arm, "collections"))
+        parent = {}
+        for i, coll in enumerate(items):
+            first = int_val(safe_get(coll, "child_index"))
+            for c in range(first, first + int_val(
+                    safe_get(coll, "child_count"))):
+                parent[c] = i
+        out = []
+        for i, coll in enumerate(items):
+            flags = int_val(safe_get(coll, "flags"))
+            out.append((
+                cstr(safe_get(coll, "name")), parent.get(i),
+                bool(flags & 1), bool(flags & 16),
+                [cstr(safe_get(safe_get(m, "bone"), "name"))
+                 for m in listbase_items(safe_get(coll, "bones"))],
+                self._idprop_group(type("_Props", (), {
+                    "properties": safe_get(coll, "prop")}))))
+        return out
+
     def extract_armature(self, arm):
         name = obj_name(arm) or "Armature"
         if name in self.armatures:
@@ -7750,11 +11322,25 @@ class BlendExporter:
                     else _stored_value(
                         bone, "arm_mat.8+arm_mat.9+arm_mat.10"),
                     "flag": int_val(safe_get(bone, "flag")),
+                    "matrix": safe_get(bone, "arm_mat"),
+                    "fields": read_mapped("BONE", bone)
+                    + self._bone_color(bone) + [
+                        (prop, bone_name) for prop, bone_name in (
+                            (f"bbone_custom_handle_{end}",
+                             cstr(safe_get(safe_get(bone, field), "name") or b""))
+                            for end, field in (("start", "bbone_prev"),
+                                               ("end", "bbone_next")))
+                        if bone_name],
+                    "idprops": self._idprop_group(type("_Props", (), {
+                        "properties": safe_get(bone, "prop")})),
                 })
                 _collect_bones(safe_get(bone, "childbase"))
 
         _collect_bones(safe_get(arm, "bonebase"))
         info = {"name": name, "bones": bones,
+                "fields": read_mapped("ARMATURE", arm),
+                "anim": self._extract_anim(arm), "fake_user": has_fake_user(arm),
+                "collections": self._bone_collections(arm),
                 "idprops": self.extract_idprops(safe_get(arm, "id"))}
         self.armatures[name] = info
         return info
@@ -7775,6 +11361,51 @@ class BlendExporter:
         info = {"name": name, "content": "\n".join(lines)}
         self.texts[name] = info
         return info
+
+    def _packed_data(self, block):
+        """Content of the file packed into a data-block, or None."""
+        ptr = ptr_of(block, "packedfile")
+        if not ptr:
+            items = listbase_items(safe_get(block, "packedfiles"), 1)
+            ptr = ptr_of(items[0], "packedfile") if items else 0
+        packed = self.reader.obj_from_addr(ptr) if ptr else None
+        size, ptr = int_val(safe_get(packed, "size")), ptr_of(packed, "data")
+        if size <= 0 or not ptr:
+            return None
+        _b, data = self.reader.block_bytes(ptr)
+        return bytes(data[:size]) if data and len(data) >= size else None
+
+    def extract_files(self):
+        """Fonts and sounds: name -> path and packed content."""
+        for struct_name, found in (("VFont", self.fonts),
+                                   ("bSound", self.sounds)):
+            for block in self.list_struct(struct_name):
+                path = cstr(_stored_value(block, "filepath|name") or b"")
+                if path == "<builtin>":
+                    continue
+                found[obj_name(block)] = {"path": path,
+                                          "packed": self._packed_data(block)}
+
+    def extract_texture(self, tex):
+        kind = TEXTURE_TYPE_MAP.get(int_val(safe_get(tex, "type")), "NONE")
+        ramp = safe_get(tex, "coba")
+        self.textures[obj_name(tex)] = {
+            "type": kind, "fields": read_mapped("TEXTURE/" + kind, tex),
+            "ramp": self._extract_colorband(ramp) if ramp is not None and
+            int_val(safe_get(tex, "flag")) & 1 else None,
+            "fake_user": has_fake_user(tex), "anim": self._extract_anim(tex),
+            "idprops": self.extract_idprops(safe_get(tex, "id"))}
+
+    def extract_particles(self, part):
+        name = obj_name(part)
+        self.particles[name] = {
+            "fields": read_mapped("PARTICLES", part),
+            "curves": self._curve_maps("PARTICLES", part),
+            "fake_user": has_fake_user(part), "anim": self._extract_anim(part),
+            "idprops": self.extract_idprops(safe_get(part, "id"))}
+        if any(as_list(safe_get(part, "mtex"))) or ptr_of(part, "mtex"):
+            self.warn(f"Particle settings '{name}': the texture slots are "
+                      "not exported.")
 
     def extract_image(self, img):
         name = obj_name(img) or "Image"
@@ -7809,85 +11440,210 @@ class BlendExporter:
                 int_val(safe_get(img, "alpha_mode"))),
         }
         try:
-            _pf_ptr = ptr_of(img, "packedfile")
-            if not _pf_ptr:
-                _items = listbase_items(safe_get(img, "packedfiles"), 1)
-                _pf_ptr = ptr_of(_items[0], "packedfile") if _items else 0
-            _pf = self.reader.obj_from_addr(_pf_ptr) if _pf_ptr else None
-            if _pf is not None:
-                _size = int_val(safe_get(_pf, "size"))
-                _dptr = ptr_of(_pf, "data")
-                if _size > 0 and _dptr:
-                    _b, _data = self.reader.block_bytes(_dptr)
-                    if _data and len(_data) >= _size:
-                        info["packed"] = bytes(_data[:_size])
-                        if info["packed"][:8] == b"\x89PNG\r\n\x1a\n" and \
-                                len(info["packed"]) >= 24:
-                            info["size"] = struct.unpack(
-                                ">II", info["packed"][16:24])
+            data = self._packed_data(img)
+            if data:
+                info["packed"] = data
+                if data[:8] == b"\x89PNG\r\n\x1a\n" and len(data) >= 24:
+                    info["size"] = struct.unpack(">II", data[16:24])
         except Exception as e:
             self.warn(f"Image '{name}': the packed file could not be read: {e}")
         self.images[name] = info
         return info
 
     def extract_simple_data(self, data_obj, category):
-        """Lattice, MetaBall, PointCloud, Volume, Speaker, GPencil u.ae."""
+        """Lattice, MetaBall, PointCloud, Volume, Speaker, LightProbe, hair
+        curves and unknown data."""
         name = obj_name(data_obj) or category
         key = (category, name)
         if key in self.simple_data:
             return self.simple_data[key]
         info = {"category": category, "name": name,
-                "props": simple_props(data_obj, skip=("id", "adt"))}
-        if category == "SPEAKER":
-            info["fields"] = read_mapped("SPEAKER", data_obj)
+                "props": simple_props(data_obj, skip=("id", "adt")),
+                "fields": read_mapped(category, data_obj)
+                if category in FIELD_MAPS else [],
+                "fake_user": has_fake_user(data_obj),
+                "anim": self._extract_anim(data_obj),
+                "idprops": self.extract_idprops(safe_get(data_obj, "id")),
+                "materials": [
+                    self.reader.name_from_ptr(p)
+                    for p in self.reader.decode_ptr_array(
+                        ptr_of(data_obj, "mat"),
+                        int_val(safe_get(data_obj, "totcol")))]}
         if category == "LATTICE":
-            info["points_u"] = int_val(safe_get(data_obj, "pntsu"))
-            info["points_v"] = int_val(safe_get(data_obj, "pntsv"))
-            info["points_w"] = int_val(safe_get(data_obj, "pntsw"))
+            size = [int_val(safe_get(data_obj, f), 1)
+                    for f in ("pntsu", "pntsv", "pntsw")]
+            info["size"] = size
+            info["points"] = [
+                tuple(safe_get(p, "vec") or (0, 0, 0))[:3]
+                for p in as_list(safe_get(data_obj, "def_")
+                                 or safe_get(data_obj, "def"))]
+            info["keys"] = self._extract_curve_keys(data_obj, [3])
+            groups = self._extract_vertex_groups(data_obj, len(info["points"]))
+            info["vertex_groups"], info["vgroup_weights"] = groups
         elif category == "META":
-            elems = []
-            el_list = listbase_items(safe_get(data_obj, "elems"))
-            if not el_list:
-                el_list = listbase_items(safe_get(data_obj, "elements"))
-            for el in el_list:
-                co = safe_get(el, "co")
-                if co is None:
-                    co = (safe_get(el, "x") or 0.0, safe_get(el, "y") or 0.0,
-                          safe_get(el, "z") or 0.0)
-                elems.append({
-                    "co": tuple(co),
-                    "radius": safe_get(el, "rad") if safe_get(el, "rad") is not None
-                              else safe_get(el, "radius"),
-                    "stiffness": safe_get(el, "s") if safe_get(el, "s") is not None
-                                 else safe_get(el, "stiffness"),
-                    "type": int_val(safe_get(el, "type")),
-                })
-            info["elements"] = elems
+            info["fields"] = [f for f in info["fields"] if f[0]
+                              != "use_auto_texspace"] + texture_space(data_obj)
+            info["elements"] = [
+                [("co", tuple(safe_get(el, f) or 0.0 for f in "xyz"))]
+                + read_mapped("METAELEMENT", el)
+                for el in listbase_items(safe_get(data_obj, "elems"))]
+        elif category == "LIGHT_PROBE":
+            info["type"] = PROBE_TYPE_MAP.get(
+                int_val(safe_get(data_obj, "type")), "SPHERE")
+            info["fields"] = read_mapped("PROBE/" + info["type"], data_obj)
+            group = safe_get(data_obj, "visibility_grp")
+            if group is not None:
+                info["fields"].append(("visibility_collection",
+                                       DataRef("Collection", obj_name(group))))
+        elif category == "VOLUME":
+            info["fields"].append((
+                "filepath", cstr(_stored_value(data_obj, "filepath") or b"")))
+            if safe_get(data_obj, "packedfile") is not None:
+                self.warn(f"Volume '{name}': the packed file is not exported.")
+        elif category == "SPEAKER":
+            sound = safe_get(data_obj, "sound")
+            if sound is not None:
+                info["fields"].append(
+                    ("sound", DataRef("bSound", obj_name(sound))))
         elif category == "POINTCLOUD":
-            info["totpoint"] = int_val(safe_get(data_obj, "totpoint"))
-            # Positions from the layer 'position' (PointCloud: pdata, like a
-            # mesh: vdata)
-            try:
-                _lays = []
-                for _dom in ("pdata", "vdata"):
-                    _lays = self._cd_layers(data_obj, _dom)
-                    if _lays:
-                        break
-                for lay in _lays:
-                    if cstr(safe_get(lay, "name")) == "position":
-                        pos = self._decode_float_layer(
-                            self._layer_data_ptr(lay), info["totpoint"])
-                        if pos:
-                            info["positions"] = pos[:5000]
-                        if pos and len(pos) > 5000:
-                            self.warn(f"Point cloud '{name}': only the first "
-                                      f"5000 of {len(pos)} points are written.")
-            except Exception as e:
-                self.warn(f"Point cloud '{name}' could not be read: {e}")
+            total = int_val(safe_get(data_obj, "totpoint"))
+            info["positions"], info["attributes"] = self._cloud_attributes(
+                data_obj, "pdata", total, "POINT")
+        elif category == "CURVES":
+            geo = safe_get(data_obj, "geometry")
+            count = int_val(safe_get(geo, "curve_size"))
+            points = int_val(safe_get(geo, "point_size"))
+            _b, raw = self.reader.block_bytes(ptr_of(geo, "curve_offsets"))
+            offsets = struct.unpack(
+                self.reader.endian + "%di" % (count + 1),
+                raw[:4 * (count + 1)]) if raw else (0,)
+            info["sizes"] = [b - a for a, b in zip(offsets, offsets[1:])]
+            proxy = type("_Geometry", (), {
+                "id": safe_get(data_obj, "id"),
+                "_blk_off": getattr(data_obj, "_blk_off", None),
+                "totpoint": points, "curve_size": count,
+                "attribute_storage": safe_get(geo, "attribute_storage"),
+                "point_data": safe_get(geo, "point_data"),
+                "curve_data": safe_get(geo, "curve_data")})()
+            info["positions"], attrs = self._cloud_attributes(
+                proxy, "point_data", points, "POINT")
+            info["attributes"] = attrs + self._cloud_attributes(
+                proxy, "curve_data", count, "CURVE")[1]
+            surface = safe_get(data_obj, "surface")
+            if surface is not None:
+                info["fields"] = [
+                    ("surface", DataRef("Object", obj_name(surface))),
+                    ("surface_uv_map", cstr(_stored_value(
+                        data_obj, "surface_uv_map") or b""))]
         self.simple_data[key] = info
         return info
 
+    def _cloud_attributes(self, block, field, count, domain):
+        """(positions, [(domain, name, type, values)]) of points or curves."""
+        positions = []
+        for lay in self._cd_layers(block, field):
+            if cstr(safe_get(lay, "name")) == "position" and domain == "POINT":
+                positions = self._decode_float_layer(
+                    self._layer_data_ptr(lay), count) or []
+        return positions, [
+            (domain,) + a for a in self._plain_attributes(block, field, count)]
+
+    def _extract_curve_keys(self, block, layout):
+        """Shape keys of curves and lattices. `layout`: numbers per point
+        (12 = Bezier point, 6 = other curve point, 3 = lattice point; a single
+        entry stands for all). None without keys."""
+        key = self.reader.obj_from_addr(ptr_of(block, "key"))
+        blocks = listbase_items(safe_get(key, "block"))
+        if not blocks:
+            return None
+        names = [cstr(safe_get(b, "name")) or "Key" for b in blocks]
+        out = []
+        for blk in blocks:
+            _b, raw = self.reader.block_bytes(ptr_of(blk, "data"))
+            vals = struct.unpack(self.reader.endian + "%df" % (
+                len(raw or b"") // 4), (raw or b"")[:len(raw or b"") // 4 * 4])
+            sizes = layout * (len(vals) // 3) if layout == [3] else layout
+            points, at = [], 0
+            for n in sizes:
+                v = vals[at:at + n]
+                at += n
+                if len(v) == n:
+                    points.append({12: v[:11], 6: v[:5]}.get(n, v))
+            rel = int_val(safe_get(blk, "relative"))
+            props = [("slider_min", safe_get(blk, "slidermin")),
+                     ("slider_max", safe_get(blk, "slidermax")),
+                     ("value", safe_get(blk, "curval")),
+                     ("mute", bool(int_val(safe_get(blk, "flag")) & 1)),
+                     ("vertex_group", cstr(safe_get(blk, "vgroup")))]
+            out.append((cstr(safe_get(blk, "name")) or "Key",
+                        [(k, v) for k, v in props if v not in (None, "", False)],
+                        names[rel] if 0 < rel < len(names) else None, points))
+        return {"keys": out, "anim": self._extract_anim(key),
+                "relative": bool(int_val(safe_get(key, "type"), 1)),
+                "eval_time": safe_get(key, "ctime")}
+
     # -- Animation / drivers --------------------------------------------------
+    def _extract_fmodifiers(self, fc):
+        """[(type, fields, extra)] of an F-Curve or NLA strip. extra: the
+        coefficients of a Generator, the points of an Envelope."""
+        out = []
+        for mod in listbase_items(safe_get(fc, "modifiers")):
+            kind = FMODIFIER_TYPE_MAP.get(int_val(safe_get(mod, "type")))
+            if kind is None:
+                self.warn("An F-Curve modifier of an unknown type is not "
+                          "exported.")
+                continue
+            data, extra = safe_get(mod, "data"), None
+            if kind == "GENERATOR":
+                _b, raw = self.reader.block_bytes(ptr_of(data, "coefficients"))
+                n = min(int_val(safe_get(data, "arraysize")),
+                        len(raw or b"") // 4)
+                extra = struct.unpack(self.reader.endian + "%df" % n,
+                                      (raw or b"")[:4 * n])
+            elif kind == "ENVELOPE":
+                extra = [tuple(safe_get(p, f) for f in ("time", "min", "max"))
+                         for p in as_list(safe_get(data, "data"))]
+            out.append((kind, read_mapped("FMOD/" + kind, mod), extra))
+        return out
+
+    def _extract_nla(self, adt):
+        """NLA tracks with their strips."""
+        tracks = []
+        for track in listbase_items(safe_get(adt, "nla_tracks")):
+            strips = []
+            for strip in listbase_items(safe_get(track, "strips")):
+                action = safe_get(strip, "act")
+                name = cstr(safe_get(strip, "name"))
+                if action is None:
+                    self.warn(f"NLA strip '{name}': only strips with an "
+                              "action are exported (no sounds, transitions "
+                              "or groups).")
+                    continue
+                fields = [("action_frame_start", safe_get(strip, "actstart")),
+                          ("action_frame_end", safe_get(strip, "actend")),
+                          ("scale", safe_get(strip, "scale")),
+                          ("repeat", safe_get(strip, "repeat")),
+                          ("frame_end_ui", safe_get(strip, "end"))]
+                fields += [f for f in read_mapped("STRIP", strip)
+                           if not f[0].endswith("_raw")]
+                if any(k == "use_animated_influence" and v for k, v in fields):
+                    fields.append(("influence", safe_get(strip, "influence")))
+                if listbase_items(safe_get(strip, "fcurves")):
+                    self.warn(f"NLA strip '{name}': its own animation "
+                              "(influence, time) is not exported.")
+                strips.append({
+                    "name": name, "action": obj_name(action),
+                    "slot": int_val(safe_get(strip, "action_slot_handle")),
+                    "start": safe_get(strip, "start") or 0.0,
+                    "fields": [f for f in fields if f[1] is not None],
+                    "modifiers": self._extract_fmodifiers(strip)})
+            flag = int_val(safe_get(track, "flag"))
+            tracks.append({
+                "name": cstr(safe_get(track, "name")), "strips": strips,
+                "fields": [(k, True) for k, bit in (
+                    ("mute", 4), ("is_solo", 8), ("lock", 16)) if flag & bit]})
+        return tracks
+
     def extract_fcurve(self, fc):
         keys = []
         bt = safe_get(fc, "bezt")
@@ -7919,23 +11675,13 @@ class BlendExporter:
                 _rb, _rraw = self.reader.block_bytes(_rptr)
                 if _rraw is not None:
                     _rp = bytes(_rraw)
-        cycles, others = None, 0
-        for mod in listbase_items(safe_get(fc, "modifiers")):
-            if int_val(safe_get(mod, "type")) == 4:
-                d = safe_get(mod, "data")
-                cycles = tuple(
-                    ("NONE", "REPEAT", "REPEAT_OFFSET", "MIRROR")[
-                        int_val(safe_get(d, f)) & 3]
-                    for f in ("before_mode", "after_mode")) + (
-                    int_val(safe_get(d, "before_cycles")),
-                    int_val(safe_get(d, "after_cycles")))
-            else:
-                others += 1
         return {
             "rna_path": cstr(_rp) if _rp else "",
             "array_index": int_val(safe_get(fc, "array_index")),
             "linear_extend": int_val(safe_get(fc, "extend")) == 1,
-            "cycles": cycles, "other_modifiers": others,
+            "mute": bool(int_val(safe_get(fc, "flag")) & 16),
+            "group": cstr(safe_get(safe_get(fc, "grp"), "name")),
+            "modifiers": self._extract_fmodifiers(fc),
             "keys": keys,
         }
 
@@ -7944,8 +11690,10 @@ class BlendExporter:
         if name in self.actions:
             return self.actions[name]
         fcurves = []
-        for fc in listbase_items(safe_get(act, "curves")):
-            fcurves.append(self.extract_fcurve(fc))
+        # Files with layers keep a copy of the first slot in the old list
+        if not int_val(safe_get(act, "layer_array_num")):
+            for fc in listbase_items(safe_get(act, "curves")):
+                fcurves.append(self.extract_fcurve(fc))
         if not fcurves:
             # Slotted Actions (Blender >= 4.4): layer_array -> strips ->
             # strip_keyframe_data_array -> channelbag_array -> fcurve_array
@@ -7957,9 +11705,24 @@ class BlendExporter:
             "name": name,
             "idroot": int_val(safe_get(act, "idroot")),
             "fcurves": fcurves,
-            "frame_start": safe_get(act, "frame_start"),
-            "frame_end": safe_get(act, "frame_end"),
+            "slots": {},
+            "fields": [("use_fake_user", True)] if has_fake_user(act) else [],
         }
+        for addr in self.reader.decode_ptr_array(
+                ptr_of(act, "slot_array"),
+                int_val(safe_get(act, "slot_array_num"))):
+            slot = self.reader.obj_from_addr(addr)
+            info["slots"][int_val(safe_get(slot, "handle"))] = (
+                _id_type(safe_get(slot, "idtype")),
+                cstr(safe_get(slot, "name"))[2:])
+        flag = int_val(safe_get(act, "flag"))
+        if flag & 4096:
+            info["fields"] += [
+                ("use_frame_range", True),
+                ("frame_start", safe_get(act, "frame_start") or 0.0),
+                ("frame_end", safe_get(act, "frame_end") or 0.0)]
+        if flag & 8192:
+            info["fields"].append(("use_cyclic", True))
         self.actions[name] = info
         return info
 
@@ -8054,8 +11817,9 @@ class BlendExporter:
                     "type_int": int_val(safe_get(var, "type")),
                     "targets": targets,
                 })
+            curve = self.extract_fcurve(fc)
             drivers.append({
-                "rna_path": self.extract_fcurve(fc)["rna_path"],
+                "rna_path": curve["rna_path"], "curve": curve,
                 "array_index": int_val(safe_get(fc, "array_index")),
                 "type_int": int_val(safe_get(drv, "type"), 1),
                 "expression": cstr(safe_get(drv, "expression")),
@@ -8067,6 +11831,10 @@ class BlendExporter:
     # -- Modifiers / constraints ----------------------------------------------
     def extract_modifiers(self, obj):
         mods = []
+        # Vertex groups: with the data since Blender 3.0, before with the object
+        groups = [cstr(safe_get(g, "name")) for g in listbase_items(
+            safe_get(safe_get(obj, "data"), "vertex_group_names"))
+            or listbase_items(safe_get(obj, "defbase"))]
         cur = safe_get(safe_get(obj, "modifiers"), "first")
         guard = 0
         while cur is not None and guard < 1000:
@@ -8091,29 +11859,61 @@ class BlendExporter:
                     nm = obj_name(v)
                     if nm:
                         refs[a] = nm
-            _settings = {}
-            try:
-                if cls == "ClothModifierData":
-                    _sim = safe_get(cur, "sim_parms")
-                    if _sim is not None:
-                        _settings = simple_props(_sim) or {}
-                elif cls in ("SoftBodyModifierData", "SoftbodyModifierData"):
-                    _sb = safe_get(obj, "soft")
-                    if _sb is None:
-                        for _cand in ("settings", "sett", "soft"):
-                            _sb = safe_get(cur, _cand)
-                            if _sb is not None:
-                                break
-                    if _sb is not None:
-                        _settings = simple_props(_sb) or {}
-                elif cls == "ParticleSystemModifierData":
-                    _psys = safe_get(cur, "psys")
-                    if _psys is not None:
-                        _part = safe_get(_psys, "part")
-                        _settings = simple_props(_part) if _part is not None else {}
-                        _settings["_psys_name"] = cstr(safe_get(_psys, "name"))
-            except Exception:
-                _settings = {}
+            kind = modifier_bpy_type(cls)
+            fields = read_mapped("MOD/" + kind, cur, groups)
+            extra = {}
+            if kind == "CLOTH":
+                extra["rest_key"] = int_val(_stored_value(
+                    cur, "sim_parms.shapekey_rest"))
+            if kind == "SOFT_BODY":
+                fields += [("settings." + k, v)
+                           for k, v in read_mapped("SOFTBODY", obj, groups)]
+            elif kind == "COLLISION":
+                extra["collision"] = read_mapped("COLLISION", obj)
+            elif kind == "FLUID":
+                part = {1: "DOMAIN", 2: "FLOW", 4: "EFFECTOR"}.get(
+                    int_val(safe_get(cur, "type")))
+                if part:
+                    fields += [("fluid_type", part)] + read_mapped(
+                        "FLUID/" + part, cur, groups)
+            elif kind == "PARTICLE_SYSTEM":
+                system = safe_get(cur, "psys")
+                extra["particles"] = {
+                    "name": cstr(safe_get(system, "name")),
+                    "settings": obj_name(safe_get(system, "part")),
+                    "fields": read_mapped("PARTICLESYSTEM", system, groups)}
+                if int_val(safe_get(system, "flag")) & 64:
+                    self.warn(f"Object '{obj_name(obj)}': the combed hair of "
+                              f"'{extra['particles']['name']}' is not "
+                              "exported, only its settings.")
+            elif kind == "MULTIRES" and int_val(safe_get(cur, "totlvl")):
+                self.warn(f"Object '{obj_name(obj)}': the sculpted levels of "
+                          f"the Multires modifier '{mname}' are not exported.")
+            elif kind == "UV_PROJECT":
+                extra["projectors"] = [
+                    obj_name(o) for o in as_list(safe_get(cur, "projectors"))[
+                        :int_val(safe_get(cur, "num_projectors"))]]
+            elif kind in ("HOOK", "GREASE_PENCIL_HOOK"):
+                extra["inverse"] = safe_get(cur, "parentinv")
+                count = int_val(safe_get(cur, "totindex"))
+                data = self.reader.block_bytes(ptr_of(cur, "indexar"))[1] \
+                    if count and ptr_of(cur, "indexar") else None
+                if data:
+                    numbers = array("i", data[:4 * count])
+                    if (self.bf.header.endian.value == "<") != (
+                            sys.byteorder == "little"):
+                        numbers.byteswap()
+                    extra["vertices"] = numbers.tolist()
+            elif kind in INCOMPLETE_MODIFIERS:
+                self.warn(f"Object '{obj_name(obj)}': "
+                          f"{INCOMPLETE_MODIFIERS[kind]} of the modifier "
+                          f"'{mname}' is not exported.")
+            if int_val(safe_get(cur, "profile_type")) == 1:
+                extra["profile"] = self._bevel_profile(
+                    safe_get(cur, "custom_profile"))
+            if ptr_of(cur, BINDINGS.get(kind, ("",))[0]):
+                extra["bound"] = True
+            extra["curves"] = self._curve_maps("MOD/" + kind, cur)
             inputs = {}
             if cls == "NodesModifierData":
                 inputs = self.extract_idprops(safe_get(cur, "settings"))
@@ -8122,11 +11922,10 @@ class BlendExporter:
                     inputs = next(iter(inputs.values()))
             mods.append({
                 "name": mname, "class": cls,
-                "bpy_type": modifier_bpy_type(cls),
+                "bpy_type": kind,
                 "type_int": int_val(safe_get(base, "type")),
-                "props": props, "refs": refs, "settings": _settings,
-                "fields": (read_mapped("MOD/" + modifier_bpy_type(cls), cur)
-                           + read_mapped("MODBASE", cur)),
+                "props": props, "refs": refs, "extra": extra,
+                "fields": fields + read_mapped("MODBASE", cur),
                 "inputs": inputs,
             })
             cur = safe_get(base, "next")
@@ -8163,6 +11962,13 @@ class BlendExporter:
                 "bpy_type": bpy_type,
                 "props": props, "refs": refs,
                 "fields": read_mapped("CON/" + str(bpy_type), con),
+                "targets": [
+                    [("target", data_ref(safe_get(t, "tar"))),
+                     ("subtarget", cstr(safe_get(t, "subtarget"))),
+                     ("weight", safe_get(t, "weight"))]
+                    for t in listbase_items(safe_get(data_obj, "targets"))
+                    if safe_get(t, "tar") is not None]
+                if bpy_type == "ARMATURE" else None,
                 "inverse_matrix": inverse if isinstance(inverse, tuple)
                 and len(inverse) == 16 else None,
             })
@@ -8261,6 +12067,37 @@ class BlendExporter:
             except OSError:
                 pass
 
+    def _extract_data(self, data_obj, data_cls):
+        """What an object shows: mesh, curve, light, ..."""
+        if data_cls == "Mesh":
+            self.extract_mesh(data_obj)
+        elif data_cls == "Curve":
+            self.extract_curve(data_obj)
+        elif data_cls == "Lamp":
+            self.extract_lamp(data_obj)
+        elif data_cls == "Camera":
+            self.extract_camera(data_obj)
+        elif data_cls in ("bArmature", "Armature"):
+            self.extract_armature(data_obj)
+        elif data_cls == "Lattice":
+            self.extract_simple_data(data_obj, "LATTICE")
+        elif data_cls == "MetaBall":
+            self.extract_simple_data(data_obj, "META")
+        elif data_cls == "PointCloud":
+            self.extract_simple_data(data_obj, "POINTCLOUD")
+        elif data_cls == "Volume":
+            self.extract_simple_data(data_obj, "VOLUME")
+        elif data_cls in ("GreasePencil", "bGPdata"):
+            self.extract_grease_pencil(data_obj)
+        elif data_cls == "Speaker":
+            self.extract_simple_data(data_obj, "SPEAKER")
+        elif data_cls == "LightProbe":
+            self.extract_simple_data(data_obj, "LIGHT_PROBE")
+        elif data_cls == "Curves":
+            self.extract_simple_data(data_obj, "CURVES")
+        else:
+            self.extract_simple_data(data_obj, data_cls or "DATA")
+
     def extract_object(self, obj):
         name = obj_name(obj) or "Object"
         type_int = int_val(safe_get(obj, "type"))
@@ -8299,6 +12136,9 @@ class BlendExporter:
             "idprops": self.extract_idprops(safe_get(obj, "id")),
             "drivers": [],
             "action_name": None,
+            "field": read_mapped("FIELD", obj) if int_val(safe_get(
+                safe_get(obj, "pd"), "forcefield")) else None,
+            "active_material": int_val(safe_get(obj, "actcol")),
             "hide_viewport": safe_get(obj, "hide_viewport"),
             "hide_render": safe_get(obj, "hide_render"),
             "collections": [],
@@ -8334,6 +12174,7 @@ class BlendExporter:
                 info["action_slot"] = int_val(safe_get(adt, "slot_handle"))
             if self.options.get("include_animation", True):
                 info["drivers"] = self.extract_drivers(adt)
+                info["nla"] = self._extract_nla(adt)
         if self.options.get("include_animation", True):
             info["modifiers"] = self.extract_modifiers(obj)
             info["constraints"] = self.extract_constraints(obj)
@@ -8345,30 +12186,7 @@ class BlendExporter:
         # Read the data-block
         if data_obj is not None:
             try:
-                if data_cls == "Mesh":
-                    self.extract_mesh(data_obj)
-                elif data_cls == "Curve":
-                    self.extract_curve(data_obj)
-                elif data_cls == "Lamp":
-                    self.extract_lamp(data_obj)
-                elif data_cls == "Camera":
-                    self.extract_camera(data_obj)
-                elif data_cls in ("bArmature", "Armature"):
-                    self.extract_armature(data_obj)
-                elif data_cls == "Lattice":
-                    self.extract_simple_data(data_obj, "LATTICE")
-                elif data_cls == "MetaBall":
-                    self.extract_simple_data(data_obj, "META")
-                elif data_cls == "PointCloud":
-                    self.extract_simple_data(data_obj, "POINTCLOUD")
-                elif data_cls == "Volume":
-                    self.extract_simple_data(data_obj, "VOLUME")
-                elif data_cls in ("GreasePencil", "bGPdata"):
-                    self.extract_grease_pencil(data_obj)
-                elif data_cls == "Speaker":
-                    self.extract_simple_data(data_obj, "SPEAKER")
-                else:
-                    self.extract_simple_data(data_obj, data_cls or "DATA")
+                self._extract_data(data_obj, data_cls)
             except Exception as e:
                 self.warn(f"The data '{data_name}' ({data_cls}) could not be "
                           f"read completely: {e}")
@@ -8396,6 +12214,7 @@ class BlendExporter:
                         "rotmode": int_val(safe_get(_pc, "rotmode")),
                         "rotaxis": tuple(safe_get(_pc, "rotAxis") or (0, 0, 1)),
                         "rotangle": safe_get(_pc, "rotAngle") or 0.0,
+                        "matrix": safe_get(_pc, "pose_mat"),
                     }
                     _prop = safe_get(_pc, "prop")
                     if _prop is not None:
@@ -8403,9 +12222,16 @@ class BlendExporter:
                         _entry["props"] = self.extract_idprops(_fake_id) or {}
                     else:
                         _entry["props"] = {}
-                    _cs = safe_get(_pc, "custom")
-                    if _cs is not None:
-                        _entry["custom_shape"] = obj_name(_cs)
+                    _entry["fields"] = (read_mapped("POSEBONE", _pc)
+                                        + self._bone_color(_pc))
+                    # 5.0 moved the setting from the bone to the pose
+                    _bone = self.reader.obj_from_addr(ptr_of(_pc, "bone"))
+                    _entry["hide"] = bool(
+                        int_val(safe_get(_pc, "drawflag")) & 2
+                        if self.bf.header.version.major >= 5
+                        else int_val(safe_get(_bone, "flag")) & 64)
+                    _entry["custom_transform"] = cstr(safe_get(
+                        safe_get(_pc, "custom_tx"), "name") or b"")
                     _cons_lb = safe_get(_pc, "constraints")
                     if _cons_lb is not None and listbase_items(_cons_lb):
                         _fake_obj = type("_FakeObj", (), {"constraints": _cons_lb})()
@@ -8465,6 +12291,8 @@ class BlendExporter:
                     child_names.append(nm)
             self.collections[name] = {
                 "name": name, "objects": obj_names, "children": child_names,
+                "fields": read_mapped("COLLECTION", col),
+                "idprops": self.extract_idprops(safe_get(col, "id")),
             }
         # Note the membership at the objects
         by_name = {oi["name"]: oi for oi in self.objects_info}
@@ -8485,6 +12313,63 @@ class BlendExporter:
             objs = [obj_name(safe_get(b, "object"))
                     for b in listbase_items(safe_get(sc, "base"))]
         return [o for o in objs if o], [c for c in cols if c]
+
+    @staticmethod
+    def _scene_extras(sc, render):
+        """Output path, preview range and 3D cursor."""
+        out = [("render.filepath", cstr(safe_get(render, "pic") or b""))]
+        if int_val(safe_get(render, "flag")) & 1:
+            out += [("use_preview_range", True),
+                    ("frame_preview_start", int_val(safe_get(render, "psfra"))),
+                    ("frame_preview_end", int_val(safe_get(render, "pefra")))]
+        cursor = safe_get(sc, "cursor")
+        place = safe_get(cursor, "location")
+        if isinstance(place, tuple) and any(place):
+            out.append(("cursor.location", place))
+        turn = safe_get(cursor, "rotation_euler")
+        if isinstance(turn, tuple) and any(turn):
+            out += [("cursor.rotation_mode", "XYZ"),
+                    ("cursor.rotation_euler", turn)]
+        return [(k, v) for k, v in out if v != ""]
+
+    def _extract_view_layer(self, layer):
+        info = {"name": cstr(safe_get(layer, "name")),
+                "fields": read_mapped("VIEWLAYER", layer),
+                "collections": [], "hidden": [], "active": None,
+                "aovs": [(cstr(safe_get(a, "name")),
+                          "VALUE" if int_val(safe_get(a, "type")) else "COLOR")
+                         for a in listbase_items(safe_get(layer, "aovs"))],
+                "lightgroups": [
+                    cstr(safe_get(g, "name"))
+                    for g in listbase_items(safe_get(layer, "lightgroups"))],
+                "idprops": self.extract_idprops(type("_Props", (), {
+                    "properties": safe_get(layer, "id_properties"),
+                    "system_properties": safe_get(
+                        layer, "system_properties")}))}
+        for base in listbase_items(safe_get(layer, "object_bases"), 1000000):
+            if int_val(safe_get(base, "flag")) & 256:
+                info["hidden"].append(obj_name(safe_get(base, "object")))
+        active = safe_get(safe_get(layer, "basact"), "object")
+        info["active"] = obj_name(active) if active is not None else None
+
+        def walk(items, path, inherited):
+            for item in items:
+                here = path + (obj_name(safe_get(item, "collection")),)
+                flag = int_val(safe_get(item, "flag"))
+                props = {"exclude": bool(flag & 16)}
+                for prop, bit in (("hide_viewport", 128), ("holdout", 32),
+                                  ("indirect_only", 64)):
+                    if flag & bit:
+                        props[prop] = True
+                if props["exclude"] == inherited:
+                    del props["exclude"]  # like the collection above it
+                if props:
+                    info["collections"].append((here, props))
+                walk(listbase_items(safe_get(item, "layer_collections")), here,
+                     bool(flag & 16))
+        for root in listbase_items(safe_get(layer, "layer_collections")):
+            walk(listbase_items(safe_get(root, "layer_collections")), (), False)
+        return info
 
     def extract_scenes(self):
         current = None
@@ -8524,9 +12409,20 @@ class BlendExporter:
                     # name of the same view before Blender 2.80
                     (k, "Standard" if v == "Default" and
                      k.endswith("view_transform") else v)
-                    for k, v in read_mapped("SCENE", sc)],
+                    for k, v in read_mapped("SCENE", sc)]
+                + self._scene_extras(sc, r),
+                "curves": self._curve_maps("SCENE", sc),
                 "root": self._scene_root(sc),
                 "anim": self._extract_anim(sc),
+                "compositor": self._compositor(sc),
+                "idprops": self.extract_idprops(safe_get(sc, "id")),
+                "markers": [
+                    (cstr(safe_get(m, "name")), int_val(safe_get(m, "frame")),
+                     obj_name(safe_get(m, "camera")))
+                    for m in listbase_items(safe_get(sc, "markers"))],
+                "view_layers": [
+                    self._extract_view_layer(v) for v in
+                    listbase_items(safe_get(sc, "view_layers"))],
                 "current": obj_name(sc) == current,
             })
         # The active scene comes first: it becomes the startup scene
@@ -8537,6 +12433,7 @@ class BlendExporter:
             self.worlds[wname] = {
                 "name": wname, "fields": read_mapped("WORLD", w),
                 "fake_user": has_fake_user(w), "anim": self._extract_anim(w),
+                "idprops": self.extract_idprops(safe_get(w, "id")),
                 "nodetree": self.extract_nodetree(safe_get(w, "nodetree"))
                 if self.options.get("include_nodes", True)
                 else {"nodes": [], "links": []}}
@@ -8544,9 +12441,7 @@ class BlendExporter:
     # -- Reading everything ---------------------------------------------------
     # Data-blocks that are not converted: struct name in the file -> text
     NOT_CONVERTED = {
-        "bSound": "sound", "MovieClip": "movie clip", "Mask": "mask",
-        "Tex": "texture (brushes, particles, Displace)",
-        "LightProbe": "light probe", "Curves": "hair curves",
+        "MovieClip": "movie clip", "Mask": "mask",
         "CacheFile": "cache file (Alembic, USD)"}
 
     def _warn_not_converted(self):
@@ -8554,12 +12449,6 @@ class BlendExporter:
             names = [obj_name(b) for b in self.list_struct(struct_name)]
             if names:
                 self.warn(f"Not converted: {what}: " + _some(names))
-        fonts = [obj_name(f) for f in self.list_struct("VFont")
-                 if cstr(_stored_value(f, "filepath|name") or b"")
-                 != "<builtin>"]
-        if fonts:
-            self.warn("Not converted: font: " + _some(fonts)
-                      + "; the texts get Blender's default font")
         linked = [cstr(_stored_value(b, "filepath|name") or b"")
                   for b in self.list_struct("Library")]
         if linked:
@@ -8571,16 +12460,17 @@ class BlendExporter:
                     safe_get(editing, "seqbase"), 1):
                 self.warn(f"Scene '{obj_name(scene)}': the strips of the "
                           "video sequencer are not converted")
-            if ptr_of(scene, "compositing_node_group") or \
-                    ptr_of(scene, "nodetree"):
-                self.warn(f"Scene '{obj_name(scene)}': the compositor nodes "
-                          "are not converted")
-        loose = [i["name"] for i in self.images.values()
-                 if i["filepath"] and not i.get("packed")
-                 and i["type"] not in (4, 5)]
-        if loose:
-            self.warn("Not packed, the script loads it from its file: image: "
-                      + _some(loose))
+        images = [i["name"] for i in self.images.values()
+                  if i["filepath"] and not i.get("packed")
+                  and i["type"] not in (4, 5)]
+        for what, loose in (("image", images),
+                            ("font", [n for n, i in self.fonts.items()
+                                      if not i["packed"]]),
+                            ("sound", [n for n, i in self.sounds.items()
+                                       if not i["packed"]])):
+            if loose:
+                self.warn("Not packed, the script loads it from its file: "
+                          f"{what}: " + _some(loose))
 
     def extract_all(self):
         self.open()
@@ -8620,6 +12510,15 @@ class BlendExporter:
                     self.extract_image(img)
                 except Exception as e:
                     self.warn(f"Image '{obj_name(img)}' could not be read: {e}")
+            try:
+                self.extract_files()
+                for tex in self.list_struct("Tex"):
+                    self.extract_texture(tex)
+                for part in self.list_struct("ParticleSettings"):
+                    self.extract_particles(part)
+            except Exception as e:
+                self.warn("Textures, particle settings, fonts or sounds "
+                          f"could not be read completely: {e}")
             for txt in self.list_struct("Text"):
                 try:
                     self.extract_text(txt)
@@ -8656,13 +12555,23 @@ class BlendExporter:
                     except Exception as e:
                         self.warn(f"An object could not be read: {e}")
             # Other data-blocks that may not belong to an object
-            for lamp in self.list_struct("Lamp"):
-                self.extract_lamp(lamp)
-            for cam in self.list_struct("Camera"):
-                self.extract_camera(cam)
-            for arm_name in ("bArmature", "Armature"):
-                for arm in self.list_struct(arm_name):
-                    self.extract_armature(arm)
+            for data_cls in ("Lamp", "Camera", "bArmature", "Armature",
+                             "Mesh", "Curve", "Lattice", "MetaBall", "Volume",
+                             "PointCloud", "Speaker", "LightProbe",
+                             "GreasePencil"):
+                for block in self.list_struct(data_cls):
+                    try:
+                        self._extract_data(block, data_cls)
+                    except Exception as e:
+                        self.warn(f"The data '{obj_name(block)}' ({data_cls}) "
+                                  f"could not be read completely: {e}")
+            shown = {o.get("data_name") for o in self.objects_info
+                     if o.get("data_class") == "Mesh"}
+            keyed = [name for name, m in self.meshes.items()
+                     if m["shape_keys"] and name not in shown]
+            if keyed:
+                self.warn("Shape keys need an object, without one they are "
+                          "not exported: mesh " + _some(keyed))
             try:
                 self._warn_not_converted()
             except Exception as e:
@@ -8706,6 +12615,7 @@ class BlendExporter:
         ap = L.append
         self._animated = []  # (variable, animation) of all data-blocks
         self._actions_done = {}
+        self._bindings = []  # modifiers to bind when everything exists
         self._late = []    # settings that refer to blocks created later
         self._ready = {"Image", "NodeTree", "bNodeTree"}
         self._obj_vars = {}
@@ -8756,6 +12666,7 @@ class BlendExporter:
         body = _CodeLines()
         self._gen_scenes_create(body)
         self._gen_images(body)
+        self._gen_textures(body)
         self._gen_node_groups_create(body)
         self._gen_materials(body)
         self._ready.add("Material")
@@ -8772,6 +12683,7 @@ class BlendExporter:
         self._gen_grease_pencils(body)
         self._gen_objects(body)
         self._ready.add("Object")
+        self._gen_particles(body)
         self._gen_armature_bones(body)
         self._gen_modifiers_constraints(body)
         self._gen_rigid_bodies(body)
@@ -8784,6 +12696,15 @@ class BlendExporter:
             for line in self._late:
                 body.append(line)
             body.append("")
+        if self._bindings:
+            body.append("# --- Bind modifiers to their targets ---")
+            body += self._bindings + [""]
+            self.warn("Modifiers that were bound to a target are bound again "
+                      "with the armatures at rest. If they were bound in "
+                      "another pose, do it again in Blender.")
+        self._ready |= set(DATA_COLLECTIONS)  # nothing is written later on
+        self._gen_view_layers(body)
+        self._gen_compositor(body)
         self._gen_helpers(L, body)
         L.extend(body)
         if self.options.get("save_blend"):
@@ -8806,6 +12727,63 @@ class BlendExporter:
         ap("")
         ap("# End of the script.")
         return "\n".join(L) + "\n"
+
+    # -- Fonts, sounds, textures, particle settings ---------------------------
+    def _gen_textures(self, L):
+        ap = L.append
+        for what, found in (("fonts", self.fonts), ("sounds", self.sounds)):
+            if found:
+                ap(f"# --- {what.capitalize()} ---")
+            for name, info in found.items():
+                path = info["path"]
+                call = f"_file(bpy.data.{what}, {name!r}, {path!r}"
+                data = info["packed"] \
+                    if self.options.get("embed_images", True) else None
+                if data and len(data) > 64 * 1024 * 1024:
+                    self.warn(f"'{name}': {len(data) >> 20} MB of packed data "
+                              "are too large to embed.")
+                    data = None
+                if data:
+                    suffix = os.path.splitext(path)[1] or (
+                        ".ttf" if what == "fonts" else ".wav")
+                    self._emit_base64(ap, f"{call}, {suffix!r}, ", data, ")")
+                else:
+                    ap(call + ")")
+        self._ready |= {"VFont", "bSound"}
+        if self.textures:
+            ap("# --- Textures (brushes, particles, modifiers) ---")
+        for ti, (name, info) in enumerate(self.textures.items()):
+            var = f"tex_{ti}"
+            ap(f"{var} = bpy.data.textures.new({name!r}, {info['type']!r})")
+            self._emit_set(ap, var, info["fields"], f"Texture '{name}'")
+            if info["ramp"]:
+                self._emit_ramp(ap, var, info["ramp"])
+            self._emit_block(ap, var, info)
+            self._emit_idprops(ap, var, info["idprops"])
+        self._ready.add("Tex")
+        ap("")
+
+    @staticmethod
+    def _emit_base64(ap, head, data, tail):
+        text = base64.b64encode(data).decode("ascii")
+        ap(head)
+        for i in range(0, len(text), 100):
+            ap(f"    {text[i:i + 100]!r}")
+        ap(tail)
+
+    def _gen_particles(self, L):
+        ap = L.append
+        if self.particles:
+            ap("# --- Particle settings ---")
+        for pi, (name, info) in enumerate(self.particles.items()):
+            var = f"part_{pi}"
+            ap(f"{var} = bpy.data.particles.new({name!r})")
+            self._emit_set(ap, var, info["fields"], f"Particle settings '{name}'")
+            self._emit_curve_maps(ap, var, info.get("curves"))
+            self._emit_block(ap, var, info)
+            self._emit_idprops(ap, var, info["idprops"])
+        self._ready.add("ParticleSettings")
+        ap("")
 
     # -- Images ---------------------------------------------------------------
     def _gen_images(self, L):
@@ -8969,14 +12947,36 @@ class BlendExporter:
         if later:
             self._late += self._call_lines(f"_set({var}, ", later)
 
+    def _emit_fields_call(self, ap, head, fields, what):
+        """head{...}) with the fields as dict; references are set later."""
+        now, later = self._split_refs(fields, what)
+        for line in self._call_lines(head, now):
+            ap(line)
+        if later:
+            self._late += self._call_lines(head, later)
+
     def _emit_block(self, ap, var, info):
         """What all data-blocks have in common."""
         if info.get("fake_user"):
             ap(f"{var}.use_fake_user = True")
         self._animated.append((var, info.get("anim")))
 
+    @staticmethod
+    def _emit_ramp(ap, var, ramp):
+        stops = ", ".join(f"({fnum(p)}, {vec_repr(c)})"
+                          for p, c in ramp["stops"])
+        ap(f"_ramp({var}, [{stops}], {ramp['color_mode']!r}, "
+           f"{ramp['interpolation']!r}, {ramp['hue_interpolation']!r})")
+
     def _emit_idprops(self, ap, var, props):
         for k, v in (props or {}).items():
+            if k.startswith("cycles") and isinstance(v, dict):
+                items = [(n, prop_repr(x)) for n, x in v.items()
+                         if x is not None and not isinstance(x, (dict, DataRef))]
+                if items:
+                    for line in self._call_lines(f"_cycles({var}, {k!r}, ", items):
+                        ap(line)
+                continue
             if isinstance(v, DataRef):
                 code, ready = self._ref_code(v)
                 if code:
@@ -8989,14 +12989,19 @@ class BlendExporter:
     def _socket_key(node, sockets, index):
         """How the script finds a socket: position for node groups,
         otherwise the identifier, which is unique within a node."""
-        if node["idname"] in SOCKETS_BY_POSITION:
-            return index
         sock = node[sockets][index]
+        if node["idname"] in SOCKETS_BY_POSITION or \
+                node.get("file_slots") is not None:
+            return index
+        if node.get("items") or node.get("pair") is not None:
+            return (index, sock["name"]) if sock["name"] else index
         key = sock.get("renamed") or sock["identifier"] or sock["name"]
         if node["idname"] == "ShaderNodeBsdfPrincipled" and \
                 sockets == "inputs" and key in PRINCIPLED_RENAMED:
             key += "|" + PRINCIPLED_RENAMED[key]
-        return key
+        new = SOCKETS_RENAMED.get(node["idname"], ({}, {}))[
+            sockets == "outputs"].get(key)
+        return f"{key}|{new}" if new else key
 
     def _gen_node_tree(self, L, tree, ntv, prefix, owner_var=None):
         ap = L.append
@@ -9006,6 +13011,7 @@ class BlendExporter:
             ap(f"{ntv}.nodes.clear()")
         self._animated.append((ntv, tree.get("anim")))
         nodes = {}
+        zones, values = [], []  # items first, then values of these nodes
         for ni, node in enumerate(tree.get("nodes", [])):
             if node.get("skip"):
                 continue
@@ -9013,9 +13019,11 @@ class BlendExporter:
             nodes[node["name"]] = (nv, node)
             idname = node["idname"] or "ShaderNodeBsdfPrincipled"
             what = f"Node '{node['name']}'"
-            if idname in DYNAMIC_NODES:
-                self.warn(f"{what} ({idname}): its own item list is not "
-                          "exported; check this node and its links.")
+            if idname in NODE_ITEMS and idname not in (
+                    "GeometryNodeViewer", "CompositorNodeOutputFile") and \
+                    "items" not in node:
+                self.warn(f"{what} ({idname}): its items could not be read; "
+                          "check this node and its links.")
             fields = list(node.get("fields") or [])
             if node.get("group"):
                 fields.append(("node_tree", DataRef("NodeTree", node["group"])))
@@ -9028,27 +13036,57 @@ class BlendExporter:
             if later:
                 self._late += self._call_lines(f"_set({nv}, ", later)
             if node.get("ramp"):
-                b = node["ramp"]
-                stops = ", ".join(f"({fnum(p)}, {vec_repr(c)})"
-                                  for p, c in b["stops"])
-                ap(f"_ramp({nv}, [{stops}], {b['color_mode']!r}, "
-                   f"{b['interpolation']!r}, {b['hue_interpolation']!r})")
+                self._emit_ramp(ap, nv, node["ramp"])
             if node.get("curves"):
-                curves = ", ".join(
-                    "[" + ", ".join(f"({fnum(x)}, {fnum(y)}, {h!r})"
-                                    for x, y, h in c) + "]"
-                    for c in node["curves"])
-                ap(f"_curves({nv}, [{curves}])")
+                self._emit_curve_map(ap, nv, node["curves"],
+                                     node.get("curve_props"))
+            for rna, rows, _ids in node.get("items", ()):
+                self._emit_items(
+                    zones.append, f"_items({nv}, {rna!r}, [",
+                    [repr((args, dict(props))) for args, props in rows], "])")
+            for i, sock in enumerate(node["inputs"]):
+                entry = self._menu_entry(tree, node, i, sock.get("menu"))
+                if entry:
+                    (self._late if node.get("group") or idname in (
+                        "NodeReroute", "GeometryNodeSwitch")
+                     else values).append(
+                        f"_inputs({nv}, {{{self._socket_key(node, 'inputs', i)!r}"
+                        f": {entry[0]!r}}})")
+            if node.get("view_layer") is not None:
+                scene = next((v.name for k, v in node.get("fields") or ()
+                              if k == "scene" and v), None)
+                layers = next((sc.get("view_layers") for sc in self.scenes_info
+                               if sc["name"] == scene), None) or ()
+                if node["view_layer"] < len(layers):
+                    name = layers[node["view_layer"]]["name"]
+                    ap(f"_set({nv}, {{'layer': {name!r}}})")
+            if node.get("file_slots") is not None:
+                self._emit_items(
+                    ap, f"_file_slots({nv}, [",
+                    [repr(slot) for slot in node["file_slots"]], "])")
+            put = values.append if node.get("items") or \
+                node.get("pair") is not None else ap
             for sockets, tail in (("inputs", ")"), ("outputs", ", 'outputs')")):
                 vals = [(self._socket_key(node, sockets, i), s["default"])
                         for i, s in enumerate(node.get(sockets, []))
-                        if s["default"] is not None]
+                        if s["default"] is not None and
+                        node.get("file_slots") is None and not (
+                            s["identifier"] == "Alpha" and s["default"] == 1
+                            and node["idname"] == "CompositorNodeComposite")]
                 now, later = self._split_refs(vals, what)
                 if now:
                     for line in self._call_lines(f"_inputs({nv}, ", now, tail):
-                        ap(line)
+                        put(line)
                 if later:
                     self._late += self._call_lines(f"_inputs({nv}, ", later, tail)
+        for line in zones:
+            ap(line)
+        by_id = {node["id"]: nv for nv, node in nodes.values()}
+        for nv, node in nodes.values():
+            if node.get("pair") is not None and node["pair"] in by_id:
+                ap(f"{nv}.pair_with_output({by_id[node['pair']]})")
+        for line in values:
+            ap(line)
         for nv, node in nodes.values():
             if node.get("parent") in nodes:
                 ap(f"_set({nv}, {{'parent': {nodes[node['parent']][0]}}})")
@@ -9074,20 +13112,75 @@ class BlendExporter:
             ap(f"group_{gi} = bpy.data.node_groups.new({name!r}, {kind!r})")
             if tree.get("fake_user"):
                 ap(f"group_{gi}.use_fake_user = True")
-            for sock in tree.get("interface", []):
+            panels, inputs = list(tree.get("panels", [])), 0
+            for si, sock in enumerate(tree.get("interface", []) + [None]):
+                for pi, panel in enumerate(panels):
+                    if panel["before"] == si:
+                        parent = "" if panel["parent"] is None else \
+                            f", panel_{gi}_{panel['parent']}"
+                        ap(f"panel_{gi}_{pi} = _panel(group_{gi}, "
+                           f"{panel['name']!r}, {panel['description']!r}, "
+                           f"{panel['closed']}{parent})")
+                if sock is None:
+                    break
                 stype = sock.get("socket_type") or "NodeSocketGeometry"
                 for in_out, bit in (("INPUT", 1), ("OUTPUT", 2)):
                     if not sock.get("flag", 1) & bit:
                         continue
                     default = sock.get("default") if bit == 1 else None
                     tail = "" if default is None else ", " + self._value_code(default)
+                    if sock.get("props"):
+                        tail = (tail or ", None") + ", {" + ", ".join(
+                            f"{k!r}: {prop_repr(v)}" for k, v in sock["props"]) + "}"
+                    if sock.get("panel") is not None:
+                        tail += f", panel=panel_{gi}_{sock['panel']}"
+                    if bit == 1:
+                        entry = self._menu_of_group(
+                            tree, sock["identifier"], sock.get("menu"))
+                        if entry:
+                            self._late.append(
+                                f"_menu(group_{gi}, {inputs}, {entry[0]!r})")
+                        inputs += 1
                     ap(f"_interface(group_{gi}, {sock['name']!r}, {in_out!r}, "
                        f"{stype!r}{tail})")
         ap("")
 
     def _gen_node_groups_fill(self, L):
         for gi, tree in enumerate(self.node_groups.values()):
-            self._gen_node_tree(L, tree, f"group_{gi}", f"g{gi}")
+            if tree["idname"] != "CompositorNodeTree":
+                self._gen_node_tree(L, tree, f"group_{gi}", f"g{gi}")
+
+    def _compositor_trees(self):
+        return [t for t in self.node_groups.values()
+                if t["idname"] == "CompositorNodeTree"] + [
+            sc["compositor"]["tree"] for sc in self.scenes_info
+            if (sc.get("compositor") or {}).get("tree")]
+
+    def _gen_compositor(self, L):
+        """After the view layers: they decide which outputs a Render Layers
+        node has."""
+        if not self._compositor_trees() and not any(
+                sc.get("compositor") for sc in self.scenes_info):
+            return
+        L.append("# --- Compositor ---")
+        self._late, animated = [], len(self._animated)
+        for gi, tree in enumerate(self.node_groups.values()):
+            if tree["idname"] == "CompositorNodeTree":
+                self._gen_node_tree(L, tree, f"group_{gi}", f"g{gi}")
+        for si, sc in enumerate(self.scenes_info):
+            comp = sc.get("compositor") or {}
+            if comp.get("group") in self.node_groups:
+                gi = list(self.node_groups).index(comp["group"])
+                L.append(f"_set(scene_{si}, {{'compositing_node_group': "
+                         f"group_{gi}}})")
+            elif comp.get("tree"):
+                L.append(f"nt_s{si} = _compositor(scene_{si}, {comp['use']})")
+                self._gen_node_tree(L, comp["tree"], f"nt_s{si}", f"s{si}")
+        for var, anim in self._animated[animated:]:
+            self._emit_anim(L.append, var, anim)
+        for line in self._late:
+            L.append(line)
+        L.append("")
 
     # -- Finding primitives for the scope 'Reconstructive' --------------------
     @staticmethod
@@ -9165,8 +13258,24 @@ class BlendExporter:
         verts = info.get("verts")
         if not verts or len(verts) != info.get("totvert"):
             return None
+        # The operators do not always create vertices and faces in the same
+        # order, so nothing may be stored per vertex, edge, face or corner.
+        sharp, layers = info.get("sharp_face") or [], info.get("uv_layers")
+        polys = info.get("polys") or []
+        if any(info.get(k) for k in ("attributes", "color_attributes",
+                                     "shape_keys")) \
+                or any(info.get("vgroup_weights") or ()) \
+                or any((info.get("edges") or {}).get("data", {}).values()) \
+                or any(info.get("material_indices") or ()) \
+                or any(sharp) != all(sharp):
+            return None
         try:
-            return self._detect_primitive_inner(verts, info.get("polys") or [])
+            found = self._detect_primitive_inner(verts, polys)
+            if found and layers and self.options.get("include_uvs", True) \
+                    and (len(layers) > 1 or layers[0][0] != "UVMap" or not
+                         _default_uvs(found[0], verts, polys, layers[0][1])):
+                return None
+            return found
         except Exception:
             return None
 
@@ -9604,11 +13713,8 @@ class BlendExporter:
                 ap("_tmp_obj = bpy.context.active_object")
                 ap(f"{mv} = _tmp_obj.data")
                 ap(f"{mv}.name = {name!r}")
-                if self.options.get("include_uvs", True):
-                    _uvnames = [n for n, _d in info.get("uv_layers", [])]
-                    ap(f"for _l in list({mv}.uv_layers):")
-                    ap(f"    if _l.name in {_uvnames!r}: {mv}.uv_layers.remove(_l)")
-                else:
+                if not (self.options.get("include_uvs", True)
+                        and info.get("uv_layers")):
                     ap(f"for _l in list({mv}.uv_layers): {mv}.uv_layers.remove(_l)")
                 ap("bpy.data.objects.remove(_tmp_obj, do_unlink=True)")
                 ap("del _tmp_obj")
@@ -9690,7 +13796,7 @@ class BlendExporter:
                 # UV layers
                 for uv_name, uv_data in (info.get("uv_layers", [])
                                           if self.options.get("include_uvs", True)
-                                          else []):
+                                          and _prim is None else []):
                     ap(f"_uv = {mv}.uv_layers.new(name={uv_name!r})")
                     if self.options.get("kompakt"):
                         _emit_compact_rows(
@@ -9752,6 +13858,12 @@ class BlendExporter:
                     ap("    del _ca_flat")
                     ap("except Exception:")
                     ap("    pass")
+                active = [(k, v) for k, v in info.get("active", {}).items()
+                          if len(info["uv_layers" if k.endswith("uv")
+                                      else "color_attributes"]) > 1]
+                if active:
+                    ap(f"_layers({mv}, " + ", ".join(
+                        f"{k}={v!r}" for k, v in active) + ")")
 
             # Material slots
             for slot_name in info.get("materials", []):
@@ -9759,6 +13871,9 @@ class BlendExporter:
                     ap(f"{mv}.materials.append(bpy.data.materials[{slot_name!r}])")
                 else:
                     ap(f"{mv}.materials.append(None)")
+            if info.get("fake_user"):
+                ap(f"{mv}.use_fake_user = True")
+            self._emit_set(ap, mv, info["fields"], f"Mesh '{info['name']}'")
             self._emit_idprops(ap, mv, info.get("idprops"))
             ap("")
 
@@ -9774,20 +13889,25 @@ class BlendExporter:
             ap(f"{cv} = bpy.data.curves.new(name={name!r}, type={bpy_type!r})")
             if bpy_type == "FONT" and info.get("body"):
                 ap(f"{cv}.body = {info['body']!r}")
+            if info.get("boxes", [(0.0,) * 4]) != [(0.0,) * 4]:
+                ap(f"_text_boxes({cv}, ["
+                   + ", ".join(vec_repr(b, 4) for b in info["boxes"]) + "])")
             self._emit_set(ap, cv, info["fields"], f"Curve '{name}'")
+            self._emit_profile(ap, f"{cv}.bevel_profile", info.get("profile"))
             self._emit_block(ap, cv, info)
-            for slot_name in info.get("materials", []):
-                if slot_name:
-                    ap(f"{cv}.materials.append(bpy.data.materials[{slot_name!r}])")
+            self._emit_slots(ap, cv, info.get("materials"))
+            if info.get("format"):
+                self._emit_items(ap, f"_text_format({cv}, [", (
+                    f"({a}, {b}, {styles!r}, {mat}, {fnum(kern)})"
+                    for a, b, styles, mat, kern in info["format"]), "])")
             # Splines
-            if bpy_type == "SURFACE" and any(
-                    sp["pntsv"] > 1 for sp in info["splines"]):
-                self.warn(f"Surface '{name}': bpy cannot create a grid of "
-                          "surface points, only one row of points per patch "
-                          "is rebuilt.")
             for sp in info.get("splines", []) if bpy_type != "FONT" else []:
                 stype = SPLINE_TYPE_MAP.get(sp["type_int"], "POLY")
-                ap(f"_sp = {cv}.splines.new(type={stype!r})")
+                grid = bpy_type == "SURFACE" and sp["pntsv"] > 1
+                if grid:
+                    ap(f"_sp = _grid({cv}, {sp['pntsu']}, {sp['pntsv']})")
+                else:
+                    ap(f"_sp = {cv}.splines.new(type={stype!r})")
                 pts = sp.get("points", [])
                 if sp.get("kind") == "BEZIER" and pts:
                     ap(f"_sp.bezier_points.add({len(pts) - 1})")
@@ -9807,7 +13927,8 @@ class BlendExporter:
                         if p.get("tilt"):
                             ap(f"_bp.tilt = {fnum(p['tilt'])}")
                 elif pts:
-                    ap(f"_sp.points.add({len(pts) - 1})")
+                    if not grid:
+                        ap(f"_sp.points.add({len(pts) - 1})")
                     for pi, p in enumerate(pts):
                         co = p["co"]
                         co4 = tuple(co[:3]) + (float(co[3]) if len(co) > 3 else 1.0,)
@@ -9852,6 +13973,12 @@ class BlendExporter:
             self._emit_idprops(ap, cv2, info.get("idprops"))
             ap("")
 
+    @staticmethod
+    def _emit_slots(ap, var, names):
+        for name in names or ():
+            ap(f"{var}.materials.append("
+               + (f"bpy.data.materials[{name!r}]" if name else "None") + ")")
+
     # -- Lattice / Meta / PointCloud / Volume / Speaker -----------------------
     def _gen_simple_data(self, L):
         if not self.simple_data:
@@ -9863,55 +13990,43 @@ class BlendExporter:
             counters[cat] = counters.get(cat, 0) + 1
             var = f"data_{cat.lower()}_{counters[cat]-1}"
             info["_var"] = var
+            what = f"{cat.replace('_', ' ').capitalize()} '{name}'"
+            coll = {"LATTICE": "lattices", "META": "metaballs",
+                    "POINTCLOUD": "pointclouds", "VOLUME": "volumes",
+                    "SPEAKER": "speakers", "CURVES": "hair_curves",
+                    "LIGHT_PROBE": "lightprobes"}.get(cat)
+            if coll:
+                kind = f", {info['type']!r}" if "type" in info else ""
+                ap(f"{var} = bpy.data.{coll}.new({name!r}{kind})")
+                if cat == "LATTICE":
+                    ap("{0}.points_u, {0}.points_v, {0}.points_w = {1}".format(
+                        var, ", ".join(map(str, info["size"]))))
+                if cat == "POINTCLOUD" and info["positions"]:
+                    ap(f"_points({var}, {len(info['positions'])})")
+                self._emit_set(ap, var, info["fields"], what)
+                self._emit_block(ap, var, info)
+                self._emit_slots(ap, var, info["materials"])
+                self._emit_idprops(ap, var, info["idprops"])
             if cat == "LATTICE":
-                ap(f"{var} = bpy.data.lattices.new(name={name!r})")
-                if info.get("points_u"):
-                    ap(f"{var}.points_u = {info['points_u']}")
-                    ap(f"{var}.points_v = {info['points_v']}")
-                    ap(f"{var}.points_w = {info['points_w']}")
+                self._emit_items(
+                    ap, f"{var}.points.foreach_set('co_deform', [",
+                    (fnum(c) for p in info["points"] for c in p), "])")
             elif cat == "META":
-                ap(f"{var} = bpy.data.metaballs.new(name={name!r})")
-                elems = info.get("elements", [])
-                for el in elems:
-                    ap(f"_el = {var}.elements.new()")
-                    ap(f"_el.co = {vec_repr(el['co'], 3)}")
-                    if el.get("radius"):
-                        ap(f"_el.radius = {fnum(el['radius'])}")
-                    if el.get("stiffness") is not None:
-                        ap(f"_el.stiffness = {fnum(el['stiffness'])}")
-            elif cat == "POINTCLOUD":
-                pos = info.get("positions")
-                if pos:
-                    pos_repr = py_repr(pos) if isinstance(pos, (list, tuple)) else repr(pos)
-                    ap(f"# Point cloud '{name}': {info.get('totpoint')} points, "
-                       "made from a temporary mesh")
-                    ap(f"{var} = bpy.data.objects.new({name!r} + '_tmp', "
-                       f"bpy.data.meshes.new({name!r} + '_tmpmesh'))")
-                    ap(f"bpy.context.collection.objects.link({var})")
-                    ap(f"{var}.data.from_pydata({pos_repr}, [], [])")
-                    ap(f"{var}.data.update()")
-                    ap("bpy.ops.object.select_all(action='DESELECT')")
-                    ap(f"{var}.select_set(True)")
-                    ap(f"bpy.context.view_layer.objects.active = {var}")
-                    ap("bpy.ops.object.convert(target='POINTCLOUD')")
-                    # convert replaces the object with a point cloud object:
-                    # keep the data-block and remove the temporary object (the
-                    # object section makes the real one).
-                    ap("_pc_obj = bpy.context.view_layer.objects.active")
-                    ap(f"{var} = _pc_obj.data")
-                    ap(f"{var}.name = {name!r}")
-                    ap("bpy.data.objects.remove(_pc_obj)")
-                else:
-                    ap(f"{var} = bpy.data.pointclouds.new(name={name!r})")
-                    ap(f"# Point cloud '{name}': {info.get('totpoint', 0)} points, "
-                       "positions could not be read")
-            elif cat == "VOLUME":
-                ap(f"{var} = bpy.data.volumes.new(name={name!r})")
-                ap(f"# Raw values of the volume: {_dict_comment(info.get('props', {}))}")
-            elif cat == "SPEAKER":
-                ap(f"{var} = bpy.data.speakers.new(name={name!r})")
-                self._emit_set(ap, var, info["fields"], f"Speaker '{name}'")
-            else:
+                for el in info["elements"]:
+                    self._emit_set(ap, f"{var}.elements.new()", el, what)
+            elif cat in ("POINTCLOUD", "CURVES"):
+                if cat == "CURVES":
+                    self._emit_items(ap, f"{var}.add_curves([",
+                                     map(str, info["sizes"]), "])")
+                for dom, an, kind, vals in [(
+                        "POINT", "position", "FLOAT_VECTOR",
+                        [c for p in info["positions"] for c in p])] \
+                        + info["attributes"]:
+                    self._emit_items(
+                        ap, f"_attribute({var}, {an!r}, {kind!r}, {dom!r}, [",
+                        (fnum(v) if isinstance(v, float) else str(int(v))
+                         for v in vals) if any(vals) else (), "])")
+            elif not coll:
                 ap(f"# Data '{name}' of type '{cat}' "
                    f"(raw values: {_dict_comment(info.get('props', {}))})")
                 ap(f"{var} = None  # {cat}: not created")
@@ -9924,7 +14039,11 @@ class BlendExporter:
         ap = L.append
         ap("# --- Armatures (bones: see below) ---")
         for ai, (name, info) in enumerate(self.armatures.items()):
-            ap(f"armdata_{ai} = bpy.data.armatures.new(name={name!r})")
+            var = f"armdata_{ai}"
+            ap(f"{var} = bpy.data.armatures.new(name={name!r})")
+            self._emit_set(ap, var, info["fields"], f"Armature '{name}'")
+            self._emit_block(ap, var, info)
+            self._emit_idprops(ap, var, info["idprops"])
             ap("")
 
     # -- Collections ----------------------------------------------------------
@@ -9937,6 +14056,9 @@ class BlendExporter:
             var = f"col_{ci}"
             self._col_vars[name] = var
             ap(f"{var} = bpy.data.collections.new(name={name!r})")
+            self._emit_set(ap, var, self.collections[name]["fields"],
+                           f"Collection '{name}'")
+            self._emit_idprops(ap, var, self.collections[name]["idprops"])
         # Hierarchy
         child_set = set()
         for cname, cinfo in self.collections.items():
@@ -9980,7 +14102,8 @@ class BlendExporter:
             return f"gp_{list(self.gp_data.keys()).index(name)}"
         catmap = {"Lattice": "LATTICE", "MetaBall": "META",
                   "PointCloud": "POINTCLOUD", "Volume": "VOLUME",
-                  "Speaker": "SPEAKER"}
+                  "Speaker": "SPEAKER", "LightProbe": "LIGHT_PROBE",
+                  "Curves": "CURVES"}
         if cls in catmap:
             inf = self.simple_data.get((catmap[cls], name))
             if inf and inf.get("_var"):
@@ -10049,6 +14172,16 @@ class BlendExporter:
                                 ap(f"    _st.material_index = {int(_st['mat_nr'])}")
                         ap("except Exception: pass")
             ap("")
+
+    @staticmethod
+    def _by_weight(names, weights):
+        """One dict {weight: [points]} per vertex group."""
+        out = [{} for _ in names]
+        for i, groups in enumerate(weights):
+            for nr, weight in groups:
+                if nr < len(out):
+                    out[nr].setdefault(weight, []).append(i)
+        return out
 
     def _gen_objects(self, L):
         ap = L.append
@@ -10132,16 +14265,12 @@ class BlendExporter:
                 if _desired0:
                     ap(f"# Vertex groups of '{info['name']}':")
                 for _gi, _gn in enumerate(_desired0):
-                    _gname = _gn if _gn else "Gruppe" + str(_gi)
+                    _gname = _gn if _gn else "Group" + str(_gi)
                     ap(f"{ov}.vertex_groups.new(name={_gname!r})")
                 _weights = _minfo.get("vgroup_weights") or []
-                for _gi, _gn in enumerate(_desired0):
-                    _gname = _gn if _gn else "Gruppe" + str(_gi)
-                    _by_w = {}
-                    for _vi, _wl in enumerate(_weights):
-                        for _nr, _w in _wl:
-                            if _nr == _gi:
-                                _by_w.setdefault(_w, []).append(_vi)
+                for _gi, _by_w in enumerate(self._by_weight(
+                        _desired0, _weights)):
+                    _gname = _desired0[_gi] or "Group" + str(_gi)
                     for _w, _idxs in _by_w.items():
                         for _s0 in range(0, len(_idxs), 400):
                             ap(f"{ov}.vertex_groups[{_gname!r}].add("
@@ -10173,12 +14302,38 @@ class BlendExporter:
                     if _sk["relative"]:
                         ap(f"_kb.relative_key = {ov}.data.shape_keys"
                            f".key_blocks.get({_sk['relative']!r})")
+            shared = self.curves if info.get("data_class") == "Curve" else {
+                n: i for (c, n), i in self.simple_data.items()
+                if c == "LATTICE" and info.get("data_class") == "Lattice"}
+            extra = shared.get(_dname) or {}
+            for _gn, _members in zip(
+                    extra.get("vertex_groups", ()),
+                    self._by_weight(extra.get("vertex_groups", ()),
+                                    extra.get("vgroup_weights", ()))):
+                if _first_mesh_use:
+                    ap(f"_group = {ov}.vertex_groups.new(name={_gn!r})")
+                    for _w, _idxs in _members.items():
+                        ap(f"_group.add({_idxs!r}, {fnum(_w)}, 'REPLACE')")
+            if extra.get("keys") and _first_mesh_use:
+                keys = extra["keys"]
+                self._emit_items(ap, f"_shape_keys({ov}, [", (
+                    f"({n!r}, {{{', '.join(f'{k!r}: {self._value_code(v)}' for k, v in props)}}}, "
+                    f"{base!r}, [{', '.join(vec_repr(p) for p in points)}])"
+                    for n, props, base, points in keys["keys"]),
+                    "])" if keys["relative"] else
+                    f"], False, {fnum(keys['eval_time'] or 0.0)})")
+                self._animated.append((f"{ov}.data.shape_keys", keys["anim"]))
             # Material slots of the object (if different from the mesh)
             for _si, _mn in info.get("material_links", []):
                 ap(f"if len({ov}.material_slots) > {_si}:")
                 ap(f"    {ov}.material_slots[{_si}].link = 'OBJECT'")
                 ap(f"    {ov}.material_slots[{_si}].material = "
                    + (f"bpy.data.materials.get({_mn!r})" if _mn else "None"))
+            if info["active_material"] > 1:
+                ap(f"{ov}.active_material_index = {info['active_material'] - 1}")
+            if info["field"] is not None:
+                self._emit_fields_call(ap, f"_field({ov}, ", info["field"],
+                                       f"Force field of '{info['name']}'")
             self._emit_idprops(ap, ov, info.get("idprops"))
             ap("")
         # Parenting last (all parents exist now)
@@ -10195,8 +14350,9 @@ class BlendExporter:
                        + ("'VERTEX'" if ptype == 5 else "'VERTEX_3'"))
                     ap(f"{ov}.parent_vertices = {info['parent_vertices']!r}")
                 elif ptype == 7:
-                    ap(f"{ov}.parent_type = 'BONE'")
+                    # the bone first, or Blender reports an unknown bone
                     ap(f"{ov}.parent_bone = {info['parent_bone']!r}")
+                    ap(f"{ov}.parent_type = 'BONE'")
                 pinv = info.get("parentinv") or ()
                 if len(pinv) == 16 and not all(
                         abs(pinv[i * 4 + j] - (1.0 if i == j else 0.0)) < 1e-9
@@ -10237,6 +14393,24 @@ class BlendExporter:
                     if bone.get("flag", 0) & 16:
                         ap("_eb.use_connect = True")
             ap("bpy.ops.object.mode_set(mode='OBJECT')")
+            for bone in arm["bones"]:
+                var = f"_arm.bones[{bone['name']!r}]"
+                handles = [f for f in bone["fields"]
+                           if f[0].startswith("bbone_custom_handle_")]
+                self._emit_set(ap, var, [
+                    f for f in bone["fields"] if f not in handles],
+                    f"Bone '{bone['name']}'")
+                for prop, target in handles:
+                    self._late.append(f"_set({ov}.data.bones[{bone['name']!r}], "
+                                      f"{{{prop!r}: {ov}.data.bones[{target!r}]}})")
+                self._emit_idprops(ap, var, bone["idprops"])
+            if arm["collections"]:
+                self._emit_items(ap, "_bcolls = _bone_collections(_arm, [", (
+                    f"({name!r}, {parent}, {visible}, {solo}, {bones!r})"
+                    for name, parent, visible, solo, bones, _p
+                    in arm["collections"]), "])")
+                for i, item in enumerate(arm["collections"]):
+                    self._emit_idprops(ap, f"_bcolls[{i}]", item[5])
             _pose = info.get("pose") or {}
             for _bn, _pd in _pose.items():
                 _loc = _pd.get("loc") or (0, 0, 0)
@@ -10250,7 +14424,7 @@ class BlendExporter:
                           and all(abs(_v) < 1e-6 for _v in _quat[1:])
                           and all(abs(_v - 1.0) < 1e-9 for _v in _size))
                 _pbv = f"{ov}.pose.bones[{_bn!r}]"
-                if not _ident:
+                if not _ident or _rmode:
                     ap(f"{_pbv}.location = {vec_repr(_loc, 3)}")
                     if _rmode == 0:
                         ap(f"{_pbv}.rotation_mode = 'QUATERNION'")
@@ -10265,14 +14439,13 @@ class BlendExporter:
                         ap(f"{_pbv}.rotation_mode = {_emn!r}")
                         ap(f"{_pbv}.rotation_euler = {vec_repr(_eul, 3)}")
                     ap(f"{_pbv}.scale = {vec_repr(_size, 3)}")
-                for _pk, _pv in (_pd.get("props") or {}).items():
-                    if _pv is not None:
-                        ap(f"try: {_pbv}[{_pk!r}] = {py_repr(_pv)}")
-                        ap("except Exception: pass")
-                _csh = _pd.get("custom_shape")
-                if _csh and _csh in self._obj_vars:
-                    ap(f"try: {_pbv}.custom_shape = {self._obj_vars[_csh]}")
-                    ap("except Exception: pass")
+                self._emit_set(ap, _pbv, _pd["fields"], f"Bone '{_bn}'")
+                if _pd["hide"]:
+                    ap(f"_hide_bone({_pbv})")
+                if _pd["custom_transform"]:
+                    ap(f"{_pbv}.custom_shape_transform = "
+                       f"{ov}.pose.bones[{_pd['custom_transform']!r}]")
+                self._emit_idprops(ap, _pbv, _pd.get("props"))
                 for _con in _pd.get("constraints") or []:
                     self._emit_constraint(ap, _pbv, f"{ov}_bcon", _con)
             ap(f"_end({ov}, _state)")
@@ -10353,6 +14526,31 @@ class BlendExporter:
                         ap(f"    if hasattr(_rb, {_ra!r}): _rb.{_ra} = {fnum(_sv)}")
         ap("")
 
+    def _emit_curve_map(self, ap, owner, curves, props, attr=None):
+        code = ", ".join("[" + ", ".join(
+            f"({fnum(x)}, {fnum(y)}, {h!r})" for x, y, h in c) + "]"
+            for c in curves if c)
+        if not code:
+            return
+        tail = f", attr={attr!r}" if attr else ""
+        if props:
+            tail = ", {" + ", ".join(
+                f"{k!r}: {self._value_code(v)}" for k, v in props.items()
+            ) + "}" + tail
+        ap(f"_curves({owner}, [{code}]{tail})")
+
+    def _emit_curve_maps(self, ap, owner, maps):
+        for attr, curves, props in maps or ():
+            *path, last = attr.split(".")
+            self._emit_curve_map(ap, ".".join([owner, *path]), curves, props,
+                                 last)
+
+    def _emit_profile(self, ap, owner, points):
+        if len(points or ()) > 1:
+            ap(f"_profile({owner}, [" + ", ".join(
+                f"({fnum(x)}, {fnum(y)}, {a!r}, {b!r})"
+                for x, y, a, b in points) + "])")
+
     def _emit_constraint(self, ap, owner, var, con):
         what = f"Constraint '{con['name']}'"
         if not con.get("bpy_type"):
@@ -10362,14 +14560,19 @@ class BlendExporter:
         self._emit_set(ap, var, [("name", con["name"])] + con["fields"], what)
         if con["bpy_type"] == "CHILD_OF" and con.get("inverse_matrix"):
             self._emit_matrix(ap, f"{var}.inverse_matrix", con["inverse_matrix"])
-        if con["bpy_type"] == "ARMATURE":
-            self.warn(f"{what}: the bone targets are not exported.")
+        for i, fields in enumerate(con.get("targets") or ()):
+            ap(f"{var}_{i} = {var}.targets.new()")
+            self._emit_set(ap, f"{var}_{i}", fields, f"{what}, bone {i + 1}")
 
     @staticmethod
     def _emit_matrix(ap, target, flat):
         """`flat` is column-major, as stored in the file."""
+        ap(f"{target} = {BlendExporter._matrix_code(flat)}")
+
+    @staticmethod
+    def _matrix_code(flat):
         rows = ", ".join(vec_repr(flat[i::4]) for i in range(4))
-        ap(f"{target} = Matrix(({rows}))")
+        return f"Matrix(({rows}))"
 
     def _emit_gn_inputs(self, ap, mv, mod):
         """Geometry Nodes modifier inputs, by position in the interface."""
@@ -10378,6 +14581,8 @@ class BlendExporter:
             return
         ids = [s["identifier"] for s in tree.get("interface", [])
                if s.get("flag", 1) & 1]
+        menus = {s["identifier"] for s in tree.get("interface", [])
+                 if s.get("menu") is not None}
         now, later = [], []
         for key, v in (mod.get("inputs") or {}).items():
             for i, ident in enumerate(ids):
@@ -10391,6 +14596,9 @@ class BlendExporter:
                     elif suffix == "_use_attribute":
                         now.append(((i, suffix), repr(bool(v))))
                     elif v is not None:
+                        if ident in menus:  # entries are numbered anew
+                            entry = self._menu_of_group(tree, ident, v)
+                            v = entry[1] if entry else v
                         now.append(((i, suffix), prop_repr(v)))
         for items, out in ((now, ap), (later, self._late.append)):
             if items:
@@ -10424,97 +14632,40 @@ class BlendExporter:
                         fields.append(("node_group", DataRef("NodeTree", group)))
                 self._emit_set(ap, mv, fields, what)
                 self._emit_gn_inputs(ap, mv, mod)
-                # Physics settings from the settings structs
-                _set = mod.get("settings") or {}
-                if _set and mod["class"] == "ClothModifierData":
-                    _cmap = (
-                        ("mass", "mass"), ("tension", "tension_stiffness"),
-                        ("compression", "compression_stiffness"),
-                        ("shear", "shear_stiffness"), ("bending", "bending_stiffness"),
-                        ("tension_damp", "tension_damping"),
-                        ("compression_damp", "compression_damping"),
-                        ("shear_damp", "shear_damping"),
-                        ("bending_damping", "bending_damping"),
-                        ("Cvi", "air_damping"), ("goalspring", "pin_stiffness"),
-                        ("stepsPerFrame", "quality"), ("fluid_density", "fluid_density"),
-                        ("collider_friction", "collider_friction"),
-                        ("density_target", "density_target"),
-                        ("density_strength", "density_strength"),
-                        ("shrink_min", "shrink_min"), ("shrink_max", "shrink_max"),
-                        ("target_volume", "target_volume"),
-                        ("pressure_factor", "pressure_factor"),
-                        ("uniform_pressure_force", "uniform_pressure_force"),
-                        ("timescale", "time_scale"), ("voxel_cell_size", "voxel_cell_size"),
-                        ("max_tension", "tension_stiffness_max"),
-                        ("max_compression", "compression_stiffness_max"),
-                        ("max_shear", "shear_stiffness_max"),
-                    )
-                    ap("try:")
-                    for _df, _ra in _cmap:
-                        _sv = _set.get(_df)
-                        if isinstance(_sv, (int, float)) and not isinstance(_sv, bool):
-                            ap(f"    if hasattr({mv}.settings, {_ra!r}): {mv}.settings.{_ra} = {fnum(_sv)}")
-                    if _set.get("solver_type") in (0, 1):
-                        _st = "RATE" if _set["solver_type"] == 0 else "GIELSEL"
-                        ap(f"    if hasattr({mv}.settings, 'solver_type'): {mv}.settings.solver_type = {_st!r}")
-                    for _df, _ra in (("vgroup_mass", "vertex_group_mass"),
-                                     ("vgroup_bend", "vertex_group_bending"),
-                                     ("vgroup_struct", "vertex_group_structural_stiffness"),
-                                     ("vgroup_shear", "vertex_group_shear_stiffness"),
-                                     ("vgroup_shrink", "vertex_group_shrink"),
-                                     ("vgroup_pressure", "vertex_group_pressure"),
-                                     ("vgroup_intern", "vertex_group_intern")):
-                        _gi = _set.get(_df)
-                        if isinstance(_gi, int) and _gi > 0:
-                            ap(f"    if hasattr({mv}.settings, {_ra!r}) and len({ov}.vertex_groups) >= {_gi}: {mv}.settings.{_ra} = {ov}.vertex_groups[{_gi - 1}].name")
-                    ap("except Exception: pass")
-                elif _set and mod["class"] in ("SoftBodyModifierData", "SoftbodyModifierData"):
-                    _smap = (
-                        ("nodemass", "mass"), ("physics_speed", "speed"),
-                        ("colball", "ball_size"), ("mediafrict", "friction"),
-                        ("grav", "gravity"), ("balldamp", "ball_damp"),
-                        ("ballstiff", "ball_stiff"), ("fuzzyness", "fuzzy"),
-                        ("shearstiff", "bend"), ("inspring", "shear"),
-                        ("secondspring", "pull"), ("rklimit", "error_threshold"),
-                    )
-                    ap("try:")
-                    for _df, _ra in _smap:
-                        _sv = _set.get(_df)
-                        if isinstance(_sv, (int, float)) and not isinstance(_sv, bool):
-                            ap(f"    if hasattr({mv}.settings, {_ra!r}): {mv}.settings.{_ra} = {fnum(_sv)}")
-                    _ct = SOFT_COLLISION_MAP.get(_set.get("sbc_mode"))
-                    if _ct:
-                        ap(f"    if hasattr({mv}.settings, 'collision_type'): {mv}.settings.collision_type = {_ct!r}")
-                    for _df, _ra in (("namedVG_Mass", "vertex_group_mass"),
-                                     ("namedVG_Spring_K", "vertex_group_spring"),
-                                     ("namedVG_Softgoal", "vertex_group_goal")):
-                        _sv = _set.get(_df)
-                        if isinstance(_sv, str) and _sv:
-                            ap(f"    if hasattr({mv}.settings, {_ra!r}): {mv}.settings.{_ra} = {_sv!r}")
-                    ap("except Exception: pass")
-                elif _set and mod["class"] == "ParticleSystemModifierData":
-                    ap("try:")
-                    ap(f"    _psys = {mv}.particle_system")
-                    _pn = _set.get("_psys_name")
-                    if _pn:
-                        ap(f"    _psys.name = {_pn!r}")
-                    ap("    _pss = _psys.settings")
-                    _pmap = (
-                        ("totpart", "count"), ("lifetime", "lifetime"),
-                        ("sta", "frame_start"), ("end", "frame_end"),
-                        ("size", "particle_size"), ("normfac", "normal_factor"),
-                        ("mass", "mass"), ("dragfac", "drag_factor"),
-                        ("dampfac", "damping"), ("randlife", "lifetime_random"),
-                        ("brownfac", "brownian_factor"),
-                    )
-                    for _df, _ra in _pmap:
-                        _sv = _set.get(_df)
-                        if isinstance(_sv, (int, float)) and not isinstance(_sv, bool):
-                            ap(f"    if hasattr(_pss, {_ra!r}): _pss.{_ra} = {fnum(_sv)}")
-                    _rt = PARTICLE_RENDER_MAP.get(_set.get("ren_as"))
-                    if _rt:
-                        ap(f"    if hasattr(_pss, 'render_type'): _pss.render_type = {_rt!r}")
-                    ap("except Exception: pass")
+                extra = mod["extra"]
+                if "collision" in extra:
+                    self._emit_set(ap, f"{ov}.collision", extra["collision"], what)
+                if "particles" in extra:
+                    system = extra["particles"]
+                    settings = "None"
+                    if system["settings"] in self.particles:
+                        settings = "part_%d" % list(self.particles).index(
+                            system["settings"])
+                    ap(f"_particles({mv}, {system['name']!r}, {settings})")
+                    self._emit_set(ap, f"{mv}.particle_system",
+                                   system["fields"], what)
+                self._emit_curve_maps(ap, mv, extra.get("curves"))
+                self._emit_profile(ap, f"{mv}.custom_profile",
+                                   extra.get("profile"))
+                for i, target in enumerate(extra.get("projectors") or ()):
+                    if target:
+                        self._emit_set(ap, f"{mv}.projectors[{i}]", [
+                            ("object", DataRef("Object", target))], what)
+                if extra.get("vertices"):
+                    ap(f"{mv}.vertex_indices_set({extra['vertices']})")
+                if extra.get("rest_key"):
+                    self._late.append(
+                        f"{ov}.modifiers[{mod['name']!r}].settings.rest_shape_key"
+                        f" = {ov}.data.shape_keys.key_blocks[{extra['rest_key']}]")
+                if len(extra.get("inverse") or ()) == 16:
+                    # changing the target resets it
+                    self._late.append(
+                        f"{ov}.modifiers[{mod['name']!r}].matrix_inverse = "
+                        + self._matrix_code(extra["inverse"]))
+                if extra.get("bound"):
+                    self._bindings.append(
+                        f"_bind({ov}, {mod['name']!r}, "
+                        f"{BINDINGS[mod['bpy_type']][1]!r})")
                 if ("MOD/" + mod["bpy_type"]) not in FIELD_MAPS and \
                         mod["class"] != "NodesModifierData":
                     # settings not known: raw values as a hint
@@ -10545,35 +14696,71 @@ class BlendExporter:
             av, users = f"action_{len(self._actions_done)}", {}
             self._actions_done[name] = av, users
             ap(f"{av} = bpy.data.actions.new(name={name!r})")
+            self._emit_set(ap, av, action["fields"], f"Action '{name}'")
             ap(f"_use_action({owner}, {av})")
         users[slot] = owner
+        self._emit_keys(ap, owner, av, curves)
+
+    def _emit_keys(self, ap, owner, av, curves):
         for fc in curves:
-            if not fc["keys"]:
+            if not fc["keys"] and not fc["modifiers"]:
                 continue
             path, idx = fc["rna_path"], fc["array_index"]
-            if fc.get("other_modifiers"):
-                self.warn(f"Action '{name}', {path}[{idx}]: only Cycles "
-                          "modifiers of F-Curves are exported.")
             ap(f"_keys({owner}, {av}, {path!r}, {idx}, [")
             for k in fc["keys"]:
-                left, right = k.get("hl"), k.get("hr")
-                ap(f"    ({fnum(k['frame'])}, {fnum(k['value'])}, "
-                   f"{INTERP_MAP.get(k.get('ipo'), 'BEZIER')!r}, "
-                   f"{EASING_MAP.get(k.get('easing'), 'AUTO')!r}, "
-                   f"{vec_repr(left, 2) if left else None}, "
-                   f"{vec_repr(right, 2) if right else None}, "
-                   f"{HANDLE_MAP.get(k.get('h1'), 'FREE')!r}, "
-                   f"{HANDLE_MAP.get(k.get('h2'), 'FREE')!r}),")
+                ap(f"    {self._key_code(k)},")
             tail = ", True" if fc.get("linear_extend") else ""
-            if fc.get("cycles"):
-                tail += f", cycles={fc['cycles']!r}"
+            if fc["modifiers"]:
+                tail += f", modifiers={self._fmodifier_code(fc['modifiers'])}"
+            if fc["mute"]:
+                tail += ", mute=True"
+            if fc["group"]:
+                tail += f", group={fc['group']!r}"
             ap("]" + tail + ")")
 
+    def _fmodifier_code(self, modifiers):
+        return "[" + ", ".join(
+            f"({kind!r}, {{"
+            + ", ".join(f"{k!r}: {self._value_code(v)}" for k, v in fields)
+            + f"}}, {self._value_code(tuple(extra)) if extra else None})"
+            for kind, fields, extra in modifiers) + "]"
+
+    def _emit_nla(self, ap, owner, tracks):
+        for strip in [s for t in tracks for s in t["strips"]]:
+            action = self.actions.get(strip["action"])
+            if action:
+                self._emit_action(ap, owner, strip["action"], action,
+                                  strip["slot"])
+            if strip["modifiers"]:
+                self.warn(f"NLA strip '{strip['name']}': its modifiers are "
+                          "not exported.")
+        ap(f"_nla({owner}, [")
+        for track in tracks:
+            ap(f"    ({track['name']!r}, {dict(track['fields'])!r}, [")
+            for s in track["strips"]:
+                if s["action"] in self._actions_done:
+                    start, end = s["start"], dict(s["fields"])["frame_end_ui"]
+                    fields = [f for f in s["fields"] if f[0] != "frame_end_ui"]
+                    fields += [("frame_start_raw", start), ("frame_end_raw", end)]
+                    ap(f"        ({s['name']!r}, {self._actions_done[s['action']][0]}, "
+                       f"{fnum(start)}, {{" + ", ".join(
+                           f"{k!r}: {self._value_code(v)}" for k, v in fields) + "}),")
+            ap("    ]),")
+        ap("])")
+
+    def _emit_anim(self, ap, owner, anim):
+        """NLA tracks, active action and drivers of one owner."""
+        if not anim:
+            return
+        if anim.get("nla"):
+            self._emit_nla(ap, owner, anim["nla"])
+        action = self.actions.get(anim["action"]) if anim["action"] else None
+        if action and action.get("fcurves"):
+            self._emit_action(ap, owner, anim["action"], action, anim["slot"])
+        for drv in anim["drivers"]:
+            self._emit_driver(ap, owner, drv)
+
     def _emit_driver(self, ap, owner, drv, path=None):
-        id_types = {"OB": "OBJECT", "MA": "MATERIAL", "SC": "SCENE",
-                    "ME": "MESH", "AR": "ARMATURE", "LA": "LIGHT",
-                    "CA": "CAMERA", "WO": "WORLD", "CU": "CURVE",
-                    "KE": "KEY", "NT": "NODETREE"}
         path = drv["rna_path"] if path is None else path
         variables = []
         for var in drv.get("variables", []):
@@ -10581,8 +14768,7 @@ class BlendExporter:
             targets = []
             for t in var.get("targets", []):
                 props = []
-                code = int_val(t.get("idtype_int"))
-                id_type = id_types.get(chr(code & 255) + chr(code >> 8 & 255))
+                id_type = _id_type(t.get("idtype_int"), None)
                 if kind == "SINGLE_PROP" and id_type and id_type != "OBJECT":
                     props.append(("id_type", repr(id_type)))
                 ref = t.get("id")
@@ -10617,7 +14803,31 @@ class BlendExporter:
         ap(f"_driver({owner}, {path!r}, {drv['array_index']}, "
            f"{DRIVER_TYPE_MAP.get(drv['type_int'], 'SCRIPTED')!r}, "
            f"{drv.get('expression') or ''!r}, {bool(drv.get('flag', 0) & 16)}, "
-           f"[{', '.join(variables)}])")
+           f"[{', '.join(variables)}]{self._driver_curve(drv['curve'])})")
+
+    def _driver_curve(self, curve):
+        """Keys and modifiers of the curve that maps the value of a driver, if
+        they change it: Blender creates two keys, before 5.0 a Generator."""
+        keys, mods = curve["keys"], curve["modifiers"]
+        if not mods and curve["linear_extend"] and [
+                (k["frame"], k["value"]) for k in keys] == [(0, 0), (1, 1)]:
+            return ""
+        if not keys and (not mods or mods == [("GENERATOR", [], (0.0, 1.0))]):
+            return ""
+        code = ", ".join(self._key_code(k) for k in keys)
+        return (f", ([{code}], {curve['linear_extend']}, "
+                f"{self._fmodifier_code(curve['modifiers'])})")
+
+    @staticmethod
+    def _key_code(k):
+        left, right = k.get("hl"), k.get("hr")
+        return (f"({fnum(k['frame'])}, {fnum(k['value'])}, "
+                f"{INTERP_MAP.get(k.get('ipo'), 'BEZIER')!r}, "
+                f"{EASING_MAP.get(k.get('easing'), 'AUTO')!r}, "
+                f"{vec_repr(left, 2) if left else None}, "
+                f"{vec_repr(right, 2) if right else None}, "
+                f"{HANDLE_MAP.get(k.get('h1'), 'FREE')!r}, "
+                f"{HANDLE_MAP.get(k.get('h2'), 'FREE')!r})")
 
     def _gen_animation(self, L):
         if not self.options.get("include_animation", True):
@@ -10629,34 +14839,21 @@ class BlendExporter:
             ov = self._obj_vars.get(info["name"])
             if not ov:
                 continue
-            act_name = info.get("action_name")
-            act = self.actions.get(act_name) if act_name else None
-            if act and act.get("fcurves"):
-                ap(f"# Animation of '{info['name']}': Action '{act_name}'")
-                self._emit_action(ap, ov, act_name, act, info.get("action_slot"))
+            anim = {"action": info.get("action_name"),
+                    "slot": info.get("action_slot"),
+                    "drivers": info.get("drivers", ()), "nla": info.get("nla")}
+            if anim["action"] or anim["drivers"] or anim["nla"]:
+                ap(f"# Animation of '{info['name']}'")
+                self._emit_anim(ap, ov, anim)
                 ap("")
-            # Drivers of the object
-            for drv in info.get("drivers", []):
-                path = drv["rna_path"]
-                idx = drv["array_index"]
-                ap(f"# Driver of '{info['name']}': {path}[{idx}]")
-                self._emit_driver(ap, ov, drv)
-                ap("")
-        used = {i.get("action_name") for i in self.objects_info}
         for var, anim in self._animated:
-            if not anim:
-                continue
-            used.add(anim["action"])
-            act = self.actions.get(anim["action"])
-            if act and act.get("fcurves"):
-                self._emit_action(ap, var, anim["action"], act, anim["slot"])
-            for drv in anim["drivers"]:
-                self._emit_driver(ap, var, drv)
+            self._emit_anim(ap, var, anim)
         # Shape key animation and drivers (stored at the key data-block)
         for _mname, _minfo in self.meshes.items():
             _kact_name = _minfo.get("key_action")
-            _kdrvs = _minfo.get("key_drivers") or []
-            if not _kact_name and not _kdrvs:
+            anim = {"action": _kact_name, "slot": _minfo.get("key_slot"),
+                    "drivers": _minfo["key_drivers"], "nla": _minfo["key_nla"]}
+            if not _kact_name and not anim["drivers"] and not anim["nla"]:
                 continue
             if not _minfo.get("shape_keys"):
                 continue
@@ -10669,26 +14866,38 @@ class BlendExporter:
             if not _ov:
                 continue
 
-            _act = self.actions.get(_kact_name) if _kact_name else None
-            if _act and _act.get("fcurves"):
-                ap(f"# Shape key animation of '{_mname}': Action '{_kact_name}'")
-                self._emit_action(ap, f"{_ov}.data.shape_keys", _kact_name,
-                                  _act, _minfo.get("key_slot"))
-                ap("")
-            for _drv in _kdrvs:
-                ap(f"# Shape key driver of '{_mname}': {_drv['rna_path']}")
-                self._emit_driver(ap, f"{_ov}.data.shape_keys", _drv)
-                ap("")
-        # Actions without an object, as a comment
-        assigned = used | {m.get("key_action") for m in self.meshes.values()}
+            ap(f"# Shape key animation of '{_mname}'")
+            self._emit_anim(ap, f"{_ov}.data.shape_keys", anim)
+            ap("")
+        # Actions and slots that nothing uses right now (a library of poses
+        # and movements, or the action of an Action constraint)
+        later = set()  # written with the compositor
+        for tree in self._compositor_trees():
+            anim = tree.get("anim") or {}
+            later.add(anim.get("action"))
+            later |= {s["action"] for t in anim.get("nla") or ()
+                      for s in t["strips"]}
         for aname, act in self.actions.items():
-            if aname not in assigned and act.get("fcurves"):
-                ap(f"# Action '{aname}' (not used by an object):")
-                for fc in act["fcurves"]:
-                    ap(f"#   {fc['rna_path']}[{fc['array_index']}]: " +
-                       ", ".join(f"F{fnum(k['frame'])}={fnum(k['value'])}"
-                                 for k in fc["keys"][:20]) +
-                       (" ..." if len(fc["keys"]) > 20 else ""))
+            if aname in later:
+                continue
+            av, users = self._actions_done.get(aname, (None, {}))
+            unused = {}
+            for fc in act["fcurves"]:
+                slot = fc.get("slot")
+                if (av is None or slot is not None) and slot not in users:
+                    unused.setdefault(slot, []).append(fc)
+            if av is None:
+                av = f"action_{len(self._actions_done)}"
+                self._actions_done[aname] = av, {}
+                ap(f"# Action '{aname}', not in use")
+                ap(f"{av} = bpy.data.actions.new(name={aname!r})")
+                self._emit_set(ap, av, act["fields"], f"Action '{aname}'")
+            for slot, curves in unused.items():
+                owner = act["slots"].get(slot) or (
+                    _id_type(act["idroot"]), "Legacy Slot")
+                self._emit_keys(ap, repr(owner), av, curves)
+            if unused:
+                ap("")
 
     # -- Texts ----------------------------------------------------------------
     def _gen_texts(self, L):
@@ -10736,6 +14945,7 @@ class BlendExporter:
             ap(f"{wv} = bpy.data.worlds.new(name={name!r})")
             self._emit_set(ap, wv, info["fields"], f"World '{name}'")
             self._emit_block(ap, wv, info)
+            self._emit_idprops(ap, wv, info["idprops"])
             if info["nodetree"].get("nodes"):
                 self._gen_node_tree(L, info["nodetree"], f"nt_w{wi}", f"w{wi}", wv)
         ap("")
@@ -10759,928 +14969,50 @@ class BlendExporter:
             if sc.get("camera"):
                 fields.append(("camera", DataRef("Object", sc["camera"])))
             self._animated.append((f"scene_{si}", sc.get("anim")))
+            self._emit_curve_maps(ap, f"scene_{si}", sc.get("curves"))
             self._emit_set(ap, f"scene_{si}", fields + sc["fields"],
                            f"Scene '{sc['name']}'")
+            self._emit_idprops(ap, f"scene_{si}", sc.get("idprops"))
+            for mark, frame, camera in sc.get("markers", ()):
+                ap(f"_mark = scene_{si}.timeline_markers.new({mark!r}, frame={frame})")
+                if camera in self._obj_vars:
+                    ap(f"_mark.camera = {self._obj_vars[camera]}")
             if sc.get("world") in world_vars:
                 ap(f"scene_{si}.world = {world_vars[sc['world']]}")
             ap("")
 
-    # -- Wireframe preview (SVG) ----------------------------------------------
-
-    def preview_svg(self, max_polys=900, mesh_name=None):
-        """Shaded isometric preview of the largest mesh as SVG.
-        Returns (svg|None, mesh name, vertices, polygons)."""
-        if mesh_name is not None:
-            mesh = self.meshes.get(mesh_name)
-            if not mesh or not mesh.get("verts") or not mesh.get("polys"):
-                return None, mesh_name, 0, 0
-        else:
-            cands = [m for m in self.meshes.values()
-                     if m.get("verts") and m.get("polys")]
-            if not cands:
-                return None, None, 0, 0
-            mesh = max(cands, key=lambda m: len(m["verts"]))
-        verts = mesh["verts"]
-        polys = []
-        for poly in mesh["polys"]:
-            idx = [i for i in poly if 0 <= i < len(verts)]
-            if len(idx) >= 3 and len(set(idx)) == len(idx):
-                polys.append(idx)
-        if not polys:
-            return None, mesh["name"], len(verts), 0
-        if len(verts) > max_polys:
-            verts, polys, _ = self._preview_downsample(
-                verts, polys, None, max_polys, max_faces=max_polys * 2)
-
-        def proj(v):
-            x, y, z = float(v[0]), float(v[1]), float(v[2])
-            return ((x - y) * 0.8660254, (x + y) * 0.5 - z)
-
-        pts = [proj(v) for v in verts]
-        minx = min(q[0] for q in pts)
-        maxx = max(q[0] for q in pts)
-        miny = min(q[1] for q in pts)
-        maxy = max(q[1] for q in pts)
-        W, H, PAD = 560, 380, 14
-        spanx = (maxx - minx) or 1.0
-        spany = (maxy - miny) or 1.0
-        scale = min((W - 2 * PAD) / spanx, (H - 2 * PAD) / spany)
-        ox = PAD + ((W - 2 * PAD) - spanx * scale) / 2 - minx * scale
-        oy = PAD + ((H - 2 * PAD) - spany * scale) / 2 - miny * scale
-
-        def sp(i):
-            q = pts[i]
-            return f"{q[0] * scale + ox:.1f},{q[1] * scale + oy:.1f}"
-
-        import math as _m
-        _L = (-0.45, -0.75, 0.7)
-        _ll = _m.sqrt(sum(c * c for c in _L))
-        L = tuple(c / _ll for c in _L)
-
-        def face_normal(idx):
-            nx = ny = nz = 0.0
-            for a in range(len(idx)):
-                p = verts[idx[a]]
-                q = verts[idx[(a + 1) % len(idx)]]
-                px, py, pz = float(p[0]), float(p[1]), float(p[2])
-                qx, qy, qz = float(q[0]), float(q[1]), float(q[2])
-                nx += (py - qy) * (pz + qz)
-                ny += (pz - qz) * (px + qx)
-                nz += (px - qx) * (py + qy)
-            ln = _m.sqrt(nx * nx + ny * ny + nz * nz)
-            if ln < 1e-12:
-                return (0.0, 0.0, 1.0)
-            return (nx / ln, ny / ln, nz / ln)
-
-        def depth(idx):
-            return sum(float(verts[i][0]) + float(verts[i][1])
-                       + float(verts[i][2]) for i in idx) / len(idx)
-
-        faces = []
-        for idx in polys:
-            n = face_normal(idx)
-            inten = abs(n[0] * L[0] + n[1] * L[1] + n[2] * L[2])
-            g = int(74 + 158 * inten)
-            col = f"rgb({g - 6},{g + 2},{g + 14})"
-            d = "M" + "L".join(sp(i) for i in idx) + "Z"
-            faces.append((depth(idx), d, col))
-        # Painter's algorithm: camera in direction (+x,+y,+z), distant faces
-        # have the smaller sum -> draw in ascending order
-        faces.sort(key=lambda t: t[0])
-        paths = "".join(
-            f'<path d="{d}" fill="{c}" stroke="rgba(0,0,0,0.28)" '
-            f'stroke-width="0.7"/>' for _, d, c in faces)
-        svg = (
-            f'<svg viewBox="0 0 {W} {H}" width="100%" role="img" '
-            f'aria-label="Modell-Vorschau (schattiert)" '
-            f'xmlns="http://www.w3.org/2000/svg">{paths}</svg>'
-        )
-        return svg, mesh["name"], len(verts), len(mesh["polys"])
-
-
-    def _preview_mirror(self, verts, polys, pmats, modifiers):
-        """Local Mirror modifier for the preview (axes from flag).
-
-        Mirrors the geometry at the local origin planes; bisect, clip and
-        merge are ignored (approximation). Nothing is mirrored with a mirror
-        object."""
-        try:
-            axes = None
-            for mod in modifiers or []:
-                if not isinstance(mod, dict) or mod.get("class") != "MirrorModifierData":
-                    continue
-                if (mod.get("refs") or {}).get("mirror_object"):
-                    continue
-                _pr = mod.get("props") or {}
-                if int_val(_pr.get("show_viewport"), 1) == 0:
-                    continue
-                _flag = int_val(_pr.get("flag"))
-                axes = [k for k, _bit in enumerate((8, 16, 32)) if _flag & _bit] or [0]
-                break
-            if not axes:
-                return verts, polys, pmats
-            verts = [tuple(v) for v in verts]
-            polys = [list(p) for p in polys]
-            pmats = list(pmats) if pmats is not None else None
-            for _a in axes:
-                _off = len(verts)
-                for _v in verts[:_off]:
-                    _nv = list(_v)
-                    _nv[_a] = -float(_nv[_a])
-                    verts.append(tuple(_nv))
-                polys.extend([[i + _off for i in reversed(_p)] for _p in polys])
-                if pmats is not None:
-                    pmats.extend(list(pmats))
-            return verts, polys, pmats
-        except Exception:
-            return verts, polys, pmats
-    def _preview_apply_modifiers(self, verts, polys, pmats, modifiers):
-        """Apply the modifiers that matter for the preview in stack order
-        (Mirror, Array, Subdivision; approximations for the preview only, the
-        generated code contains the real modifiers)."""
-        try:
-            for mod in modifiers or []:
-                if not isinstance(mod, dict):
-                    continue
-                _pr = mod.get("props") or {}
-                if int_val(_pr.get("show_viewport"), 1) == 0:
-                    continue
-                _cls = mod.get("class")
-                if _cls == "MirrorModifierData":
-                    verts, polys, pmats = self._preview_mirror(
-                        verts, polys, pmats, [mod])
-                elif _cls == "ArrayModifierData":
-                    verts, polys, pmats = self._preview_array(
-                        verts, polys, pmats, mod)
-                elif _cls == "SubsurfModifierData":
-                    _lv = int_val(_pr.get("levels"), int_val(_pr.get("viewport_levels"), 1))
-                    verts, polys, pmats = self._preview_subdivide(
-                        verts, polys, pmats, _lv)
-            return verts, polys, pmats
-        except Exception:
-            return verts, polys, pmats
-
-    def _preview_array(self, verts, polys, pmats, mod):
-        try:
-            if (mod.get("refs") or {}).get("object"):
-                return verts, polys, pmats  # fit to object: not in the preview
-            _pr = mod.get("props") or {}
-            if int_val(_pr.get("fit_type"), int_val(_pr.get("fitType"), 0)):
-                return verts, polys, pmats
-            _cnt = int_val(_pr.get("count"), 1)
-            if _cnt <= 1 or not verts or not polys:
-                return verts, polys, pmats
-            _cnt = min(_cnt, 32)
-            _const = _pr.get("constant_offset") or _pr.get("offset_constant")
-            _rel = _pr.get("offset")
-            _step = None
-            if _const and len(_const) >= 3 and any(float(x) for x in _const[:3]):
-                _step = [float(x) for x in _const[:3]]
-            elif _rel and len(_rel) >= 3 and any(float(x) for x in _rel[:3]):
-                _mn = [min(float(v[k]) for v in verts) for k in range(3)]
-                _mx = [max(float(v[k]) for v in verts) for k in range(3)]
-                _step = [float(_rel[k]) * (_mx[k] - _mn[k]) for k in range(3)]
-            if not _step:
-                return verts, polys, pmats
-            _scale = _pr.get("scale") or (1, 1, 1)
-            _sc = [float(_scale[k]) if k < len(_scale) else 1.0 for k in range(3)]
-            if len(verts) * _cnt > 600000:
-                _cnt = max(1, 600000 // max(1, len(verts)))
-            if _cnt <= 1:
-                return verts, polys, pmats
-            _out_v = [tuple(v) for v in verts]
-            _out_p = [list(p) for p in polys]
-            _out_m = list(pmats) if pmats is not None else None
-            _s = [1.0, 1.0, 1.0]
-            for _k in range(1, _cnt):
-                _s = [_s[i] * _sc[i] for i in range(3)]
-                _off = len(_out_v)
-                for _v in verts:
-                    _out_v.append(tuple(
-                        float(_v[i]) * _s[i] + _step[i] * _k for i in range(3)))
-                for _p in polys:
-                    _out_p.append([i + _off for i in _p])
-                if _out_m is not None:
-                    _out_m.extend(list(pmats))
-            return _out_v, _out_p, _out_m
-        except Exception:
-            return verts, polys, pmats
-
-    def _preview_subdivide(self, verts, polys, pmats, passes):
-        """Linear subdivision (midpoints) for the preview."""
-        try:
-            passes = max(0, min(3, int(passes or 0)))
-            verts = [tuple(v) for v in verts]
-            polys = [list(p) for p in polys]
-            pmats = list(pmats) if pmats is not None else None
-            for _pass in range(passes):
-                if not verts or not polys or len(verts) * 4 > 900000:
-                    break
-                _emid = {}
-                _nv = list(verts)
-
-                def _mid(_a, _b, _nv=_nv, _emid=_emid, _verts=verts):
-                    _key = (_a, _b) if _a < _b else (_b, _a)
-                    _j = _emid.get(_key)
-                    if _j is None:
-                        _j = len(_nv)
-                        _emid[_key] = _j
-                        _va, _vb = _verts[_a], _verts[_b]
-                        _nv.append(tuple(
-                            (float(_va[i]) + float(_vb[i])) / 2.0 for i in range(3)))
-                    return _j
-
-                _np = []
-                _nm = [] if pmats is not None else None
-                for _fi, _p in enumerate(polys):
-                    if len(_p) < 3:
-                        continue
-                    _loop = []
-                    for _k in range(len(_p)):
-                        _loop.append(_p[_k])
-                        _loop.append(_mid(_p[_k], _p[(_k + 1) % len(_p)]))
-                    _faces = []
-                    if len(_p) == 4:
-                        _cx = sum(float(verts[i][0]) for i in _p) / 4.0
-                        _cy = sum(float(verts[i][1]) for i in _p) / 4.0
-                        _cz = sum(float(verts[i][2]) for i in _p) / 4.0
-                        _c = len(_nv)
-                        _nv.append((_cx, _cy, _cz))
-                        _m0, _m1, _m2, _m3 = _loop[1], _loop[3], _loop[5], _loop[7]
-                        _faces = [[_p[0], _m0, _c, _m3], [_m0, _p[1], _m1, _c],
-                                  [_c, _m1, _p[2], _m2], [_m3, _c, _m2, _p[3]]]
-                    elif len(_p) == 3:
-                        _m0, _m1, _m2 = _loop[1], _loop[3], _loop[5]
-                        _faces = [[_p[0], _m0, _m2], [_m0, _p[1], _m1],
-                                  [_m2, _m1, _p[2]], [_m0, _m1, _m2]]
-                    else:
-                        _faces = [_loop]
-                    _np.extend(_faces)
-                    if _nm is not None:
-                        _mv = pmats[_fi] if _fi < len(pmats) else 0
-                        _nm.extend([_mv] * len(_faces))
-                if not _np:
-                    break
-                verts, polys, pmats = _nv, _np, _nm
-            return verts, polys, pmats
-        except Exception:
-            return verts, polys, pmats
-
-    def _preview_downsample(self, verts, polys, pmats, target_verts, max_faces=None):
-        try:
-            return self._preview_downsample_inner(
-                verts, polys, pmats, target_verts, max_faces=max_faces)
-        except Exception:
-            try:
-                _t = int(target_verts or 0) * 2
-            except Exception:
-                _t = 0
-            if _t > 0 and polys and len(polys) > _t:
-                _step = len(polys) / float(_t)
-                _sel = [int(i * _step) for i in range(_t)]
-                return verts, [polys[k] for k in _sel], ([pmats[k] for k in _sel] if pmats is not None else None)
-            return verts, polys, pmats
-
-    def _preview_downsample_inner(self, verts, polys, pmats, target_verts, max_faces=None):
-        """Voxel clustering for the preview.
-
-        Taking every n-th face makes large meshes look like point clouds and
-        small meshes lose almost all faces. Instead, vertices are merged in
-        voxel cells and the polygons rebuilt on the cluster centers, so the
-        surface stays closed. Returns (verts, polys, pmats); polys and pmats
-        keep the same length.
-        """
-        try:
-            target_verts = int(target_verts or 0)
-        except Exception:
-            target_verts = 0
-        if target_verts <= 0 or not verts or len(verts) <= target_verts:
-            return verts, polys, pmats
-        nv = len(verts)
-        mnx = min(float(v[0]) for v in verts)
-        mxx = max(float(v[0]) for v in verts)
-        mny = min(float(v[1]) for v in verts)
-        mxy = max(float(v[1]) for v in verts)
-        mnz = min(float(v[2]) for v in verts)
-        mzz = max(float(v[2]) for v in verts)
-        diag = max(mxx - mnx, mxy - mny, mzz - mnz)
-        if diag <= 0:
-            return verts, polys, pmats
-        size = diag / math.sqrt(target_verts) * 0.7
-        mapping = [0] * nv
-        sums = None
-        for _attempt in range(3):
-            _mp = {}
-            _reps = []
-            _sx = []
-            _sy = []
-            _sz = []
-            _ct = []
-            _inv = 1.0 / size
-            for _i in range(nv):
-                _v = verts[_i]
-                _x = float(_v[0]); _y = float(_v[1]); _z = float(_v[2])
-                _key = (int((_x - mnx) * _inv) << 42) | (int((_y - mny) * _inv) << 21) | int((_z - mnz) * _inv)
-                _j = _mp.get(_key)
-                if _j is None:
-                    _j = len(_sx)
-                    _mp[_key] = _j
-                    _reps.append(_i)
-                    _sx.append(_x); _sy.append(_y); _sz.append(_z)
-                    _ct.append(1)
+    def _gen_view_layers(self, L):
+        """At the very end: hidden objects cannot be used by operators."""
+        ap = L.append
+        for si, sc in enumerate(self.scenes_info):
+            layers = sc.get("view_layers") or ()
+            if layers:
+                ap(f"# --- View layers of '{sc['name']}' ---")
+            for vi, info in enumerate(layers):
+                name = info["name"] or "ViewLayer"
+                if vi:
+                    ap(f"_layer = scene_{si}.view_layers.new({name!r})")
                 else:
-                    _sx[_j] += _x; _sy[_j] += _y; _sz[_j] += _z
-                    _ct[_j] += 1
-                mapping[_i] = _j
-            sums = (_sx, _sy, _sz, _ct, _reps)
-            _actual = len(_sx)
-            if _actual <= 0 or (_actual <= target_verts * 1.6 and _actual >= target_verts * 0.45):
-                break
-            size *= math.sqrt(_actual / float(target_verts))
-            if size <= 0:
-                break
-        if sums is None:
-            return verts, polys, pmats
-        _sx, _sy, _sz, _ct, _reps = sums
-        new_verts = [[round(_sx[_j] / _ct[_j], 5),
-                      round(_sy[_j] / _ct[_j], 5),
-                      round(_sz[_j] / _ct[_j], 5)] for _j in range(len(_sx))]
-        # Dual faces: for each voxel representative one face from the cluster
-        # centers of its neighbor vertices (sorted by angle around the vertex
-        # normal). Remapped faces alone would collapse to points and lines in
-        # dense quad grids (terrain) and leave holes; the dual faces cover the
-        # surface completely.
-        _rep_set = set(_reps)
-        _rep_neigh = {}
-        _rep_faces = {}
-        for _fi in range(len(polys)):
-            _poly = polys[_fi]
-            for _i in _poly:
-                if _i in _rep_set:
-                    _lst = _rep_faces.get(_i)
-                    if _lst is None:
-                        _rep_faces[_i] = [_fi]
-                        _rep_neigh[_i] = set(_poly)
-                    else:
-                        _lst.append(_fi)
-                        _rep_neigh[_i].update(_poly)
-        for _r in _rep_neigh:
-            _rep_neigh[_r].discard(_r)
-        new_polys = []
-        new_pmats = [] if pmats is not None else None
-
-        def _emit(_ids, _src_face):
-            _ids = list(dict.fromkeys(_ids))
-            if len(_ids) < 3:
-                return False
-            new_polys.append(_ids)
-            if new_pmats is not None:
-                new_pmats.append(pmats[_src_face] if _src_face < len(pmats) else 0)
-            return True
-
-        for _r in _reps:
-            _faces_r = _rep_faces.get(_r) or []
-            _neigh = _rep_neigh.get(_r) or set()
-            if len(_neigh) >= 3 and _faces_r:
-                _rv = verts[_r]
-                _rx, _ry, _rz = float(_rv[0]), float(_rv[1]), float(_rv[2])
-                _nx = _ny = _nz = 0.0
-                for _fi in _faces_r:
-                    _poly = polys[_fi]
-                    _k = _poly.index(_r)
-                    _pv = verts[_poly[_k - 1]]
-                    _nvx = verts[_poly[(_k + 1) % len(_poly)]]
-                    _ax, _ay, _az = float(_pv[0]) - _rx, float(_pv[1]) - _ry, float(_pv[2]) - _rz
-                    _bx, _by, _bz = float(_nvx[0]) - _rx, float(_nvx[1]) - _ry, float(_nvx[2]) - _rz
-                    _nx += _by * _az - _bz * _ay
-                    _ny += _bz * _ax - _bx * _az
-                    _nz += _bx * _ay - _by * _ax
-                _nl = math.sqrt(_nx * _nx + _ny * _ny + _nz * _nz)
-                if _nl > 1e-12:
-                    _nx /= _nl; _ny /= _nl; _nz /= _nl
-                    if abs(_nx) < 0.9:
-                        _ax, _ay, _az = 1.0, 0.0, 0.0
-                    else:
-                        _ax, _ay, _az = 0.0, 1.0, 0.0
-                    _t1x = _ny * _az - _nz * _ay
-                    _t1y = _nz * _ax - _nx * _az
-                    _t1z = _nx * _ay - _ny * _ax
-                    _tl = math.sqrt(_t1x * _t1x + _t1y * _t1y + _t1z * _t1z) or 1.0
-                    _t1x /= _tl; _t1y /= _tl; _t1z /= _tl
-                    _t2x = _ny * _t1z - _nz * _t1y
-                    _t2y = _nz * _t1x - _nx * _t1z
-                    _t2z = _nx * _t1y - _ny * _t1x
-                    _ang = []
-                    for _nb in _neigh:
-                        _bv = verts[_nb]
-                        _dx = float(_bv[0]) - _rx; _dy = float(_bv[1]) - _ry; _dz2 = float(_bv[2]) - _rz
-                        _ang.append((math.atan2(_dx * _t2x + _dy * _t2y + _dz2 * _t2z,
-                                                _dx * _t1x + _dy * _t1y + _dz2 * _t1z), _nb))
-                    _ang.sort(key=lambda t: t[0])
-                    _ids = []
-                    for _a2, _nb in _ang:
-                        _j = mapping[_nb]
-                        if not _ids or _ids[-1] != _j:
-                            _ids.append(_j)
-                    if len(_ids) > 1 and _ids[0] == _ids[-1]:
-                        _ids.pop()
-                    _emit(_ids, _faces_r[0])
-            # representatives that are not covered are handled by the remap
-            # below
-            # Remapped original faces: dense for triangle meshes, sparse for
-            # quad grids, where the dual faces above do the work.
-        _remap = []
-        _remap_m = [] if pmats is not None else None
-        for _pi in range(len(polys)):
-            _ids = []
-            _bad = False
-            for _i in polys[_pi]:
-                if _i < 0 or _i >= nv:
-                    _bad = True
-                    break
-                _j = mapping[_i]
-                if not _ids or _ids[-1] != _j:
-                    _ids.append(_j)
-            if _bad:
-                continue
-            _ids = list(dict.fromkeys(_ids))
-            if len(_ids) >= 3:
-                _remap.append(_ids)
-                if _remap_m is not None:
-                    _remap_m.append(pmats[_pi] if _pi < len(pmats) else 0)
-        _cap = int(2.4 * len(new_verts)) + 12
-        if max_faces:
-            _cap = min(_cap, max(0, int(max_faces) - len(new_polys)))
-        if _cap <= 0:
-            _remap = []
-            if _remap_m is not None:
-                _remap_m = []
-        elif len(_remap) > _cap:
-            _step = len(_remap) / float(_cap)
-            _sel = [int(i * _step) for i in range(_cap)]
-            _remap = [_remap[k] for k in _sel]
-            if _remap_m is not None:
-                _remap_m = [_remap_m[k] for k in _sel]
-        new_polys.extend(_remap)
-        if new_pmats is not None and _remap_m is not None:
-            new_pmats.extend(_remap_m)
-        return new_verts, new_polys, new_pmats
-
-    def _preview_srgb(self, vals):
-        out = []
-        for k in range(3):
-            try:
-                c = float(vals[k])
-            except Exception:
-                c = 0.0
-            if c <= 0.0:
-                out.append(0)
-                continue
-            if c > 1.0:
-                c = 1.0
-            sv = 12.92 * c if c <= 0.0031308 else 1.055 * (c ** (1.0 / 2.4)) - 0.055
-            out.append(max(0, min(255, round(sv * 255))))
-        return out
-
-    def _preview_color(self, mat_name, seed_text):
-        cache = getattr(self, "_pcol_cache", None)
-        if cache is None:
-            cache = self._pcol_cache = {}
-        key = mat_name if mat_name else ("__mesh__:" + str(seed_text))
-        if key in cache:
-            return cache[key]
-        col = None
-        try:
-            mi = self.materials.get(mat_name) if mat_name else None
-            if mi:
-                nt = mi.get("nodetree") or {}
-                for nd in (nt.get("nodes") or []):
-                    if "Principled" in str(nd.get("idname", "")):
-                        for inp in (nd.get("inputs") or []):
-                            if inp.get("name") == "Base Color":
-                                dv = inp.get("default")
-                                if dv and len(dv) >= 3:
-                                    col = self._preview_srgb(dv)
-                                break
-                        break
-                if col is None:
-                    dc = mi.get("diffuse_color")
-                    if dc and len(dc) >= 3:
-                        col = self._preview_srgb(dc)
-        except Exception:
-            col = None
-        if col is None:
-            col = _PREVIEW_PALETTE[sum(str(seed_text).encode("utf-8", "ignore")) % len(_PREVIEW_PALETTE)]
-        cache[key] = col
-        return col
-
-    def _preview_normals(self, verts, polys):
-        nrms = [[0.0, 0.0, 0.0] for _ in verts]
-        for po in polys:
-            for fi in range(1, len(po) - 1):
-                ia, ib, ic = po[0], po[fi], po[fi + 1]
-                ax, ay, az = verts[ia]
-                bx, by, bz = verts[ib]
-                cx2, cy2, cz2 = verts[ic]
-                ux, uy, uz = bx - ax, by - ay, bz - az
-                vx, vy, vz = cx2 - ax, cy2 - ay, cz2 - az
-                nx = uy * vz - uz * vy
-                ny = uz * vx - ux * vz
-                nz = ux * vy - uy * vx
-                for ii in (ia, ib, ic):
-                    nrms[ii][0] += nx
-                    nrms[ii][1] += ny
-                    nrms[ii][2] += nz
-        out = []
-        for nn in nrms:
-            ll = math.sqrt(nn[0] * nn[0] + nn[1] * nn[1] + nn[2] * nn[2])
-            if ll > 1e-12:
-                out.append([round(nn[0] / ll, 4), round(nn[1] / ll, 4), round(nn[2] / ll, 4)])
-            else:
-                out.append([0.0, 0.0, 1.0])
-        return out
-
-    def _preview_geom(self, mesh_name=None, max_polys=900):
-        """Geometry for the interactive viewer (JSON).
-
-        Returns {'verts': [[x,y,z],...], 'polys': [[i,...],...], 'name': ...}
-        or None. Reduced by voxel clustering (_preview_downsample), so that
-        the mesh stays closed.
-        """
-        if mesh_name is not None:
-            mesh = self.meshes.get(mesh_name)
-            if not mesh or not mesh.get("verts") or not mesh.get("polys"):
-                return None
-        else:
-            cands = [m for m in self.meshes.values()
-                     if m.get("verts") and m.get("polys")]
-            if not cands:
-                return None
-            mesh = max(cands, key=lambda m: len(m["verts"]))
-        verts = mesh["verts"]
-        _Mtx = None
-        _pmods = None
-        try:
-            _by = {o["name"]: o for o in self.objects_info}
-            for _oi in self.objects_info:
-                if _oi.get("data_name") == mesh["name"]:
-                    _Mtx = self._obj_world_matrix(_oi, _by)
-                    _pmods = _oi.get("modifiers")
-                    break
-        except Exception:
-            _Mtx = None
-            _pmods = None
-        polys = []
-        _pmats = []
-        _midx_all = mesh.get("material_indices") or []
-        for _pi, poly in enumerate(mesh["polys"]):
-            idx = [i for i in poly if 0 <= i < len(verts)]
-            if len(idx) >= 3 and len(set(idx)) == len(idx):
-                polys.append(idx)
-                _pmats.append(int(_midx_all[_pi]) if _pi < len(_midx_all) else 0)
-        if not polys:
-            return None
-        if _pmods:
-            verts, polys, _pmats = self._preview_apply_modifiers(verts, polys, _pmats, _pmods)
-        _target = max(600, min(6000, int(max_polys or 900) * 3))
-        _wv, _wp, _wpm = self._preview_downsample(verts, polys, _pmats, _target, max_faces=int(max_polys or 900) * 6)
-        new_verts = []
-        for v in _wv:
-            _vx, _vy, _vz = float(v[0]), float(v[1]), float(v[2])
-            if _Mtx is not None:
-                _vx, _vy, _vz = _m4_apply(_Mtx, (_vx, _vy, _vz))
-            new_verts.append([round(_vx, 5), round(_vy, 5), round(_vz, 5)])
-        _nrms = self._preview_normals(new_verts, _wp)
-        _mats = mesh.get("materials") or []
-        _pcols = []
-        for _mi in (_wpm or []):
-            _mn = _mats[_mi] if 0 <= _mi < len(_mats) else None
-            _pcols.append(self._preview_color(_mn, mesh["name"]))
-        return {"verts": new_verts, "polys": _wp, "norms": _nrms,
-                "cols": _pcols, "name": mesh["name"]}
-    def _obj_world_matrix(self, info, by_name, _depth=0):
-        # 4x4 world matrix (tuple of 4 rows) from loc/rot/scale + parent chain.
-        try:
-            M = _obj_local_matrix(info)
-        except Exception:
-            return None
-        pn = info.get("parent_name")
-        if pn and _depth < 32:
-            par = (by_name or {}).get(pn)
-            if par is not None:
-                PM = self._obj_world_matrix(par, by_name, _depth + 1)
-                if PM is not None:
-                    M = _m4_mul(PM, _m4_mul(_m4_from_flat16(info.get("parentinv")), M))
-        return M
-
-    def _scene_geom(self, max_polys=30000, max_verts=16000):
-        # Whole-scene preview geometry: all mesh objects with world transforms.
-        # The budget is distributed by the square root of the polygon count
-        # with a minimum share, and meshes are reduced by voxel clustering.
-        # Small meshes (walls, windows ...) stay visible this way.
-        try:
-            by_name = {}
-            for info in (self.objects_info or []):
-                by_name[info.get("name")] = info
-            items = []
-            for info in (self.objects_info or []):
-                if info.get("bpy_type") != "MESH":
-                    continue
-                mesh = self.meshes.get(info.get("data_name") or "")
-                if mesh and mesh.get("verts") and mesh.get("polys"):
-                    items.append((mesh, self._obj_world_matrix(info, by_name),
-                                  info.get("modifiers"), info.get("name")))
-            if not items:
-                for mesh in (self.meshes or {}).values():
-                    if mesh and mesh.get("verts") and mesh.get("polys"):
-                        items.append((mesh, None, None, mesh.get("name")))
-            if not items:
-                return None
-            per = []
-            for mesh, M, _pmods, _oname in items:
-                verts = mesh["verts"]
-                nv = len(verts)
-                _midx_all = mesh.get("material_indices") or []
-                polys = []
-                pmats = []
-                for _pi, poly in enumerate(mesh["polys"]):
-                    idx = [i for i in poly if 0 <= i < nv]
-                    if len(idx) < 3 or len(set(idx)) != len(idx):
-                        continue
-                    polys.append(idx)
-                    pmats.append(int(_midx_all[_pi]) if _pi < len(_midx_all) else 0)
-                if polys and _pmods:
-                    verts, polys, pmats = self._preview_apply_modifiers(
-                        verts, polys, pmats, _pmods)
-                if polys:
-                    per.append((mesh, M, verts, polys, pmats, _oname))
-            if not per:
-                return None
-            n = len(per)
-            _weights = [(len(p[3]) + 1) ** 0.35 for p in per]
-            _tw = sum(_weights) or 1.0
-            _min_share = min(300, max(24, int(max_verts) // max(1, n * 3)))
-            targets = []
-            for _idx in range(n):
-                _t = int(max_verts * _weights[_idx] / _tw)
-                _t = max(_t, _min_share)
-                _t = min(_t, len(per[_idx][2]))
-                targets.append(_t)
-            _leftover = int(max_verts) - sum(targets)
-            if _leftover > 0:
-                _room = [i for i in range(n) if targets[i] < len(per[i][2])]
-                if _room:
-                    _share = _leftover // len(_room)
-                    for i in _room:
-                        targets[i] = min(len(per[i][2]), targets[i] + _share)
-            _fmin = min(400, max(24, int(max_polys) // max(1, n * 3)))
-            all_verts = []
-            all_polys = []
-            _all_pmats = []
-            _all_face_obj = []
-            for _mi3, ((mesh, M, verts, polys, pmats, _oname), _tgt) in enumerate(zip(per, targets)):
-                _ft = int(max_polys * _weights[_mi3] / _tw)
-                _ft = max(_ft, _fmin)
-                _ft = min(_ft, max(len(polys), len(verts)))
-                _dv, _dp, _dpm = self._preview_downsample(
-                    verts, polys, pmats, _tgt, max_faces=_ft)
-                base = len(all_verts)
-                _mats_all = mesh.get("materials") or []
-                for v in _dv:
-                    x, y, z = float(v[0]), float(v[1]), float(v[2])
-                    if M is not None:
-                        x, y, z = _m4_apply(M, (x, y, z))
-                    all_verts.append([round(x, 5), round(y, 5), round(z, 5)])
-                for npo in _dp:
-                    all_polys.append([base + j for j in npo])
-                for _mi2 in (_dpm or []):
-                    _all_pmats.append((_mats_all[_mi2] if 0 <= _mi2 < len(_mats_all) else None, mesh["name"]))
-                for _npo in _dp:
-                    _all_face_obj.append(_oname)
-            if not all_polys:
-                return None
-            if len(all_polys) > max_polys:
-                _step = len(all_polys) / float(max_polys)
-                _sel = [int(i * _step) for i in range(max_polys)]
-                all_polys = [all_polys[k] for k in _sel]
-                _all_pmats = [_all_pmats[k] for k in _sel]
-                _all_face_obj = [_all_face_obj[k] for k in _sel]
-            _nrms = self._preview_normals(all_verts, all_polys)
-            _pcols = [self._preview_color(_mn, _seed) for (_mn, _seed) in _all_pmats]
-            return {"verts": all_verts, "polys": all_polys, "norms": _nrms,
-                    "cols": _pcols, "face_obj": _all_face_obj,
-                    "name": "Whole scene"}
-        except Exception:
-            return None
-
-
-    def _scene_anim_geom(self, max_polys=30000, max_verts=16000):
-        # Animated part of the scene for the preview in the browser: local
-        # geometry of the animated mesh objects (and of their children, which
-        # move along) and world matrices sampled per frame. Objects without
-        # animation come from the static scene_preview; the UI hides the
-        # objects listed here there (face_obj). Shape keys and drivers are not
-        # considered (object transforms are enough for the preview).
-        try:
-            _paths = ("location", "rotation_euler", "rotation_quaternion",
-                      "scale")
-            animated = {}
-            for info in (self.objects_info or []):
-                act = self.actions.get(info.get("action_name") or "")
-                if not act:
-                    continue
-                chans = {}
-                for fc in act.get("fcurves", []):
-                    if fc.get("rna_path") in _paths and fc.get("keys"):
-                        _ks = []
-                        _seen_fr = {}
-                        for _k in sorted(fc["keys"], key=lambda k: k["frame"]):
-                            _seen_fr[float(_k["frame"])] = _k
-                        for _fr2 in sorted(_seen_fr):
-                            _ks.append(_seen_fr[_fr2])
-                        chans.setdefault(fc["rna_path"], {})[
-                            int(fc.get("array_index", 0))] = _ks
-                if chans:
-                    animated[info["name"]] = chans
-            if not animated:
-                return None
-            by_name = {i.get("name"): i for i in (self.objects_info or [])}
-            children = {}
-            for info in (self.objects_info or []):
-                _pn = info.get("parent_name")
-                if _pn:
-                    children.setdefault(_pn, []).append(info["name"])
-            include = []
-            _seen = set()
-            _stack = list(animated.keys())
-            while _stack:
-                _nm = _stack.pop()
-                if _nm in _seen:
-                    continue
-                _seen.add(_nm)
-                _inf = by_name.get(_nm)
-                if _inf is not None and _inf.get("bpy_type") == "MESH":
-                    include.append(_inf)
-                _stack.extend(children.get(_nm, []))
-            if not include:
-                return None
-            include.sort(key=lambda i: -len(
-                (self.meshes.get(i.get("data_name") or "") or {}).get("polys") or []))
-            include = include[:64]
-            _sc = (self.scenes_info or [{}])[0] if getattr(
-                self, "scenes_info", None) else {}
-            f0 = int_val(_sc.get("frame_start"), 1)
-            f1 = int_val(_sc.get("frame_end"), 250)
-            if "frame_start" not in _sc:
-                # No scene information (analysis only): take the range from the
-                # keyframe times of the animated channels.
-                _kf = []
-                for _ch in animated.values():
-                    for _per in _ch.values():
-                        for _ks in _per.values():
-                            if _ks:
-                                _kf.append(float(_ks[0]["frame"]))
-                                _kf.append(float(_ks[-1]["frame"]))
-                if _kf:
-                    f0 = int(min(_kf))
-                    f1 = int(max(_kf))
-            if f1 < f0:
-                f1 = f0
-            _fps = float(_sc.get("fps") or 24) / float(_sc.get("fps_base") or 1.0)
-            step = max(1, (f1 - f0 + 179) // 180) if f1 > f0 else 1
-            frames = list(range(f0, f1 + 1, step))
-            if frames[-1] != f1:
-                frames.append(f1)
-            mats = {i["name"]: [] for i in include}
-            for fr in frames:
-                frame_by = dict(by_name)
-                for nm, chans in animated.items():
-                    base = by_name.get(nm)
-                    if base is None:
-                        continue
-                    ov = dict(base)
-                    if "location" in chans:
-                        loc = list(_v3(base.get("loc"), (0, 0, 0)))
-                        for ai, ks in chans["location"].items():
-                            if 0 <= ai < 3:
-                                v = _eval_fcurve_keys(ks, fr)
-                                if v is not None:
-                                    loc[ai] = v
-                        ov["loc"] = tuple(loc)
-                    if "scale" in chans:
-                        sc2 = list(_v3(base.get("scale"), (1, 1, 1)))
-                        for ai, ks in chans["scale"].items():
-                            if 0 <= ai < 3:
-                                v = _eval_fcurve_keys(ks, fr)
-                                if v is not None:
-                                    sc2[ai] = v
-                        ov["scale"] = tuple(sc2)
-                    if "rotation_euler" in chans:
-                        rot = list(_v3(base.get("rot"), (0, 0, 0)))
-                        for ai, ks in chans["rotation_euler"].items():
-                            if 0 <= ai < 3:
-                                v = _eval_fcurve_keys(ks, fr)
-                                if v is not None:
-                                    rot[ai] = v
-                        ov["rot"] = tuple(rot)
-                    if "rotation_quaternion" in chans:
-                        qq = list(base.get("quat") or (1, 0, 0, 0))
-                        for ai, ks in chans["rotation_quaternion"].items():
-                            if 0 <= ai < 4:
-                                v = _eval_fcurve_keys(ks, fr)
-                                if v is not None:
-                                    qq[ai] = v
-                        ov["quat"] = tuple(qq)
-                    frame_by[nm] = ov
-                for inf in include:
-                    M = self._obj_world_matrix(
-                        frame_by.get(inf["name"], inf), frame_by)
-                    if M is None:
-                        M = _m4_identity()
-                    mats[inf["name"]].append(
-                        [round(float(M[r][c]), 5) for r in range(4) for c in range(4)])
-            per = []
-            for inf in include:
-                mesh = self.meshes.get(inf.get("data_name") or "")
-                if not mesh or not mesh.get("verts") or not mesh.get("polys"):
-                    continue
-                verts = mesh["verts"]
-                nv = len(verts)
-                _midx_all = mesh.get("material_indices") or []
-                polys = []
-                pmats = []
-                for _pi, poly in enumerate(mesh["polys"]):
-                    idx = [i for i in poly if 0 <= i < nv]
-                    if len(idx) < 3 or len(set(idx)) != len(idx):
-                        continue
-                    polys.append(idx)
-                    pmats.append(int(_midx_all[_pi]) if _pi < len(_midx_all) else 0)
-                if polys and inf.get("modifiers"):
-                    verts, polys, pmats = self._preview_apply_modifiers(
-                        verts, polys, pmats, inf["modifiers"])
-                if polys:
-                    per.append((inf, mesh, verts, polys, pmats))
-            if not per:
-                return None
-            _weights = [(len(p[3]) + 1) ** 0.35 for p in per]
-            _tw = sum(_weights) or 1.0
-            objects = []
-            for (inf, mesh, verts, polys, pmats), _w in zip(per, _weights):
-                _tgt = max(24, int(max_verts * _w / _tw))
-                _tgt = min(_tgt, len(verts))
-                _ft = int(max_polys * _w / _tw)
-                _ft = min(_ft, max(len(polys), len(verts)))
-                _dv, _dp, _dpm = self._preview_downsample(
-                    verts, polys, pmats, _tgt, max_faces=_ft)
-                _mats_all = mesh.get("materials") or []
-                _pcols = [self._preview_color(
-                    (_mats_all[_mi2] if 0 <= _mi2 < len(_mats_all) else None),
-                    mesh["name"]) for _mi2 in (_dpm or [])]
-                objects.append({
-                    "name": inf["name"],
-                    "verts": [[round(float(v[0]), 5), round(float(v[1]), 5),
-                               round(float(v[2]), 5)] for v in _dv],
-                    "polys": [list(p) for p in _dp],
-                    "cols": _pcols,
-                    "mats": mats.get(inf["name"]) or [],
-                })
-            objects = [o for o in objects if o["polys"] and o["mats"]]
-            if not objects:
-                return None
-            return {"start": f0, "end": f1, "step": step, "fps": _fps,
-                    "objects": objects}
-        except Exception:
-            return None
+                    ap(f"_layer = scene_{si}.view_layers[0]")
+                    ap(f"_layer.name = {name!r}")
+                self._emit_set(ap, "_layer", info["fields"],
+                               f"View layer '{name}'")
+                for aov, kind in info["aovs"]:
+                    ap("_aov = _layer.aovs.add()")
+                    ap(f"_aov.name, _aov.type = {aov!r}, {kind!r}")
+                for group in info["lightgroups"]:
+                    ap(f"_layer.lightgroups.add(name={group!r})")
+                self._emit_idprops(ap, "_layer", info["idprops"])
+                args = "".join(f", {k}={v!r}" for k, v in (
+                    ("collections", info["collections"]),
+                    ("hidden", info["hidden"]), ("active", info["active"]))
+                    if v)
+                if args:
+                    ap(f"_view_layer(_layer{args})")
+        ap("")
 
     # -- Statistics -----------------------------------------------------------
     def stats(self):
-        _pv, _pm, _pvv, _pvp = self.preview_svg()
-        _cands = sorted(
-            [m for m in self.meshes.values()
-             if m.get("verts") and m.get("polys")],
-            key=lambda m: -len(m["verts"]))
-        _previews = {}
-        for _m2 in _cands[:6]:
-            if _m2["name"] == _pm and _pv:
-                _previews[_m2["name"]] = _pv
-                continue
-            _s2, _n2, _v2, _p2 = self.preview_svg(mesh_name=_m2["name"], max_polys=700)
-            if _s2:
-                _previews[_m2["name"]] = _s2
-        _preview_names = [m["name"] for m in _cands[:12]]
-        _previews_data = {}
-        for _m2 in _cands[:6]:
-            _g = self._preview_geom(
-                mesh_name=_m2["name"],
-                max_polys=900 if _m2["name"] == _pm else 700)
-            if _g:
-                _previews_data[_m2["name"]] = _g
-        _preview_data = _previews_data.get(_pm) if _pm else None
-        if _preview_data is None:
-            _preview_data = self._preview_geom(max_polys=900)
-        _scene = self._scene_geom()
-        if _scene:
-            _preview_data = _scene
         return {
             "filename": self.filename,
             "blender_version": self.version_str,
@@ -11701,16 +15033,6 @@ class BlendExporter:
             "auto_target": getattr(self, "_auto_target", None),
             "object_names": [o["name"] for o in self.objects_info],
             "object_types": [o["bpy_type"] for o in self.objects_info],
-            "preview_svg": _pv,
-            "preview_mesh": _pm,
-            "preview_vertices": _pvv,
-            "preview_polygons": _pvp,
-            "preview_meshes": _preview_names,
-            "previews": _previews,
-            "preview_data": _preview_data,
-            "previews_data": _previews_data,
-            "scene_preview": _scene,
-            "scene_anim": self._scene_anim_geom(),
         }
 
 
@@ -11723,171 +15045,1638 @@ def _dict_comment(d, max_len=500):
         except Exception:
             s = str(d)
     if len(s) > max_len:
-        s = s[:max_len] + " ... (gekuerzt)"
+        s = s[:max_len] + " ... (shortened)"
     # safe for comments: no line breaks
     return s.replace("\n", " ")
 
 
-def analyze_blend(data, filename="scene.blend"):
-    """Look into a .blend without decoding its geometry: version, number of
-    objects, meshes, materials, vertices and polygons, images (with the size
-    of packed files), animation. The UI uses it to preset the options."""
-    exp = BlendExporter(data, filename=filename, options={})
-    try:
-        exp.open()
-        bf = exp.bf
-        tn = bf.index.type_names
-        structs = bf.index.structures
-        counts = {}
-        totvert = 0
-        totpoly = 0
-        _mesh_cands = []
-        images = []
-        has_anim = False
-        unreadable = 0
-        for h, _o in bf.blocks:
-            t = tn[structs[h.sdna][0]]
-            counts[t] = counts.get(t, 0) + 1
-            if t == "Mesh":
-                try:
-                    m = bf._from_address(h.addr)
-                    _tv = int_val(safe_get(m, "totvert"))
-                    totvert += _tv
-                    totpoly += int_val(safe_get(m, "totpoly"))
-                    _mesh_cands.append((_tv, h.addr))
-                except Exception:
-                    unreadable += 1
-            elif t == "Image":
-                try:
-                    im = exp.extract_image(bf._from_address(h.addr))
-                    packed = im.get("packed")
-                    images.append({"name": im["name"],
-                                   "packed": packed is not None,
-                                   "size": len(packed or b"")})
-                except Exception:
-                    unreadable += 1
-            elif t == "Object" and not has_anim:
-                try:
-                    adt = bf._from_address(h.addr)
-                    if ptr_of(adt, "adt"):
-                        has_anim = True
-                except Exception:
-                    unreadable += 1
-        _pv_data = None
-        _pv_all = {}
-        _pv_names = []
-        _scene = None
-        _scene_anim = None
+# ----------------------------------------------------------------------
+# 3D preview
+# ----------------------------------------------------------------------
+_EULER_AXES = {1: "XYZ", 2: "XZY", 3: "YXZ", 4: "YZX", 5: "ZXY", 6: "ZYX"}
+
+
+def _m4_inv(M):
+    """Inverse of an affine matrix; a flattened one gives the identity."""
+    (a, b, c, x), (d, e, f, y), (g, h, i, z) = M[:3]
+    det = a * (e * i - f * h) - b * (d * i - f * g) + c * (d * h - e * g)
+    if abs(det) < 1e-18:
+        return _m4_identity()
+    R = (((e * i - f * h) / det, (c * h - b * i) / det, (b * f - c * e) / det),
+         ((f * g - d * i) / det, (a * i - c * g) / det, (c * d - a * f) / det),
+         ((d * h - e * g) / det, (b * g - a * h) / det, (a * e - b * d) / det))
+    return tuple(r + (-(r[0] * x + r[1] * y + r[2] * z),) for r in R) + (
+        (0.0, 0.0, 0.0, 1.0),)
+
+
+def _m4_move(v):
+    return ((1.0, 0.0, 0.0, v[0]), (0.0, 1.0, 0.0, v[1]),
+            (0.0, 0.0, 1.0, v[2]), (0.0, 0.0, 0.0, 1.0))
+
+
+def _m4_dna(values):
+    """Matrix from a file: 16 numbers, column by column. None if unusable."""
+    values = list(values or ())
+    if values and isinstance(values[0], (tuple, list)):
+        values = [v for row in values for v in row]
+    if len(values) != 16 or not any(values):
+        return None
+    s = [float(v) for v in values]
+    return tuple(tuple(s[c * 4 + r] for c in range(4)) for r in range(4))
+
+
+def _m4_rotation(mode, euler, quat, axis, angle):
+    """Rotation with the mode numbers of Blender files."""
+    if mode == 0:
+        return _quat_mat(quat)
+    if mode == -1:
+        return _axisangle_mat(axis, angle)
+    M = _m4_identity()
+    for ax in _EULER_AXES.get(mode, "XYZ"):
+        k = "XYZ".index(ax)
+        M = _m4_mul(_rot_axis_mat(k, euler[k]), M)
+    return M
+
+
+def _m4_scaled(M, s):
+    return tuple((r[0] * s[0], r[1] * s[1], r[2] * s[2], r[3]) for r in M)
+
+
+def _sub(a, b):
+    return (a[0] - b[0], a[1] - b[1], a[2] - b[2])
+
+
+def _dot(a, b):
+    return a[0] * b[0] + a[1] * b[1] + a[2] * b[2]
+
+
+def _cross(a, b):
+    return (a[1] * b[2] - a[2] * b[1], a[2] * b[0] - a[0] * b[2],
+            a[0] * b[1] - a[1] * b[0])
+
+
+def _unit(v, default=(0.0, 0.0, 1.0)):
+    n = math.sqrt(_dot(v, v))
+    return (v[0] / n, v[1] / n, v[2] / n) if n > 1e-12 else default
+
+
+def _nurbs_weights(count, order, flag, resolution):
+    """Weights of the control points at the sample points of a NURBS curve:
+    [[(index, weight)]]. Flag bits: 1 cyclic, 2 endpoint, 4 Bezier."""
+    if count < 2:
+        return [[(0, 1.0)]]
+    order = max(2, min(order, count))
+    cyclic = flag & 1
+    total = count + order + (order - 1 if cyclic else 0)
+    # Blender's rules for the knots
+    ends, bezier = flag & 2, flag & 4
+    inner = order - 1 if bezier else 1
+    left = (order - (1 if cyclic else 0) if ends
+            else min(2, inner) if bezier else 1)
+    tail = 2 * order - 1 if cyclic else order if ends else 0
+    current = 0.0
+    knots = []
+    if ends and cyclic:
+        knots, current = [0.0], 1.0
+    while len(knots) < total - tail:
+        knots.append(current)
+        left -= 1
+        if left == 0:
+            current += 1.0
+            left = inner
+    for i in range(tail):
+        knots.append(current + knots[i] - knots[0])
+    last = count + order - 1 if cyclic else count
+    spans = [i for i in range(order - 1, last) if knots[i + 1] > knots[i]]
+    if not spans or cyclic and bezier and count % (order - 1):
+        return [[(i, 1.0)] for i in range(count)]
+    steps = max(1, resolution)
+    samples = [(span, k / steps) for span in spans for k in range(steps)]
+    if not cyclic:
+        samples.append((spans[-1], 1.0))
+    out = []
+    for span, part in samples:
+        t = knots[span] + (knots[span + 1] - knots[span]) * part
+        basis = [1.0]
+        for k in range(1, order):
+            new = [0.0] * (k + 1)
+            for j, value in enumerate(basis):
+                low, high = knots[span - k + 1 + j], knots[span + 1 + j]
+                f = (t - low) / (high - low) if high > low else 0.0
+                new[j] += value * (1.0 - f)
+                new[j + 1] += value * f
+            basis = new
+        out.append([((span - order + 1 + j) % count, w)
+                    for j, w in enumerate(basis) if w])
+    return out
+
+
+def _nurbs_point(points, weights):
+    """Point of a rational curve; the points are (x, y, z, w)."""
+    x = y = z = w = 0.0
+    for i, b in weights:
+        p = points[i]
+        b *= p[3] if len(p) > 3 else 1.0
+        x, y, z, w = x + p[0] * b, y + p[1] * b, z + p[2] * b, w + b
+    return (x / w, y / w, z / w) if w else (x, y, z)
+
+
+def _area(loop):
+    return sum(a[0] * b[1] - b[0] * a[1]
+               for a, b in zip(loop, loop[1:] + loop[:1])) / 2.0
+
+
+def _inside(p, loop):
+    hit = False
+    for a, b in zip(loop, loop[1:] + loop[:1]):
+        if (a[1] > p[1]) != (b[1] > p[1]) and p[0] < (
+                (b[0] - a[0]) * (p[1] - a[1]) / (b[1] - a[1]) + a[0]):
+            hit = not hit
+    return hit
+
+
+def _depths(loops):
+    """How many of the other outlines are around each one."""
+    return [sum(_inside(a[0], b) for b in loops if b is not a) for a in loops]
+
+
+def _cut(p, q, poly):
+    """Whether the line p-q cuts an edge of the polygon."""
+    def side(a, b, c):
+        return (b[0] - a[0]) * (c[1] - a[1]) - (b[1] - a[1]) * (c[0] - a[0])
+    return any(q not in (a, b) and side(a, b, p) * side(a, b, q) < 0
+               and side(p, q, a) * side(p, q, b) < 0
+               for a, b in zip(poly, poly[1:] + poly[:1]))
+
+
+def _fill_outlines(loops):
+    """Areas of flat outlines: one polygon of points per area. Holes are
+    connected to the outline around them by a pair of edges."""
+    loops = [lo for lo in loops if len(lo) > 2]
+    depth, out = _depths(loops), []
+    for outer, level in zip(loops, depth):
+        if level % 2:
+            continue
+        poly = outer if _area(outer) > 0 else outer[::-1]
+        holes = [h if _area(h) < 0 else h[::-1] for h, d in zip(loops, depth)
+                 if d == level + 1 and _inside(h[0], outer)]
+        for hole in sorted(holes, key=lambda h: -max(p[0] for p in h)):
+            i = max(range(len(hole)), key=lambda k: hole[k][0])
+            p = hole[i]
+            order = sorted(range(len(poly)),
+                           key=lambda k: math.dist(poly[k], p))
+            j = next((k for k in order if not _cut(p, poly[k], poly)),
+                     order[0])
+            poly = poly[:j + 1] + hole[i:] + hole[:i + 1] + poly[j:]
+        out.append(poly)
+    return out
+
+
+class _Shape:
+    """Geometry of one object while the preview is made. A tag is the
+    material number * 2, + 1 for smooth faces. uvs and weights can be None."""
+    __slots__ = ("verts", "faces", "tags", "uvs", "weights", "lines", "sharp")
+
+    def __init__(self, verts=(), faces=(), tags=()):
+        self.verts, self.faces = list(verts), list(faces)
+        self.tags = list(tags)
+        self.uvs = self.weights = None
+        self.lines, self.sharp = [], set()
+
+    def add(self, verts, faces, tag):
+        base = len(self.verts)
+        self.verts += verts
+        self.faces += [[i + base for i in f] for f in faces]
+        self.tags += [tag] * len(faces)
+
+    def face_normal(self, face):
+        x = y = z = 0.0
+        p = self.verts[face[-1]]
+        for i in face:
+            q = self.verts[i]
+            x += (p[1] - q[1]) * (p[2] + q[2])
+            y += (p[2] - q[2]) * (p[0] + q[0])
+            z += (p[0] - q[0]) * (p[1] + q[1])
+            p = q
+        return x, y, z
+
+    def normals(self):
+        out = [[0.0, 0.0, 0.0] for _ in self.verts]
+        for face in self.faces:
+            n = self.face_normal(face)
+            for i in face:
+                o = out[i]
+                o[0] += n[0]
+                o[1] += n[1]
+                o[2] += n[2]
+        return [_unit(n) for n in out]
+
+    def copy(self, matrix, count, names=None):
+        """Append `count` copies, each moved from the one before."""
+        size, faces, tags = len(self.verts), self.faces[:], self.tags[:]
+        verts, lines, sharp = self.verts[:], self.lines[:], list(self.sharp)
+        uvs, weights = self.uvs, self.weights
+        step = -1 if _dot(_cross(matrix[0], matrix[1]), matrix[2]) < 0 else 1
+        for k in range(1, count + 1):
+            base = size * k
+            verts = [_m4_apply(matrix, v) for v in verts]
+            self.verts += verts
+            turn = step ** k
+            self.faces += [[i + base for i in f[::turn]] for f in faces]
+            self.tags += tags
+            if uvs is not None:
+                self.uvs = self.uvs + [u[::turn] for u in uvs]
+            if weights is not None:
+                self.weights = self.weights + [
+                    [((names or {}).get(b, b), w) for b, w in row]
+                    for row in weights]
+            self.lines += [(a + base, b + base) for a, b in lines]
+            self.sharp.update((a + base, b + base) for a, b in sharp)
+
+
+def _mixed(rows):
+    """Mean of several rows of (bone, weight)."""
+    total = {}
+    for row in rows:
+        for b, w in row:
+            total[b] = total.get(b, 0.0) + w / len(rows)
+    return list(total.items())
+
+
+def _subdivide(shape, simple):
+    """One step of Catmull-Clark subdivision, or of plain division."""
+    verts, faces, sharp = shape.verts, shape.faces, shape.sharp
+    count = len(verts)
+    edges = {}   # edge -> [number, faces, sum of their centres]
+    centres = []
+    around = [[0, 0.0, 0.0, 0.0] for _ in verts]  # faces, their centres
+    for face in faces:
+        n = len(face)
+        x = sum([verts[i][0] for i in face]) / n
+        y = sum([verts[i][1] for i in face]) / n
+        z = sum([verts[i][2] for i in face]) / n
+        centres.append((x, y, z))
+        prev = face[-1]
+        for i in face:
+            e = edges.setdefault((i, prev) if i < prev else (prev, i),
+                                 [len(edges), 0, 0.0, 0.0, 0.0])
+            for s, k in ((e, 1), (around[i], 0)):
+                s[k] += 1
+                s[k + 1] += x
+                s[k + 2] += y
+                s[k + 3] += z
+            prev = i
+    middle = []
+    # edges at a vertex and their middles, the same for hard edges
+    rings = [[0, 0.0, 0.0, 0.0, 0, 0.0, 0.0, 0.0] for _ in verts]
+    for (a, b), e in edges.items():
+        va, vb = verts[a], verts[b]
+        mid = ((va[0] + vb[0]) / 2, (va[1] + vb[1]) / 2, (va[2] + vb[2]) / 2)
+        hard = e[1] != 2 or (a, b) in sharp
+        middle.append(mid if simple or hard else (
+            (va[0] + vb[0] + e[2]) / 4, (va[1] + vb[1] + e[3]) / 4,
+            (va[2] + vb[2] + e[4]) / 4))
+        for s in (rings[a], rings[b]):
+            for k in (0, 4) if hard else (0,):
+                s[k] += 1
+                s[k + 1] += mid[0]
+                s[k + 2] += mid[1]
+                s[k + 3] += mid[2]
+    moved = list(verts)
+    if not simple:
+        for i, s in enumerate(rings):
+            v, f, n = verts[i], around[i], s[0]
+            if s[4] == 2:
+                moved[i] = tuple([v[a] / 2 + s[5 + a] / 4 for a in (0, 1, 2)])
+            elif s[4] < 2 and f[0]:
+                moved[i] = tuple([
+                    (f[1 + a] / f[0] + 2 * s[1 + a] / n + (n - 3) * v[a]) / n
+                    for a in (0, 1, 2)])
+    new = _Shape(moved + middle + centres)
+    first = count + len(middle)
+    new.uvs = [] if shape.uvs is not None else None
+    for f, face in enumerate(faces):
+        n = len(face)
+        mids = []
+        for k, i in enumerate(face):
+            j = face[k - 1]
+            mids.append(count + edges[(i, j) if i < j else (j, i)][0])
+        for k, i in enumerate(face):
+            new.faces.append([i, mids[(k + 1) % n], first + f, mids[k]])
+        new.tags += [shape.tags[f]] * n
+        if new.uvs is not None:
+            uv = shape.uvs[f]
+            c = (sum(u[0] for u in uv) / n, sum(u[1] for u in uv) / n)
+            half = [((uv[k][0] + uv[k - 1][0]) / 2,
+                     (uv[k][1] + uv[k - 1][1]) / 2) for k in range(n)]
+            new.uvs += [[uv[k], half[(k + 1) % n], c, half[k]]
+                        for k in range(n)]
+    if shape.weights is not None:
+        w = shape.weights
+        new.weights = w + [_mixed((w[a], w[b])) for a, b in edges] + [
+            _mixed([w[i] for i in face]) for face in faces]
+    new.sharp = {p for a, b in sharp if (a, b) in edges
+                 for p in ((a, count + edges[a, b][0]),
+                           (b, count + edges[a, b][0]))}
+    new.lines = shape.lines
+    return new
+
+
+def _thinned(shape, limit):
+    """Fewer faces for a huge mesh. Neighbouring vertices are merged; where
+    that would remove small separate parts (leaves, grass), some whole parts
+    are kept instead and made larger."""
+    verts, faces = shape.verts, shape.faces
+    if len(faces) <= limit:
+        return shape
+    parent = list(range(len(verts)))
+
+    def root(i):
+        while parent[i] != i:
+            parent[i] = parent[parent[i]]
+            i = parent[i]
+        return i
+    for face in faces:
+        a = root(face[0])
+        for i in face[1:]:
+            parent[root(i)] = a
+    parts = {}
+    for f, face in enumerate(faces):
+        parts.setdefault(root(face[0]), []).append(f)
+    new = _Shape()
+    new.uvs = [] if shape.uvs is not None else None
+
+    def keep(f, face):
+        new.faces.append(face)
+        new.tags.append(shape.tags[f])
+        if new.uvs is not None:
+            new.uvs.append(shape.uvs[f][:len(face)])
+    small = [part for part in parts.values() if len(part) <= 200]
+    total = sum(map(len, small))
+    if small:
+        step = len(faces) / limit
+        for k in range(int(len(small) / step)):
+            part, index = small[int(k * step)], {}
+            for f in part:
+                for i in faces[f]:
+                    index.setdefault(i, len(new.verts) + len(index))
+                keep(f, [index[i] for i in faces[f]])
+            c = [sum(verts[i][a] for i in index) / len(index)
+                 for a in (0, 1, 2)]
+            new.verts += [tuple(c[a] + (verts[i][a] - c[a]) * math.sqrt(step)
+                                for a in (0, 1, 2)) for i in index]
+    big = [f for part in parts.values() if len(part) > 200 for f in part]
+    if not big:
+        return new
+    limit = max(500, limit * (len(faces) - total) / len(faces))
+    used = {i for f in big for i in faces[f]}
+    low = [min(verts[i][a] for i in used) for a in (0, 1, 2)]
+    area = sum(math.dist(shape.face_normal(faces[f]), (0, 0, 0))
+               for f in big) / 2
+    size = math.sqrt(area / limit) or 1.0
+    for _ in range(10):
+        cells, at = {}, {}
+        for i in used:
+            v = verts[i]
+            c = cells.setdefault(tuple(
+                [int((v[a] - low[a]) / size) for a in (0, 1, 2)]),
+                [len(cells), 0, 0.0, 0.0, 0.0])
+            at[i] = c[0]
+            c[1] += 1
+            c[2] += v[0]
+            c[3] += v[1]
+            c[4] += v[2]
+        kept = {}
+        for f in big:
+            face = list(dict.fromkeys([at[i] for i in faces[f]]))
+            if len(face) > 2:
+                kept.setdefault(frozenset(face), (f, face))
+        if len(kept) <= limit * 1.2:
+            break
+        size *= 1.25
+    base = len(new.verts)
+    new.verts += [(c[2] / c[1], c[3] / c[1], c[4] / c[1])
+                  for c in cells.values()]
+    for f, face in kept.values():
+        keep(f, [i + base for i in face])
+    return new
+
+
+class ScenePreview:
+    """What the 3D viewer of the web UI shows: the visible geometry of the
+    current scene with materials, textures and movement. Modifiers, curves
+    and texts are rebuilt as far as needed to recognize them; the generated
+    script contains the real ones. Whatever is missing is listed in notes."""
+
+    MAX_FACES = 1000000
+    MAX_ITEMS = 60000
+    # these do not change the shape
+    MINOR = {"WELD", "TRIANGULATE", "WEIGHTED_NORMAL", "NORMAL_EDIT",
+             "UV_PROJECT", "UV_WARP", "COLLISION", "DATA_TRANSFER",
+             "SURFACE", "VERTEX_WEIGHT_EDIT", "VERTEX_WEIGHT_MIX",
+             "VERTEX_WEIGHT_PROXIMITY"}
+
+    def __init__(self, exp):
+        self.exp = exp
+        self.objects = {o["name"]: o for o in exp.objects_info}
+        scenes = exp.scenes_info or [{}]
+        self.scene = next((s for s in scenes if s.get("current")), scenes[0])
+        self.max_faces = _env_int("BLEND2CODE_PREVIEW_MAX_FACES",
+                                  self.MAX_FACES)
+        self.notes = {}
+        self.geoms, self._geom_of = [], {}
+        self.looks, self._look_of = [], {}
+        self.images, self._image_of = [], {}
+        self.items, self.frames = [], []
+        self._worlds, self._moving = {}, {}
+        self._poses, self._channels = {}, {}
+
+    def note(self, what, name):
+        self.notes.setdefault(what, {})[name] = True
+
+    # -- Objects ---------------------------------------------------------
+    def _visible(self):
+        """Names of the objects that the viewport of the scene shows."""
+        layers = self.scene.get("view_layers") or [{}]
+        states = dict(layers[0].get("collections") or ())
+        hidden = set(layers[0].get("hidden") or ())
+        names = {}
+
+        def walk(objects, children, path, excluded):
+            if not excluded:
+                names.update(dict.fromkeys(objects))
+            for child in children:
+                info = self.exp.collections.get(child)
+                here = path + (child,)
+                state = states.get(here, {})
+                if info is None or len(path) > 60 \
+                        or state.get("hide_viewport") \
+                        or dict(info["fields"]).get("hide_viewport"):
+                    continue
+                walk(info["objects"], info["children"], here,
+                     state.get("exclude", excluded))
+        walk(*(self.scene.get("root") or ((), ())), (), False)
+        # without information about the scene: everything
+        return [n for n in names or self.objects if n in self.objects
+                and n not in hidden
+                and not self.objects[n].get("hide_viewport")]
+
+    def _curves_of(self, info):
+        """Animated channels of an object: {path: {index: keys}}."""
+        name = info["name"]
+        if name not in self._channels:
+            out, slot = {}, info.get("action_slot")
+            act = self.exp.actions.get(info.get("action_name") or "") or {}
+            for fc in act.get("fcurves") or ():
+                if slot and fc.get("slot") not in (None, 0, slot):
+                    continue
+                if fc.get("keys") and not fc.get("mute"):
+                    out.setdefault(fc["rna_path"], {})[
+                        int(fc.get("array_index") or 0)] = sorted(
+                            fc["keys"], key=lambda k: k["frame"])
+            self._channels[name] = out
+        return self._channels[name]
+
+    @staticmethod
+    def _animated(channels, path, values, frame):
+        values = list(values)
+        if frame is not None:
+            for i, keys in (channels.get(path) or {}).items():
+                if i < len(values):
+                    values[i] = _eval_fcurve_keys(keys, frame)
+        return values
+
+    def _moves(self, name, depth=0):
+        """Whether the object changes its place during the animation."""
+        if name not in self._moving:
+            self._moving[name] = False  # guards against circles
+            info = self.objects.get(name)
+            if info is None:
+                return False
+            own = any(p.startswith(("location", "scale", "rotation_",
+                                    "delta_")) for p in self._curves_of(info))
+            parent = info.get("parent_name")
+            if parent and not own and depth < 100:
+                own = self._moves(parent, depth + 1) or (
+                    int_val(info.get("parent_type")) == 7
+                    and self._pose_moves(parent))
+            self._moving[name] = own
+        return self._moving[name]
+
+    def _pose_moves(self, name):
+        info = self.objects.get(name)
+        return info is not None and any(
+            p.startswith("pose.bones[") for p in self._curves_of(info))
+
+    def _local(self, info, frame):
+        ch = self._curves_of(info)
+
+        def value(path, key, default):
+            return self._animated(ch, path, _v3(info.get(key), default), frame)
+        loc = value("location", "loc", (0, 0, 0))
+        dloc = value("delta_location", "dloc", (0, 0, 0))
+        scale = value("scale", "scale", (1, 1, 1))
+        dscale = value("delta_scale", "dsize", (1, 1, 1))
+        mode = int_val(info.get("rotmode"), 1)
+        angle = self._animated(
+            ch, "rotation_axis_angle",
+            [info.get("rot_angle") or 0.0,
+             *_v3(info.get("rot_axis"), (0, 1, 0))], frame)
+        euler = value("rotation_euler", "rot", (0, 0, 0))
+        if mode > 0:
+            euler = [a + b for a, b in zip(euler, value(
+                "delta_rotation_euler", "drot", (0, 0, 0)))]
+        R = _m4_rotation(mode, euler, self._animated(
+            ch, "rotation_quaternion", info.get("quat") or (1, 0, 0, 0),
+            frame), angle[1:], angle[0])
+        M = _m4_mul(_m4_move([a + b for a, b in zip(loc, dloc)]), R)
+        return _m4_scaled(M, [a * b for a, b in zip(scale, dscale)])
+
+    def world(self, name, frame=None, depth=0):
+        """World matrix of an object; frame None means as saved."""
+        info = self.objects.get(name)
+        if info is None or depth > 100:
+            return _m4_identity()
+        if not self._moves(name):
+            frame = None
+        key = (name, frame)
+        if key in self._worlds:
+            return self._worlds[key]
+        M = self._local(info, frame)
+        parent = info.get("parent_name")
+        if parent in self.objects:
+            P = self.world(parent, frame, depth + 1)
+            kind = int_val(info.get("parent_type"))
+            if kind == 7:
+                P = _m4_mul(P, self._bone_tail(
+                    parent, info.get("parent_bone"), frame))
+            elif kind in (5, 6):
+                P = _m4_mul(P, self._on_vertices(parent, (
+                    info.get("parent_vertices") or ())[:1 if kind == 5
+                                                       else 3]))
+            inverse = _m4_dna(info.get("parentinv")) or _m4_identity()
+            M = _m4_mul(P, _m4_mul(inverse, M))
+        self._worlds[key] = M
+        return M
+
+    def _on_vertices(self, name, numbers):
+        mesh = self.exp.meshes.get(self.objects[name].get("data_name")) or {}
+        verts = mesh.get("verts") or ()
+        points = [verts[i] for i in numbers if 0 <= i < len(verts)]
+        if not points:
+            return _m4_identity()
+        return _m4_move([sum(p[a] for p in points) / len(points)
+                         for a in (0, 1, 2)])
+
+    # -- Armatures -------------------------------------------------------
+    def _bones(self, name):
+        arm = self.exp.armatures.get(self.objects[name].get("data_name")) or {}
+        return {b["name"]: b for b in arm.get("bones") or ()}
+
+    @staticmethod
+    def _rest(bone):
+        return _m4_dna(bone.get("matrix")) or _m4_move(bone["head"])
+
+    def _bone_tail(self, name, bone, frame):
+        """Where an object hangs that has a bone as its parent."""
+        item = self._bones(name).get(bone)
+        if item is None:
+            return _m4_identity()
+        P = self.pose(name, frame)[bone]
+        if item["flag"] & 8388608:  # relative to the rest position
+            return _m4_mul(P, _m4_inv(self._rest(item)))
+        return _m4_mul(P, _m4_move(
+            (0.0, math.dist(item["head"], item["tail"]), 0.0)))
+
+    def pose(self, name, frame=None):
+        """Matrices of the posed bones in the space of the armature."""
+        if not self._pose_moves(name):
+            frame = None
+        if (name, frame) in self._poses:
+            return self._poses[name, frame]
+        info = self.objects[name]
+        arm = self.exp.armatures.get(info.get("data_name")) or {}
+        saved, channels = info.get("pose") or {}, self._curves_of(info)
+        at_rest = dict(arm.get("fields") or ()).get("pose_position") == "REST"
+        out, rests = {}, {}
+        for bone in arm.get("bones") or ():  # parents come first
+            n = bone["name"]
+            rest = rests[n] = out[n] = self._rest(bone)
+            entry = saved.get(n) or {}
+            stored = _m4_dna(entry.get("matrix"))
+            if at_rest:
+                continue
+            if stored and frame is None:
+                out[n] = stored
+                continue
+            if entry.get("constraints"):
+                self.note("constraints of bones during the animation", name)
+
+            def value(prop, key, default, entry=entry, n=n):
+                return self._animated(channels, f'pose.bones["{n}"].{prop}',
+                                      entry.get(key) or default, frame)
+            angle = value("rotation_axis_angle", "axis_angle", [
+                entry.get("rotangle") or 0.0,
+                *(entry.get("rotaxis") or (0, 1, 0))])
+            M = _m4_mul(
+                _m4_move(value("location", "loc", (0, 0, 0))),
+                _m4_rotation(int_val(entry.get("rotmode")),
+                             value("rotation_euler", "eul", (0, 0, 0)),
+                             value("rotation_quaternion", "quat",
+                                   (1, 0, 0, 0)), angle[1:], angle[0]))
+            M = _m4_mul(rest, _m4_scaled(M, value("scale", "size",
+                                                  (1, 1, 1))))
+            parent = bone.get("parent")
+            if parent in out:
+                M = _m4_mul(_m4_mul(out[parent], _m4_inv(rests[parent])), M)
+            out[n] = M
+        self._poses[name, frame] = out
+        return out
+
+    def _bone_matrices(self, name, rig, bones, frame):
+        """Movement of each bone in the space of the object."""
+        W = _m4_mul(_m4_inv(self.world(rig, frame)), self.world(name, frame))
+        back, pose, items = _m4_inv(W), self.pose(rig, frame), self._bones(rig)
+        return [_m4_mul(back, _m4_mul(_m4_mul(
+            pose[b], _m4_inv(self._rest(items[b]))), W)) for b in bones]
+
+    def _rig(self, info):
+        """Armature that deforms the object."""
+        rig = None
+        if info["bpy_type"] == "MESH":
+            for mod in info.get("modifiers") or ():
+                if mod.get("bpy_type") == "ARMATURE" and dict(
+                        mod.get("fields") or ()).get(
+                            "show_viewport") is not False:
+                    rig = rig or (mod.get("refs") or {}).get("object")
+            if not rig and int_val(info.get("parent_type")) == 4:
+                rig = info.get("parent_name")
+        return rig if rig in self.objects and self.objects[rig][
+            "bpy_type"] == "ARMATURE" else None
+
+    def _weights(self, mesh, rig):
+        """Bones that deform and the rows of (bone, weight) of a mesh."""
+        bones = [n for n, b in self._bones(rig).items()
+                 if dict(b["fields"]).get("use_deform") is not False]
+        known = {i: g for i, g in enumerate(mesh.get("vertex_groups") or ())
+                 if g in bones}
+        rows = mesh.get("vgroup_weights") or ()
+        if not known or not any(rows):
+            return bones, None
+        rows = [[(known[g], w) for g, w in row if g in known and w > 0]
+                for row in rows[:len(mesh["verts"])]]
+        return bones, rows + [[]] * (len(mesh["verts"]) - len(rows))
+
+    def _skin(self, shape, name, rig, bones):
+        """Bend the shape, or let the viewer do it for every frame."""
+        number = {b: i for i, b in enumerate(bones)}
+        rows = []
+        for row in shape.weights:
+            row = sorted(((w, number[b]) for b, w in row if b in number),
+                         reverse=True)[:4]
+            total = sum(w for w, _b in row) or 1.0
+            rows.append([(b, w / total) for w, b in row])
+        if self._pose_moves(rig) and len(self.frames) > 1:
+            index, weight, mats = array("H"), array("f"), array("f")
+            for row in rows:
+                row = row + [(0, 0.0)] * (4 - len(row))
+                index.extend(b for b, _w in row)
+                weight.extend(w for _b, w in row)
+            for frame in self.frames:
+                for M in self._bone_matrices(name, rig, bones, frame):
+                    for r in M[:3]:
+                        mats.extend(r)
+            return {"bones": len(bones), "bi": _packed(index),
+                    "bw": _packed(weight), "bm": _packed(mats)}
+        mats = self._bone_matrices(name, rig, bones, None)
+        for i, row in enumerate(rows):
+            if row:
+                v = shape.verts[i]
+                moved = [(w, _m4_apply(mats[b], v)) for b, w in row]
+                shape.verts[i] = tuple([sum([w * p[a] for w, p in moved])
+                                        for a in (0, 1, 2)])
+        return {}
+
+    # -- Geometry --------------------------------------------------------
+    def geometry(self, info):
+        """Number of the geometry of an object, None without one."""
+        kind, data = info["bpy_type"], info.get("data_name")
+        rig = self._rig(info)
+        alone = info.get("modifiers") or rig or kind == "META"
+        key = (kind, data, info["name"] if alone else None)
+        if key in self._geom_of:
+            return self._geom_of[key]
+        self._geom_of[key] = None
+        extra, shape, bones = {}, None, ()
+        curve = self.exp.curves.get(data)
+        if kind == "MESH" and self.exp.meshes.get(data):
+            mesh = self.exp.meshes[data]
+            shape = self._mesh_shape(mesh, info)
+            if rig and shape:
+                bones, shape.weights = self._weights(mesh, rig)
+        elif kind == "FONT" and curve:
+            extra["text"], shape = self._text(curve), _Shape()
+        elif kind in ("CURVE", "SURFACE") and curve:
+            shape = (self._surface_shape if kind == "SURFACE"
+                     else self._curve_shape)(info, curve)
+        elif kind == "META":
+            shape = self._meta_shape(info)
+        elif kind not in ("MESH", "EMPTY", "ARMATURE", "CAMERA", "LIGHT",
+                          "LATTICE", "SPEAKER", "LIGHT_PROBE"):
+            self.note("hair curves, point clouds, volumes and grease pencil",
+                      info["name"])
+        if shape is None:
+            if any(m.get("bpy_type") == "NODES"
+                   for m in info.get("modifiers") or ()):
+                self.note("Geometry Nodes", info["name"])
+            return None
+        shape = self._modified(shape, info, rig)
+        if shape.weights is not None:
+            extra.update(self._skin(shape, info["name"], rig, bones))
+        if not shape.faces and not shape.lines and "text" not in extra:
+            return None
+        self._geom_of[key] = len(self.geoms)
+        self.geoms.append((shape, extra))
+        return self._geom_of[key]
+
+    def _mesh_shape(self, mesh, info):
+        verts, polys = mesh.get("verts") or [], mesh.get("polys") or []
+        if not verts:
+            return None
+        count = len(verts)
+        numbers = mesh.get("material_indices") or [0] * len(polys)
+        flat = mesh.get("sharp_face") or [0] * len(polys)
+        shape = _Shape(verts, polys, [
+            m * 2 + (0 if s else 1) for m, s in zip(numbers, flat)])
+        if any("t" in self._look(m) for m in self._materials(info)):
+            layers = mesh.get("uv_layers") or ()
+            active = (mesh.get("active") or {}).get("render_uv")
+            uv = next((u for n, u in layers if n == active),
+                      layers[0][1] if layers else None)
+            if uv and len(uv) == sum(map(len, polys)):
+                shape.uvs, i = [], 0
+                for p in polys:
+                    shape.uvs.append(uv[i:i + len(p)])
+                    i += len(p)
+        good = [k for k, p in enumerate(polys) if len(p) > 2
+                and min(p) >= 0 and max(p) < count]
+        if len(good) != len(polys):
+            shape.faces = [polys[k] for k in good]
+            shape.tags = [shape.tags[k] for k in good]
+            if shape.uvs:
+                shape.uvs = [shape.uvs[k] for k in good]
+        edges = mesh.get("edges") or {}
+        shape.lines = [p for p in edges.get("loose") or () if max(p) < count]
+        shape.sharp = {p for p, v in (edges.get("data") or {}).get(
+            "crease_edge", {}).items() if v > 0.7}
+        keys = {k["name"]: k for k in mesh.get("shape_keys") or ()}
+        for key in keys.values():
+            value = key.get("value") or 0.0
+            if not value or key.get("mute"):
+                continue
+            base = dict((keys.get(key.get("relative")) or {}).get("points")
+                        or ())
+            for i, co in key.get("points") or ():
+                if i < count:
+                    rest, v = base.get(i, verts[i]), shape.verts[i]
+                    shape.verts[i] = tuple([
+                        v[a] + value * (co[a] - rest[a]) for a in (0, 1, 2)])
+        return shape
+
+    def _modified(self, shape, info, rig):
+        """Apply the modifiers that shape an object the most."""
+        for mod in info.get("modifiers") or ():
+            kind, refs = mod.get("bpy_type"), mod.get("refs") or {}
+            if dict(mod.get("fields") or ()).get("show_viewport") is False \
+                    or kind in self.MINOR:
+                continue
+            done = {"MIRROR": self._mirror, "ARRAY": self._array,
+                    "SOLIDIFY": self._solidify, "SCREW": self._screw,
+                    "SUBSURF": self._subsurf}.get(kind)
+            if kind == "ARMATURE" and rig and refs.get("object") == rig:
+                continue  # done after the others
+            if kind == "NODES" and "by angle" in str(
+                    refs.get("node_group")).lower():
+                continue
+            if done is None or info["bpy_type"] == "FONT":
+                self.note("Geometry Nodes" if kind == "NODES" else str(
+                    kind).replace("_", " ").capitalize() + " modifiers",
+                    info["name"])
+            elif shape.faces or shape.lines:
+                shape = done(shape, info, mod.get("props") or {}, refs)
+        return shape
+
+    def _seen_from(self, info, refs):
+        """Matrix of the object a modifier refers to, in the space of this
+        object; None if it refers to none."""
+        other = next((n for n in refs.values() if n in self.objects), None)
+        return _m4_mul(_m4_inv(self.world(info["name"])),
+                       self.world(other)) if other else None
+
+    def _mirror(self, shape, info, props, refs):
+        flag = int_val(props.get("flag"))
+        M = self._seen_from(info, refs) or _m4_identity()
+        names = {}
+        for b in {b for row in shape.weights or () for b, _w in row}:
+            for a, c in ((".L", ".R"), (".l", ".r"), ("_L", "_R"),
+                         ("_l", "_r"), ("Left", "Right"), ("left", "right")):
+                for x, y in ((a, c), (c, a)):
+                    if b.endswith(x) or (len(x) > 2 and x in b):
+                        names[b] = b.replace(x, y)
+        for axis in (0, 1, 2):
+            if not flag & (8 << axis) or len(shape.faces) > self.max_faces:
+                continue
+            S = _m4_mul(_m4_scaled(M, [-1.0 if a == axis else 1.0
+                                       for a in (0, 1, 2)]), _m4_inv(M))
+            count = len(shape.verts)
+            shape.copy(S, 1, names)
+            if flag & 128:  # do not merge
+                continue
+            near = float(props.get("tolerance") or 0.001) * 2 + 1e-9
+            same = {i + count: i for i in range(count) if math.dist(
+                shape.verts[i], shape.verts[i + count]) <= near}
+            if same:
+                keep = [i for i in range(2 * count) if i not in same]
+                new = {i: n for n, i in enumerate(keep)}
+                new.update({i: new[k] for i, k in same.items()})
+                shape.verts = [shape.verts[i] for i in keep]
+                if shape.weights is not None:
+                    shape.weights = [shape.weights[i] for i in keep]
+                shape.faces = [[new[i] for i in f] for f in shape.faces]
+                shape.lines = [(new[a], new[b]) for a, b in shape.lines]
+                shape.sharp = {tuple(sorted((new[a], new[b])))
+                               for a, b in shape.sharp}
+        return shape
+
+    def _array(self, shape, info, props, refs):
+        kinds, step = int_val(props.get("offset_type")), [0.0, 0.0, 0.0]
+        if kinds & 1:
+            step = _v3(props.get("offset"), (0, 0, 0))
+        if kinds & 2:
+            for a, ratio in enumerate(_v3(props.get("scale"), (1, 0, 0))):
+                values = [v[a] for v in shape.verts]
+                step[a] += ratio * (max(values) - min(values))
+        M, count = _m4_move(step), int_val(props.get("count"), 1)
+        other = self._seen_from(info, {k: v for k, v in refs.items()
+                                       if k.startswith("offset")})
+        if kinds & 4 and other:
+            M = _m4_mul(M, other)
+        length, fit = math.dist(step, (0, 0, 0)), int_val(
+            props.get("fit_type"))
+        if fit == 1 and length > 1e-6:
+            count = int(float(props.get("length") or 0) / length + 1e-3) + 1
+        elif fit == 2:
+            self.note("arrays along a curve", info["name"])
+        shape.copy(M, min(count, 10000, max(1, self.max_faces // max(
+            1, len(shape.faces)))) - 1)
+        return shape
+
+    def _solidify(self, shape, info, props, refs):
+        if not shape.faces or len(shape.faces) > self.max_faces // 2:
+            return shape
+        thick = float(props.get("offset") or 0.0)
+        side = float(props.get("offset_fac") or 0.0)
+        normals, count = shape.normals(), len(shape.verts)
+        verts, faces, tags = shape.verts, shape.faces, shape.tags
+        shape.verts = [
+            (v[0] + n[0] * h, v[1] + n[1] * h, v[2] + n[2] * h)
+            for h in ((1 + side) / 2 * thick, -(1 - side) / 2 * thick)
+            for v, n in zip(verts, normals)]
+        border = {}
+        for f, face in enumerate(faces):
+            for k, i in enumerate(face):
+                j = face[k - 1]
+                if border.pop((i, j), None) is None:
+                    border[j, i] = f, k
+        uvs = shape.uvs
+        shape.faces = faces + [[i + count for i in f[::-1]] for f in faces]
+        shape.tags = tags * 2
+        if uvs is not None:
+            shape.uvs = uvs + [u[::-1] for u in uvs]
+        if int_val(props.get("flag"), 1) & 1:
+            for (a, b), (f, k) in border.items():
+                shape.faces.append([b, a, a + count, b + count])
+                shape.tags.append(tags[f] & ~1)
+                if uvs is not None:
+                    u, v = uvs[f][k - 1], uvs[f][k]
+                    shape.uvs.append([v, u, u, v])
+        if shape.weights is not None:
+            shape.weights = shape.weights * 2
+        return shape
+
+    def _screw(self, shape, info, props, refs):
+        axis = min(2, max(0, int_val(props.get("axis"), 2)))
+        steps = max(1, min(int_val(props.get("steps"), 16), 512))
+        angle = float(props.get("angle") or 0.0)
+        rise = float(props.get("screw_ofs") or 0.0)
+        turns = max(1, min(int_val(props.get("iter"), 1), 64))
+        M = self._seen_from(info, refs) or _m4_identity()
+        edges = shape.lines or list({
+            (min(p), max(p)) for f in shape.faces
+            for p in zip(f, list(f[1:]) + list(f[:1]))})
+        if len(edges) * steps * turns > self.max_faces:
+            return shape
+        near = {}
+        for e, pair in enumerate(edges):
+            for i in pair:
+                near.setdefault(i, []).append(e)
+        used, line = set(), []  # one direction for all edges of a line
+        for i in sorted(near, key=lambda i: len(near[i]) != 1):
+            for _ in near[i]:
+                j = i
+                while True:
+                    e = next((e for e in near[j] if e not in used), None)
+                    if e is None:
+                        break
+                    used.add(e)
+                    a, b = edges[e]
+                    line.append((j, b if a == j else a))
+                    j = line[-1][1]
+        closed = not rise and abs(abs(angle) - 2 * math.pi) < 1e-4
+        rows = steps if closed else steps * turns + 1
+        new, count, back = _Shape(), len(shape.verts), _m4_inv(M)
+        for r in range(rows):
+            shift = [rise * r / steps if a == axis else 0.0 for a in (0, 1, 2)]
+            T = _m4_mul(M, _m4_mul(_m4_mul(_m4_move(shift), _rot_axis_mat(
+                axis, angle * r / steps)), back))
+            new.verts += [_m4_apply(T, v) for v in shape.verts]
+        for r in range(rows if closed else rows - 1):
+            a, b = r * count, (r + 1) % rows * count
+            new.faces += [[i + a, j + a, j + b, i + b] for i, j in line]
+        smooth = int(bool(int_val(props.get("flag")) & 32))
+        new.tags = [(shape.tags[0] & ~1 if shape.tags else 0)
+                    | smooth] * len(new.faces)
+        return new
+
+    def _subsurf(self, shape, info, props, refs):
+        for _ in range(max(0, min(6, int_val(props.get("levels"), 1)))):
+            if sum(map(len, shape.faces)) > min(150000, self.max_faces):
+                break
+            shape = _subdivide(shape, int_val(props.get("subdivType")) == 1)
+        return shape
+
+    # -- Curves, surfaces, metaballs, texts --------------------------------
+    @staticmethod
+    def _spline_points(spline, props):
+        """Points of a spline: [(position, radius, tilt)], cyclic."""
+        pts, cyclic = spline["points"], bool(spline["flagu"] & 1)
+        steps = max(1, min(64, int_val(dict(spline["fields"]).get(
+            "resolution_u"), int_val(props.get("resolu"), 12))))
+        rt = [(1.0 if p.get("radius") is None else p["radius"],
+               p.get("tilt") or 0.0) for p in pts]
+        if spline["kind"] == "NURBS":
+            co = [p["co"] for p in pts]
+            return [(_nurbs_point(co, row),
+                     sum(rt[i][0] * w for i, w in row),
+                     sum(rt[i][1] * w for i, w in row))
+                    for row in _nurbs_weights(
+                        len(pts), spline["orderu"], spline["flagu"],
+                        steps)], cyclic
+        if spline["kind"] != "BEZIER":
+            return [(tuple(p["co"][:3]), *q) for p, q in zip(pts, rt)], cyclic
+        out = []
+        for k, p in enumerate(pts):
+            if k == len(pts) - 1 and not cyclic:
+                out.append((tuple(p["co"]), *rt[k]))
+                break
+            q, s = pts[(k + 1) % len(pts)], rt[(k + 1) % len(pts)]
+            # two "Vector" handles make a straight line
+            n = 1 if p["h2"] == 2 and q["h1"] == 2 else steps
+            for t in (i / n for i in range(n)):
+                u = 1.0 - t
+                f = (u * u * u, 3 * u * u * t, 3 * u * t * t, t * t * t)
+                out.append((tuple(
+                    p["co"][a] * f[0] + p["hr"][a] * f[1] + q["hl"][a] * f[2]
+                    + q["co"][a] * f[3] for a in (0, 1, 2)),
+                    rt[k][0] * u + s[0] * t, rt[k][1] * u + s[1] * t))
+        return out, cyclic
+
+    def _profile(self, curve, filled):
+        """Cross-section of a curve: [(sideways, up)], closed."""
+        props = curve["props"]
+        depth = float(props.get("ext2") or 0)
+        high = float(props.get("ext1") or 0)
+        other = dict(curve["fields"]).get("bevel_object")
+        other = self.objects.get(getattr(other, "name", None)) or {}
+        shape = self.exp.curves.get(other.get("data_name"))
+        if shape and shape["splines"] and shape is not curve:
+            pts, closed = self._spline_points(shape["splines"][0],
+                                              shape["props"])
+            scale = _v3(other.get("scale"), (1, 1, 1))
+            return [(p[0] * scale[0], p[1] * scale[1])
+                    for p, _r, _t in pts], closed
+        if depth <= 0:
+            return ([(0.0, -high), (0.0, high)] if high > 0 else []), False
+        half = 2 + min(32, int_val(props.get("bevresol"), 4))
+        arc = [(depth * math.sin(math.pi / 2 * k / half),
+                depth * math.cos(math.pi / 2 * k / half))
+               for k in range(half + 1)]
+        right = [(x, y + high) for x, y in arc] + [
+            (x, -y - high) for x, y in arc[::-1]][0 if high else 1:]
+        if filled:
+            return right, False
+        return right + [(-x, y) for x, y in right[::-1]][1:-1], True
+
+    def _curve_shape(self, info, curve):
+        props = curve["props"]
+        flag = int_val(props.get("flag"))
+        flat = not flag & 1
+        filled = flat and flag & 6
+        profile, closed = self._profile(curve, filled)
+        lines, shape = [], _Shape()
+        for spline in curve["splines"]:
+            pts, cyclic = self._spline_points(spline, props)
+            if flat:
+                pts = [((p[0], p[1], 0.0), r, t) for p, r, t in pts]
+            pts = [p for k, p in enumerate(pts)
+                   if k == 0 or math.dist(p[0], pts[k - 1][0]) > 1e-7]
+            if len(pts) > 1:
+                lines.append((int_val(spline.get("mat_nr")) * 2 + 1, pts,
+                              cyclic, [p[0] for p in pts]))
+        outlines = [li[3] for li in lines if filled and li[2]]
+        if sum(map(len, outlines)) > 8000:
+            self.note("the area of very detailed curves", info["name"])
+            outlines = []
+        depths = dict(zip(map(id, outlines), _depths(outlines)))
+        for tag, pts, cyclic, line in lines:
+            if profile:
+                # the bevel goes outwards, in holes inwards
+                side = -1.0 if filled and cyclic and (_area(line) < 0) != bool(
+                    depths.get(id(line), 0) % 2) else 1.0
+                self._tube(shape, pts, cyclic, profile, closed, tag,
+                           flag & 16384, flat, side)
+            elif id(line) not in depths:
+                base = len(shape.verts)
+                shape.verts += line
+                shape.lines += [(base + k, base + k + 1)
+                                for k in range(len(line) - 1)]
+                if cyclic:
+                    shape.lines.append((base + len(line) - 1, base))
+        high = float(props.get("ext1") or 0) + float(props.get("ext2") or 0)
+        sides = [z for bit, z in ((2, high), (4, -high)) if flag & bit]
+        for tag in {li[0] for li in lines}:
+            loops = [li[3] for li in lines
+                     if li[0] == tag and id(li[3]) in depths]
+            for area in _fill_outlines(loops):
+                for z in sides if high else sides[:1]:
+                    shape.add([(p[0], p[1], z) for p in area],
+                              [list(range(len(area)))], tag & ~1)
+        if dict(curve["fields"]).get("taper_object"):
+            self.note("tapered curves", info["name"])
+        return shape
+
+    @staticmethod
+    def _tube(shape, pts, cyclic, profile, closed, tag, caps, flat, side):
+        """Sweep the profile along a line."""
+        n, m = len(pts), len(profile)
+        line = [p[0] for p in pts]
+        ways = [_unit(_sub(line[(k + 1) % n], line[k]), None)
+                for k in range(n)]
+        if not cyclic or ways[-1] is None:
+            ways[-1] = ways[-2]
+        tangents = [_unit([a + b for a, b in zip(
+            ways[k - 1] if k or cyclic else ways[k], ways[k])], ways[k])
+            for k in range(n)]
+
+        def turned(v, a, b):
+            """The vector v after the turn from direction a to b."""
+            axis = _cross(a, b)
+            if not any(axis):
+                return v
+            return _m4_apply(_axisangle_mat(axis, math.atan2(
+                math.sqrt(_dot(axis, axis)), _dot(a, b))), v)
+        first = tangents[0]
+        ups = [_unit(_cross(_cross(first, (0.0, 0.0, 1.0)), first),
+                     (0.0, 1.0, 0.0))]
+        for k in range(1, n):
+            ups.append(ups[0] if flat else turned(
+                ups[-1], tangents[k - 1], tangents[k]))
+        twist = 0.0
+        if cyclic and not flat:  # close the ring without a jump
+            end = turned(ups[-1], tangents[-1], first)
+            twist = math.atan2(_dot(_cross(end, ups[0]), first),
+                               _dot(end, ups[0]))
+        verts, faces = [], []
+        for k, (p, radius, tilt) in enumerate(pts):
+            t, u = tangents[k], ups[k]
+            if twist or tilt:
+                u = _m4_apply(_axisangle_mat(t, twist * k / n + tilt), u)
+            s = _cross(t, u)
+            for x, y in profile:
+                x, y = x * radius * side, y * radius
+                verts.append((p[0] + s[0] * x + u[0] * y,
+                              p[1] + s[1] * x + u[1] * y,
+                              p[2] + s[2] * x + u[2] * y))
+        for k in range(n if cyclic else n - 1):
+            a, b = k * m, (k + 1) % n * m
+            for j in range(m if closed else m - 1):
+                i = (j + 1) % m
+                faces.append([a + j, a + i, b + i, b + j])
+        shape.add(verts, faces, tag)
+        if closed and caps and not cyclic:
+            shape.add(verts[:m], [list(range(m))], tag & ~1)
+            shape.add(verts[-m:], [list(range(m))], tag & ~1)
+
+    def _surface_shape(self, info, curve):
+        shape = _Shape()
+        for spline in curve["splines"]:
+            nu, nv = spline["pntsu"], spline["pntsv"]
+            points = [p["co"] for p in spline["points"]]
+            fields = dict(spline["fields"])
+            if nv < 2 or nu < 2 or len(points) < nu * nv:
+                line = self._spline_points(spline, curve["props"])[0]
+                base = len(shape.verts)
+                shape.verts += [p[0] for p in line]
+                shape.lines += [(base + k, base + k + 1)
+                                for k in range(len(line) - 1)]
+                continue
+            rows = _nurbs_weights(nu, spline["orderu"], spline["flagu"],
+                                  int_val(fields.get("resolution_u"), 4))
+            cols = _nurbs_weights(nv, spline["orderv"], spline["flagv"],
+                                  int_val(fields.get("resolution_v"), 4))
+            verts = [_nurbs_point(points, [
+                (i + j * nu, a * b) for j, b in col for i, a in row])
+                for col in cols for row in rows]
+            n, m = len(rows), len(cols)
+            shape.add(verts, [
+                [j * n + i, j * n + (i + 1) % n,
+                 (j + 1) % m * n + (i + 1) % n, (j + 1) % m * n + i]
+                for j in range(m if spline["flagv"] & 1 else m - 1)
+                for i in range(n if spline["flagu"] & 1 else n - 1)],
+                int_val(spline.get("mat_nr")) * 2 + 1)
+        return shape
+
+    def _balls(self, info):
+        """Elements of the metaballs that form one surface with an object:
+        those with the same name in front of the number. The surface belongs
+        to the first of them."""
+        base = info["name"].split(".")[0]
+        family = [o for o in self.objects.values() if o["bpy_type"] == "META"
+                  and o["name"].split(".")[0] == base]
+        if info is not min(family, key=lambda o: (len(o["name"]), o["name"])):
+            return [], 0.0
+        balls, limit = [], 0.6
+        back = _m4_inv(self.world(info["name"]))
+        for ob in family:
+            data = self.exp.simple_data.get(("META", ob["data_name"])) or {}
+            if ob is info:
+                limit = float((data.get("props") or {}).get("thresh") or 0.6)
+            T = _m4_mul(back, self.world(ob["name"]))
+            for element in data.get("elements") or ():
+                e = dict(element)
+                if e.get("hide"):
+                    continue
+                M = _m4_mul(T, _m4_mul(_m4_move(e.get("co") or (0, 0, 0)),
+                                       _quat_mat(e.get("rotation")
+                                                 or (1, 0, 0, 0))))
+                kind = e.get("type", "BALL")
+                size = [float(e.get("size_" + c, 1.0)) for c in "xyz"]
+                used = {"CAPSULE": 1, "PLANE": 2, "CUBE": 3}.get(kind, 0)
+                balls.append((
+                    _m4_inv(M), M, float(e.get("radius", 1.0)) or 1.0,
+                    [s if a < used else 0.0 for a, s in enumerate(size)],
+                    [s or 1.0 for s in size] if kind == "ELLIPSOID"
+                    else [1.0] * 3,
+                    float(e.get("stiffness", 2.0))
+                    * (-1 if e.get("use_negative") else 1)))
+        return balls, limit
+
+    def _meta_shape(self, info):
+        balls, limit = self._balls(info)
+        low, high = [1e30] * 3, [-1e30] * 3
+        for _i, M, radius, half, stretch, strength in balls:
+            for a in (0, 1, 2) if strength > 0 else ():
+                reach = sum(abs(M[a][b]) * (radius * stretch[b] + half[b])
+                            for b in (0, 1, 2))
+                low[a] = min(low[a], M[a][3] - reach)
+                high[a] = max(high[a], M[a][3] + reach)
+        if low[0] > high[0]:
+            return None
+
+        def field(p):
+            total = -limit
+            for inverse, _M, radius, half, stretch, strength in balls:
+                q = _m4_apply(inverse, p)
+                d = 1.0
+                for a in (0, 1, 2):
+                    x = max(0.0, abs(q[a]) - half[a]) / stretch[a] / radius
+                    d -= x * x
+                if d > 0:
+                    total += d * d * d * strength
+            return total
+        cell = max(h - lo for h, lo in zip(high, low)) / 34 or 1.0
+        n = [int((h - lo) / cell) + 3 for h, lo in zip(high, low)]
+        start = [lo - cell for lo in low]
+        grid = {(x, y, z): field((start[0] + x * cell, start[1] + y * cell,
+                                  start[2] + z * cell))
+                for x in range(n[0]) for y in range(n[1])
+                for z in range(n[2])}
+        # one vertex per cell on the surface, one face per edge through it
+        shape, at = _Shape(), {}
+        corners = [(x, y, z) for x in (0, 1) for y in (0, 1) for z in (0, 1)]
+        pairs = [(a, b) for a in corners for b in corners
+                 if a < b and sum(i != j for i, j in zip(a, b)) == 1]
+        for x, y, z in grid:
+            if x == n[0] - 1 or y == n[1] - 1 or z == n[2] - 1:
+                continue
+            v = {c: grid[x + c[0], y + c[1], z + c[2]] for c in corners}
+            hits = []
+            for a, b in pairs:
+                if (v[a] > 0) != (v[b] > 0):
+                    t = v[a] / (v[a] - v[b])
+                    hits.append([i + (j - i) * t for i, j in zip(a, b)])
+            if hits:
+                at[x, y, z] = len(shape.verts)
+                shape.verts.append(tuple(
+                    start[a] + cell * (g + sum(h[a] for h in hits)
+                                       / len(hits))
+                    for a, g in enumerate((x, y, z))))
+        axes = ((1, 0, 0), (0, 1, 0), (0, 0, 1))
+        for x, y, z in at:
+            for a in (0, 1, 2):
+                s, b, c = axes[a], axes[a - 2], axes[a - 1]
+                inner = grid[x, y, z] > 0
+                if inner == (grid[x + s[0], y + s[1], z + s[2]] > 0):
+                    continue
+                face = [at.get((x - i * b[0] - j * c[0],
+                                y - i * b[1] - j * c[1],
+                                z - i * b[2] - j * c[2]))
+                        for i, j in ((0, 0), (1, 0), (1, 1), (0, 1))]
+                if None not in face:
+                    shape.faces.append(face if inner else face[::-1])
+                    shape.tags.append(1)
+        return shape
+
+    @staticmethod
+    def _text(curve):
+        """A text is drawn by the browser with its own font."""
+        props, fields = curve["props"], dict(curve["fields"])
+        return {"s": (curve.get("body") or "")[:20000],
+                "size": float(props.get("fsize") or 1.0),
+                "ax": fields.get("align_x", "LEFT"),
+                "ay": fields.get("align_y", "TOP_BASELINE"),
+                "line": float(props.get("linedist") or 1.0),
+                "gap": float(props.get("spacing") or 1.0),
+                "x": float(props.get("xof") or 0.0),
+                "y": float(props.get("yof") or 0.0),
+                "box": list((curve.get("boxes") or [(0, 0, 0, 0)])[0])}
+
+    # -- Materials ---------------------------------------------------------
+    def _materials(self, info):
+        """Names of the materials in the slots of an object."""
+        name = info.get("data_name")
+        data = (self.exp.meshes.get(name) if info["bpy_type"] == "MESH" else
+                self.exp.simple_data.get(("META", name))
+                if info["bpy_type"] == "META" else
+                self.exp.curves.get(name)) or {}
+        names = list(data.get("materials") or ())
+        own = info.get("materials_obj") or ()
+        for i, on_object in enumerate(info.get("material_links") or ()):
+            if on_object and i < len(own):
+                names += [None] * (i + 1 - len(names))
+                names[i] = own[i]
+        return names or [None]
+
+    def _look(self, name):
+        """Surface of a material: c color (linear), a opacity, m metallic,
+        r roughness, e glow; t number of the image, s its scale."""
+        if name in self._look_of:
+            return self.looks[self._look_of[name]]
+        look = {"c": [0.8, 0.8, 0.8], "a": 1.0, "m": 0.0, "r": 0.5, "e": 0.0}
+        info = self.exp.materials.get(name)
+        if info:
+            try:
+                self._read_look(info, look)
+            except (KeyError, IndexError, TypeError, ValueError):
+                pass  # unusual node tree: keep the plain color
+        for k, v in look.items():
+            look[k] = [round(x, 4) for x in v] if isinstance(v, list) else (
+                round(v, 4) if isinstance(v, float) else v)
+        self._look_of[name] = len(self.looks)
+        self.looks.append(look)
+        return look
+
+    def _read_look(self, info, look):
+        if info.get("diffuse_color"):
+            look["c"] = [float(v) for v in info["diffuse_color"][:3]]
+        tree = info.get("nodetree") or {}
+        nodes = {n["name"]: n for n in tree.get("nodes") or ()}
+        if info.get("use_nodes") is False or not nodes:
+            return
+        links = {}
+        for a, _i, b, j in tree.get("links") or ():
+            links[b, j] = nodes.get(a)
+
+        def source(node, *names):
+            """(value, linked node) of the first input with such a name."""
+            for i, sock in enumerate(node["inputs"]):
+                if sock["name"] in names:
+                    return sock.get("default"), links.get((node["name"], i))
+            return None, None
+
+        def number(node, default, *names):
+            value, linked = source(node, *names)
+            return default if linked or value is None else float(value)
+
+        def color(value, node, depth=0):
+            """Mean color of what is connected to an input."""
+            if node is None or depth > 12:
+                return [float(v) for v in value[:3]] if isinstance(
+                    value, (tuple, list)) else [float(value or 0.0)] * 3
+            kind, fields = node["idname"], dict(node["fields"])
+            if kind == "ShaderNodeTexImage":
+                image = self._image(getattr(fields.get("image"), "name", None))
+                if image is not None and "t" not in look:
+                    look["t"] = image
+                    vector = source(node, "Vector")[1]
+                    if vector and vector["idname"] == "ShaderNodeMapping":
+                        look["s"] = [float(v) for v in source(
+                            vector, "Scale")[0][:2]]
+                return [1.0, 1.0, 1.0] if image is not None else [0.5] * 3
+            if kind.startswith("ShaderNodeTex"):
+                self.note("patterns of procedural textures", info["name"])
+            if kind == "ShaderNodeRGB":
+                return [float(v) for v in node["outputs"][0]["default"][:3]]
+            if kind == "ShaderNodeValToRGB" and node.get("ramp"):
+                found = [s[1] for s in node["ramp"]["stops"]]
+            else:
+                found = [color(sock.get("default"),
+                               links.get((node["name"], i)), depth + 1)
+                         for i, sock in enumerate(node["inputs"])
+                         if sock.get("type") == 2]
+            if not found:
+                return [0.5, 0.5, 0.5]
+            if fields.get("blend_type") == "MULTIPLY":
+                return [math.prod(f[a] for f in found) for a in (0, 1, 2)]
+            return [sum(f[a] for f in found) / len(found) for a in (0, 1, 2)]
+
+        def shade(node, depth=0):
+            """[color, opacity, metallic, roughness, glow] of a shader."""
+            kind = node["idname"] if node else ""
+            if depth > 12 or not node:
+                return [[0.0] * 3, 1.0, 0.0, 0.5, 0.0]
+            if kind in ("ShaderNodeMixShader", "ShaderNodeAddShader"):
+                parts = [shade(links.get((node["name"], i)), depth + 1)
+                         for i, sock in enumerate(node["inputs"])
+                         if sock["name"] == "Shader"]
+                f = number(node, 0.5, "Fac", "Factor")
+                if kind == "ShaderNodeAddShader":
+                    f = 0.5
+                (c, *x), (d, *y) = parts[:2]
+                return [[p * (1 - f) + q * f for p, q in zip(c, d)],
+                        *(p * (1 - f) + q * f for p, q in zip(x, y))]
+            rough = number(node, 0.5, "Roughness")
+            if kind == "ShaderNodeBsdfPrincipled":
+                c = color(*source(node, "Base Color"))
+                a = number(node, 1.0, "Alpha") * (1.0 - 0.7 * number(
+                    node, 0.0, "Transmission Weight", "Transmission"))
+                glow = min(1.0, number(node, 0.0, "Emission Strength"))
+                e = color(*source(node, "Emission Color", "Emission"))
+                if glow > 0 and max(e) > 0:
+                    c = [p * (1 - glow) + q * glow for p, q in zip(c, e)]
+                else:
+                    glow = 0.0
+                return [c, a, number(node, 0.5, "Metallic"), rough, glow]
+            if source(node, "Color") == (None, None):  # groups and others
+                return [look["c"], 1.0, 0.0, 0.5, 0.0]
+            c = color(*source(node, "Color"))
+            if kind == "ShaderNodeEmission":
+                return [c, 1.0, 0.0, 0.5, 1.0]
+            return [c, {"ShaderNodeBsdfTransparent": 0.0,
+                        "ShaderNodeBsdfGlass": 0.35,
+                        "ShaderNodeBsdfRefraction": 0.35}.get(kind, 1.0),
+                    float(kind in ("ShaderNodeBsdfGlossy",
+                                   "ShaderNodeBsdfAnisotropic",
+                                   "ShaderNodeBsdfMetallic")), rough, 0.0]
+        out = [n for n in nodes.values()
+               if n["idname"] == "ShaderNodeOutputMaterial"]
+        out.sort(key=lambda n: not dict(n["fields"]).get("is_active_output"))
+        shader = source(out[0], "Surface")[1] if out else None
+        if shader:
+            look["c"], look["a"], look["m"], look["r"], look["e"] = shade(
+                shader)
+
+    def _image(self, name):
+        """Number of an image that the browser can show."""
+        if name not in self._image_of:
+            self._image_of[name] = None
+            data = (self.exp.images.get(name) or {}).get("packed") or b""
+            kind = ("png" if data[:4] == b"\x89PNG" else
+                    "jpeg" if data[:2] == b"\xff\xd8" else
+                    "webp" if data[:4] == b"RIFF" and data[8:12] == b"WEBP"
+                    else "bmp" if data[:2] == b"BM" else None)
+            if kind and len(data) + sum(map(len, self.images)) < 60000000:
+                self._image_of[name] = len(self.images)
+                self.images.append(f"data:image/{kind};base64,"
+                                   + base64.b64encode(data).decode("ascii"))
+            elif name:
+                self.note("images that are not packed into the file or not "
+                          "in PNG, JPEG or WebP format", name)
+        return self._image_of[name]
+
+    # -- Result ------------------------------------------------------------
+    def _add(self, name, chain):
+        """Add an object; chain: the collection instances around it."""
+        info = self.objects.get(name)
+        if info is None or len(chain) > 8 or len(self.items) >= self.MAX_ITEMS:
+            return
+        fields = dict(info.get("fields") or ())
+        kind = fields.get("instance_type")
+        group = getattr(fields.get("instance_collection"), "name", None)
+        if kind == "COLLECTION" and group in self.exp.collections:
+            shift = dict(self.exp.collections[group]["fields"]).get(
+                "instance_offset") or (0, 0, 0)
+            inner, todo, done = {}, [group], set()
+            while todo:
+                col = todo.pop()
+                if col in self.exp.collections and col not in done:
+                    done.add(col)
+                    inner.update(dict.fromkeys(
+                        self.exp.collections[col]["objects"]))
+                    todo += self.exp.collections[col]["children"]
+            for child in inner:
+                if not self.objects.get(child, {}).get("hide_viewport"):
+                    self._add(child, chain + ((name, tuple(
+                        -float(v) for v in shift)),))
+        elif kind in ("VERTS", "FACES"):
+            self.note("copies on vertices or faces", name)
         try:
-            _cum_v = 0
-            for _tv2, _addr in sorted(_mesh_cands, key=lambda t: -t[0]):
-                try:
-                    exp.extract_mesh(bf._from_address(_addr))
-                    _cum_v += int(_tv2 or 0)
-                except Exception:
-                    unreadable += 1
-                if _cum_v >= _env_int("BLEND2CODE_ANALYZE_MAX_VERTS", 1500000):
-                    break
-            # Read materials (colors for the preview)
-            for _h2, _o2 in bf.blocks:
-                if tn[structs[_h2.sdna][0]] != "Material":
-                    continue
-                try:
-                    exp.extract_material(bf._from_address(_h2.addr))
-                except Exception:
-                    unreadable += 1
-            # Read actions (animation preview)
-            for _h3, _o3 in bf.blocks:
-                if tn[structs[_h3.sdna][0]] != "bAction":
-                    continue
-                try:
-                    exp.extract_action(bf._from_address(_h3.addr))
-                except Exception:
-                    unreadable += 1
-            # Minimal object infos first, so previews use world transforms
-            for _h, _o in bf.blocks:
-                if tn[structs[_h.sdna][0]] != "Object":
-                    continue
-                try:
-                    _ob = bf._from_address(_h.addr)
-                    _ppar = ptr_of(_ob, "parent")
-                    exp.objects_info.append({
-                        "name": obj_name(safe_get(_ob, "id")),
-                        "bpy_type": OBJ_TYPE_MAP.get(int_val(safe_get(_ob, "type"))) or "EMPTY",
-                        "data_name": obj_name(safe_get(_ob, "data")) or None,
-                        "loc": tuple(safe_get(_ob, "loc") or (0, 0, 0)),
-                        "rot": tuple(safe_get(_ob, "rot") or (0, 0, 0)),
-                        "quat": tuple(safe_get(_ob, "quat") or (1, 0, 0, 0)),
-                        "rotmode": int_val(safe_get(_ob, "rotmode"), 1),
-                        "rot_axis": tuple(safe_get(_ob, "rotAxis") or (0, 0, 1)),
-                        "rot_angle": safe_get(_ob, "rotAngle") or 0.0,
-                        "dloc": tuple(safe_get(_ob, "dloc") or (0, 0, 0)),
-                        "drot": tuple(safe_get(_ob, "drot") or (0, 0, 0)),
-                        "dsize": tuple(safe_get(_ob, "dscale") or (1, 1, 1)),
-                        "scale": tuple(safe_get(_ob, "size") or (1, 1, 1)),
-                        "parent_name": (exp.reader.name_from_ptr(_ppar) if _ppar else None),
-                        "action_name": (lambda _adt2: (obj_name(exp.reader.obj_from_addr(ptr_of(_adt2, "action"))) if _adt2 is not None and ptr_of(_adt2, "action") else None))(safe_get(_ob, "adt")),
-                        "parentinv": tuple(safe_get(_ob, "parentinv") or ()),
-                    })
-                except Exception:
-                    unreadable += 1
-            _cands2 = sorted(
-                [m for m in exp.meshes.values()
-                 if m.get("verts") and m.get("polys")],
-                key=lambda m: -len(m["verts"]))
-            for _m2 in _cands2[:6]:
-                _g = exp._preview_geom(mesh_name=_m2["name"], max_polys=900)
-                if _g:
-                    _pv_all[_m2["name"]] = _g
-            _pv_names = [m["name"] for m in _cands2 if m["name"] in _pv_all]
-            if _pv_all:
-                _pv_data = _pv_all.get(_pv_names[0]) if _pv_names else None
-                if _pv_data is None:
-                    _pv_data = next(iter(_pv_all.values()))
-            try:
-                _scene = exp._scene_geom()
-            except Exception:
-                unreadable += 1
-            try:
-                _scene_anim = exp._scene_anim_geom()
-            except Exception:
-                unreadable += 1
-        except Exception:
-            unreadable += 1  # the numbers above are still right
-        _result = {
-            "version": exp.version_str,
-            "file_size": len(data),
-            "objects": counts.get("Object", 0),
-            "meshes": counts.get("Mesh", 0),
-            "materials": counts.get("Material", 0),
-            "vertices": totvert,
-            "polygons": totpoly,
-            "images": images,
-            "images_count": len(images),
-            "images_packed": sum(1 for i in images if i["packed"]),
-            "images_packed_size": sum(i["size"] for i in images),
-            "has_animation": bool(has_anim or counts.get("bAction", 0)),
-            "actions": counts.get("bAction", 0),
-            "curves": counts.get("Curve", 0),
-            "texts": counts.get("Text", 0),
-            # parts missing in the preview because they could not be read
-            "unreadable": unreadable,
-        }
-        if _scene:
-            _pv_data = _scene
-        _result["preview_data"] = _pv_data
-        _result["previews_data"] = _pv_all
-        _result["scene_preview"] = _scene
-        _result["scene_anim"] = _scene_anim
-        _result["preview_meshes"] = _pv_names
-        _result["preview_mesh"] = _pv_data["name"] if _pv_data else None
-        return _result
-    finally:
-        exp.close()
+            geom = self.geometry(info)
+        except Exception:  # broken data must not hide all other objects
+            self.note("objects that could not be shown", name)
+            return
+        if geom is None:
+            return
+        if info.get("constraints"):
+            self.note("constraints of objects", name)
+        names = self._materials(info)
+        for material in names:
+            self._look(material)
+        item = {"n": name, "g": geom, "l": [self._look_of[m] for m in names]}
+        if fields.get("display_type") in ("WIRE", "BOUNDS"):
+            item["w"] = 1
+        self.items.append((item, chain))
+
+    def _place(self, name, chain, frame):
+        M = self.world(name, frame)
+        for outer, shift in reversed(chain):
+            M = _m4_mul(self.world(outer, frame),
+                        _m4_mul(_m4_move(shift), M))
+        return M
+
+    def build(self):
+        first = int_val(self.scene.get("frame_start"), 1)
+        last = max(first, int_val(self.scene.get("frame_end"), 250))
+        step = max(1, math.ceil((last - first) / 240))
+        if any(self._moves(n) or self._pose_moves(n) for n in self.objects):
+            self.frames = list(range(first, last + 1, step))
+        for name in self._visible():
+            self._add(name, ())
+        if not self.items:
+            return None
+        total = sum(len(s.faces) for s, _e in self.geoms)
+        geoms, moved = [], array("f")
+        for shape, extra in self.geoms:
+            goal = max(2000, len(shape.faces) * self.max_faces // max(1, total))
+            if total > self.max_faces and "bones" not in extra \
+                    and len(shape.faces) > goal:
+                self.note("some faces", "very detailed meshes")
+                shape = _thinned(shape, goal)
+            geoms.append({**self._pack(shape), **extra})
+        for item, chain in self.items:
+            if len(self.frames) > 1 and (self._moves(item["n"]) or any(
+                    self._moves(n) for n, _s in chain)):
+                item["a"] = len(moved) // (12 * len(self.frames))
+                for frame in self.frames:
+                    for row in self._place(item["n"], chain, frame)[:3]:
+                        moved.extend(row)
+            item["m"] = [float(f"{v:.7g}") for row in self._place(
+                item["n"], chain, None)[:3] for v in row]
+            if chain:
+                item["of"] = chain[0][0]
+        anim = None
+        if moved or any("bones" in g for g in geoms):
+            anim = {"start": first, "step": step, "count": len(self.frames),
+                    "now": int_val(self.scene.get("frame_current"), 1),
+                    "fps": float(self.scene.get("fps") or 24)
+                    / float(self.scene.get("fps_base") or 1.0),
+                    "m": _packed(moved)}
+        return {"geoms": geoms, "looks": self.looks, "images": self.images,
+                "items": [item for item, _c in self.items], "anim": anim,
+                "camera": self._camera(), "faces": total,
+                "vertices": sum(len(s.verts) for s, _e in self.geoms),
+                "notes": [f"{what} ({_some(list(names), 3)})"
+                          for what, names in self.notes.items()]}
+
+    @staticmethod
+    def _pack(shape):
+        """Arrays for the browser, as little as possible."""
+        out = {"co": _packed(array("f", (c for v in shape.verts
+                                         for c in v[:3])))}
+        if shape.faces:
+            sizes = list(map(len, shape.faces))
+            out["loops"] = _packed(array("I", (
+                i for f in shape.faces for i in f)))
+            out["count"], out["size"] = len(sizes), sizes[0]
+            if min(sizes) != max(sizes):
+                out["sizes"] = _packed(array("I", sizes))
+            out["tag"] = shape.tags[0]
+            if min(shape.tags) != max(shape.tags):
+                out["tags"] = _packed(array("H", (
+                    min(max(t, 0), 65535) for t in shape.tags)))
+        if shape.uvs is not None:
+            out["uv"] = _packed(array("f", (
+                c for face in shape.uvs for uv in face for c in uv[:2])))
+        if shape.lines:
+            out["lines"] = _packed(array("I", (
+                i for pair in shape.lines for i in pair)))
+        return out
+
+    def _camera(self):
+        info = self.objects.get(self.scene.get("camera"))
+        cam = self.exp.cameras.get((info or {}).get("data_name"))
+        if not cam:
+            return None
+        p = cam["props"]
+        w = float(self.scene.get("res_x") or 16)
+        h = float(self.scene.get("res_y") or 9)
+        fit = int_val(p.get("sensor_fit"))
+        sensor = float((p.get("sensor_y") if fit == 2
+                        else p.get("sensor_x")) or 36)
+        # the angle belongs to this multiple of the image width
+        full = {1: 1.0, 2: h / w}.get(fit, max(w, h) / w)
+        return {"m": [v for r in self.world(info["name"])[:3] for v in r],
+                "aspect": w / h, "ortho": int_val(p.get("type")) == 1,
+                "scale": float(p.get("ortho_scale") or 6) / full,
+                "tan": sensor / (2 * float(p.get("lens") or 50)) / full}
+
+
+def _packed(values):
+    if sys.byteorder == "big":
+        values.byteswap()
+    return base64.b64encode(values.tobytes()).decode("ascii")
+
+
+def scene_preview(exp):
+    """Data for the 3D viewer, None if there is nothing to show."""
+    try:
+        preview = ScenePreview(exp)
+        scene = preview.build()
+        if scene is None and preview.notes:
+            exp.warn("The 3D preview has nothing to show, the script is not "
+                     "affected. Left out: " + ", ".join(preview.notes))
+        return scene
+    except Exception as e:
+        exp.warn(f"The 3D preview could not be made: {e}")
+        return None
+
+
+def analyze_blend(data, filename="scene.blend"):
+    """Look into a .blend: version, number of objects, meshes, materials,
+    vertices and polygons, images (with the size of packed files), animation
+    and the 3D preview. The UI uses it to preset the options."""
+    with _NoGC():
+        return _analyze_blend(data, filename)
+
+
+def _analyze_blend(data, filename):
+    exp = BlendExporter(data, filename=filename, options={})
+    exp.extract_all()
+    images = [{"name": i["name"], "packed": i.get("packed") is not None,
+               "size": len(i.get("packed") or b"")}
+              for i in exp.images.values()]
+    result = {
+        "version": exp.version_str,
+        "file_size": len(data),
+        "objects": len(exp.objects_info),
+        "meshes": len(exp.meshes),
+        "materials": len(exp.materials),
+        "vertices": exp.total_verts,
+        "polygons": exp.total_polys,
+        "images": images,
+        "images_count": len(images),
+        "images_packed": sum(i["packed"] for i in images),
+        "images_packed_size": sum(i["size"] for i in images),
+        "has_animation": bool(exp.actions) or any(
+            o.get("drivers") for o in exp.objects_info),
+        "actions": len(exp.actions),
+        "curves": len(exp.curves),
+        "texts": len(exp.texts),
+        "scene_preview": scene_preview(exp),
+        "warnings": exp.warnings[:50],
+    }
+    # parts missing in the preview because they could not be read
+    result["unreadable"] = sum("could not be" in w for w in exp.warnings)
+    return result
 
 
 def export_blend_to_code(data, filename="scene.blend", options=None, progress=None):
     """Main entry: bytes -> (code, stats)"""
+    with _NoGC():
+        return _export_blend_to_code(data, filename, options, progress)
+
+
+def _export_blend_to_code(data, filename, options, progress):
     _opts = dict(options or {})
     try:
         _mb = int(_opts.get("max_output_mb", 25) or 0)
@@ -11937,8 +16726,11 @@ def export_blend_to_code(data, filename="scene.blend", options=None, progress=No
         _attempts[0] += 1
         code = exp.generate_code()
         _nbytes = len(code.encode("utf-8", "surrogatepass"))
-    _emit(90, "Preparing preview")
     st = exp.stats()
+    if _opts.get("preview") and (st["reduced"] or st["truncated"]):
+        # the browser shows what is left of the reduced meshes
+        _emit(90, "Preparing preview")
+        st["scene_preview"] = scene_preview(exp)
     st["code_chars"] = len(code)
     st["warnings"] = list(exp.warnings)
     st["output_bytes"] = _nbytes
@@ -12059,24 +16851,11 @@ def _main(args):
 def _convert_file(args, path, out_path, data):
     if args.info:
         _a = analyze_blend(data, filename=path)
-        _pv = _a.pop("preview_data", None)
-        if isinstance(_pv, dict):
-            _a["preview_data_verts"] = len(_pv.get("verts") or [])
-            _a["preview_data_polys"] = len(_pv.get("polys") or [])
-        _pv = _a.pop("scene_preview", None)
-        if isinstance(_pv, dict):
-            _a["scene_preview_verts"] = len(_pv.get("verts") or [])
-            _a["scene_preview_polys"] = len(_pv.get("polys") or [])
-        _pv = _a.pop("scene_anim", None)
-        if isinstance(_pv, dict):
-            _a["scene_anim_objects"] = len(_pv.get("objects") or [])
-            _a["scene_anim_start"] = _pv.get("start")
-            _a["scene_anim_end"] = _pv.get("end")
-        _pv = _a.pop("previews_data", None)
-        if isinstance(_pv, dict):
-            _a["previews_data"] = {kk: {"verts": len(vv.get("verts") or []),
-                                        "polys": len(vv.get("polys") or [])}
-                                   for kk, vv in _pv.items() if isinstance(vv, dict)}
+        _pv = _a.pop("scene_preview") or {}
+        _a["preview"] = {"objects": len(_pv.get("items") or ()),
+                         "faces": _pv.get("faces", 0),
+                         "animated": bool(_pv.get("anim")),
+                         "notes": _pv.get("notes") or []}
         _txt = json.dumps(_a, indent=2, ensure_ascii=False, default=str)
         if out_path:
             with open(out_path, "w", encoding="utf-8") as _fh:
@@ -12189,15 +16968,12 @@ INDEX_HTML = r'''<!DOCTYPE html>
   code { font-family: ui-monospace, "Cascadia Code", Consolas, monospace; }
   .preview-card { background: radial-gradient(700px 320px at 50% 0%, #17171c 0%, #101013 70%);
         border:1px solid #26262c; border-radius:16px; padding:16px 16px 10px; margin-bottom:14px; }
-  .preview-card svg { display:block; width:100%; height:auto; }
-  #previewCanvas { display:block; width:100%; touch-action:none; cursor:grab; border-radius:8px; user-select:none; -webkit-user-select:none; }
+  #previewCanvas { display:block; width:100%; touch-action:none; cursor:grab; border-radius:8px; background:linear-gradient(#454e5e, #15181e); user-select:none; -webkit-user-select:none; }
   #previewCanvas:active { cursor:grabbing; }
   .preview-card .cap { font-size:12.5px; color:#8b8b96; margin-top:8px; text-align:center; }
   .preview-card .cap b { color:#f0f0f4; }
   .preview-tools { display:flex; gap:8px; align-items:center; margin-bottom:10px;
                    font-size:13px; color:#9c9ca6; flex-wrap:wrap; }
-  #previewSvg.wire path { fill:none !important; stroke:#f5792a !important;
-                          stroke-width:0.8 !important; opacity:0.9; }
   #err { white-space: pre-wrap; }
 </style>
 </head>
@@ -12269,16 +17045,17 @@ INDEX_HTML = r'''<!DOCTYPE html>
       <div class="preview-tools">
         <label>Preview: <select id="previewSel"></select></label>
         <button id="wireBtn" class="secondary" type="button">Wireframe</button>
-        <button id="resetViewBtn" class="secondary" type="button" style="display:none">Reset view</button>
+        <button id="resetViewBtn" class="secondary" type="button">Reset view</button>
+        <button id="cameraBtn" class="secondary" type="button">Camera view</button>
       </div>
-      <div id="previewSvg"></div>
-      <canvas id="previewCanvas" style="display:none" tabindex="0" aria-label="3D preview: drag to orbit, mouse wheel to zoom, arrow keys to rotate" title="Drag to orbit · wheel to zoom · Shift+drag to pan"></canvas>
+      <div id="previewBox"></div>
       <div id="animControls" style="display:none;align-items:center;gap:8px;margin-top:6px">
         <button id="animPlayBtn" type="button" style="flex:0 0 auto">▶ Play</button>
         <input id="animSlider" type="range" min="0" max="0" value="0" step="1" style="flex:1 1 auto" aria-label="Animation frame">
         <span id="animLabel" class="small" style="flex:0 0 auto"></span>
       </div>
-      <div class="cap">Model preview (shaded) · Mesh <b id="previewMesh"></b><span id="previewHint" style="display:none"> · Drag = orbit · Wheel = zoom · Shift+drag = pan · Double-click = reset</span></div>
+      <div class="cap"><b id="previewInfo"></b> · Drag = orbit · Wheel = zoom · Shift+drag = pan · Double-click = reset</div>
+      <div class="cap" id="previewNotes"></div>
     </div>
   <div id="status"></div>
   <div id="err"></div>
@@ -12327,12 +17104,13 @@ INDEX_HTML = r'''<!DOCTYPE html>
     if (msg){ errEl.textContent = msg; errEl.style.display = 'block'; }
     else { errEl.style.display = 'none'; }
   }
+  function setWarnings(list){
+    warnEl.textContent = 'Notes:\n' + (list || []).join('\n');
+    warnEl.style.display = list && list.length ? 'block' : 'none';
+  }
   function fmt(n){ return n.toLocaleString('en-US'); }
 
-  var currentFiles = [], batchCodes = {}, previewsData = {}, lastPreviewSvg = null, viewMode = 0, parseErrors = [];
-  var previewsGeom = {}, previewGeomMain = null, curGeom = null, curView = null, geomCenter = null, geomRadius = 1, canvasMode = false, sceneGeom = null, geomMin = null, geomMax = null;
-  var sceneAnim = null, animIdx = 0, animPos = 0, animPlaying = false, animRafId = null, animLastTs = 0, curIsScenePreview = false;
-  var animMergedCache = { key: -2, g: null };
+  var currentFiles = [], batchCodes = {}, parseErrors = [];
 
   function fmtSize(n){
     n = n || 0;
@@ -12416,18 +17194,8 @@ INDEX_HTML = r'''<!DOCTYPE html>
           return;
         }
         renderAnalysis(res.j);
-        if (res.j.preview_data || res.j.previews_data){
-          setupPreview({
-            preview_mesh: res.j.preview_mesh,
-            preview_meshes: res.j.preview_meshes,
-            preview_data: res.j.preview_data,
-            previews_data: res.j.previews_data,
-            scene_preview: res.j.scene_preview,
-            scene_anim: res.j.scene_anim,
-            previews: {}, preview_svg: null,
-            preview_vertices: null, preview_polygons: null
-          });
-        }
+        setupPreview(res.j.scene_preview);
+        if (!res.j.scene_preview) setWarnings(res.j.warnings);
         convertBtn.disabled = false;
         document.getElementById('convertHint').textContent = files.length > 1
           ? ' ' + files.length + ' files ready – converting creates one .py per file (ZIP download).'
@@ -12448,13 +17216,6 @@ INDEX_HTML = r'''<!DOCTYPE html>
     currentCode = '';
     batchCodes = {};
     parseErrors = [];
-    previewsData = {};
-    previewsGeom = {};
-    previewGeomMain = null;
-    curGeom = null;
-    canvasMode = false;
-    lastPreviewSvg = null;
-    var previewDone = false;
     fnameEl.textContent = files.map(function(f){ return f.name; }).join(', ');
     setError(null); warnEl.style.display = 'none'; resultEl.style.display = 'none';
     convertBtn.disabled = true;
@@ -12466,10 +17227,8 @@ INDEX_HTML = r'''<!DOCTYPE html>
       chain = chain.then(function(){
         return parseOne(file).then(function(res){
           if (!res) return;
-          if (!previewDone && res.j.stats && (res.j.stats.preview_svg || res.j.stats.preview_data)){
-            setupPreview(res.j.stats);
-            previewDone = true;
-          }
+          // after a reduction of the meshes: show what is left
+          if (file === files[0] && res.j.stats && res.j.stats.scene_preview) setupPreview(res.j.stats.scene_preview);
         });
       });
     });
@@ -12525,7 +17284,7 @@ INDEX_HTML = r'''<!DOCTYPE html>
       if (s.truncated && !s.reduced) parts.push('(geometry truncated)');
       statsEl.textContent = parts.join(' · ');
       var w = res.j.warnings || [];
-      if (w.length){ warnEl.textContent = 'Notes:\n' + w.join('\n'); warnEl.style.display = 'block'; }
+      setWarnings(w);
     }
     return res;
   }
@@ -12573,429 +17332,922 @@ INDEX_HTML = r'''<!DOCTYPE html>
         return null;
       });
   }
-  function setupPreview(s){
-    previewsData = s.previews || {};
-    previewsGeom = s.previews_data || {};
-    previewGeomMain = s.preview_data || null;
-    sceneGeom = s.scene_preview || (s.preview_mesh === 'Whole scene' ? previewGeomMain : null);
-    sceneAnim = s.scene_anim || null;
-    animIdx = 0; animPos = 0; animMergedCache.key = -2;
-    if (animPlaying) setAnimPlaying(false);
-    initAnimControls();
-    lastPreviewSvg = s.preview_svg;
-    var sel = document.getElementById('previewSel');
-    sel.innerHTML = '';
-    var names = ((s.preview_meshes && s.preview_meshes.length) ? s.preview_meshes : [s.preview_mesh])
-      .filter(function(nm){ return !!nm; });
-    if (!names.length){ document.getElementById('previewCard').style.display = 'none'; return; }
-    names.forEach(function(nm){
-      var op = document.createElement('option');
-      op.value = nm; op.textContent = nm;
-      sel.appendChild(op);
-    });
-    if (sceneGeom){
-      var sop = document.createElement('option');
-      sop.value = '__scene__'; sop.textContent = 'Whole scene';
-      sel.insertBefore(sop, sel.firstChild);
+  // ---- 3D viewer ----
+  // Draws with WebGL 2; without it a slower renderer in plain JavaScript
+  // makes the same picture on a 2D canvas (also with "?software" in the URL).
+  var viewer = (function(){
+    var box = document.getElementById('previewBox');
+    var canvas = null, gl = null, prog = null, uni = {}, trash = [];
+    var data = null, geoms = [], images = [], batches = [], grid = null;
+    var origin = [0, 0, 0], bounds = [], focus = null, reach = 1;
+    var view = null, mode = 0, only = '', frame = -1, queued = false;
+    var WIRE = [0.96, 0.27, 0.03];
+
+    function decode(text, Type){
+      var raw = atob(text || ''), n = raw.length, bytes = new Uint8Array(n);
+      for (var i = 0; i < n; i++) bytes[i] = raw.charCodeAt(i);
+      return new Type(bytes.buffer);
     }
-    document.getElementById('previewCard').style.display = 'block';
-    document.getElementById('previewMesh').textContent = '\'' + (s.preview_mesh || '?') + '\''
-      + (s.preview_vertices ? ' · ' + fmt(s.preview_vertices) + ' Vertices · ' + fmt(s.preview_polygons) + ' Polygons' : '');
-    showPreview(sceneGeom ? '__scene__' : (s.preview_mesh || names[0]));
-  }
-  function showPreview(name){
-    if (!name) return;
-    document.getElementById('previewSel').value = name;
-    var g = null;
-    if (name === '__scene__') g = sceneGeom || previewGeomMain;
-    else {
-      g = (previewsGeom && previewsGeom[name]) || null;
-      if (!g && previewGeomMain && previewGeomMain.name === name) g = previewGeomMain;
-    }
-    document.getElementById('previewMesh').textContent = (name === '__scene__')
-      ? ('Whole scene' + (g && g.verts ? ' · ' + fmt(g.verts.length) + ' Vertices · ' + fmt(g.polys.length) + ' Polygons' : ''))
-      : '\'' + name + '\'';
-    var svgEl = document.getElementById('previewSvg');
-    var cv = document.getElementById('previewCanvas');
-    var hint = document.getElementById('previewHint');
-    var rst = document.getElementById('resetViewBtn');
-    if (g && g.verts && g.polys && g.polys.length){
-      curGeom = g;
-      curIsScenePreview = (name === '__scene__');
-      if (curIsScenePreview && sceneAnim) curGeom = animMergedGeom(animIdx);
-      canvasMode = true;
-      prepGeom(g);
-      resetView();
-      svgEl.style.display = 'none';
-      cv.style.display = 'block';
-      if (hint) hint.style.display = 'inline';
-      if (rst) rst.style.display = '';
-      drawPreview();
-      updateAnimUI();
-      return;
-    }
-    canvasMode = false;
-    curIsScenePreview = false;
-    curGeom = null;
-    cv.style.display = 'none';
-    svgEl.style.display = '';
-    if (hint) hint.style.display = 'none';
-    if (rst) rst.style.display = 'none';
-    var svg = (previewsData && previewsData[name]) || null;
-    if (!svg && previewGeomMain && previewGeomMain.name === name) svg = lastPreviewSvg;
-    svgEl.innerHTML = svg || '<div class="small">No preview available for this mesh.</div>';
-    updateAnimUI();
-  }
-  // ---- Animation preview (whole scene with animated objects) ----
-  function animObjSet(){
-    var s = {};
-    if (sceneAnim && sceneAnim.objects) sceneAnim.objects.forEach(function(o){ s[o.name] = true; });
-    return s;
-  }
-  function animMergedGeom(idx){
-    if (animMergedCache.key === idx && animMergedCache.g) return animMergedCache.g;
-    var verts = [], polys = [], cols = [];
-    var sg = sceneGeom, set = animObjSet();
-    if (sg && sg.face_obj && sg.verts){
-      var i, f;
-      for (i = 0; i < sg.verts.length; i++) verts.push(sg.verts[i]);
-      for (f = 0; f < sg.polys.length; f++){
-        if (!set[sg.face_obj[f]]){ polys.push(sg.polys[f]); cols.push(sg.cols ? sg.cols[f] : null); }
+
+    // -- Geometry --
+    function earClip(co, loops, start, n, out){
+      // triangles of a polygon with more than four corners, as local numbers
+      var i, a, b, nx = 0, ny = 0, nz = 0;
+      for (i = 0; i < n; i++){
+        a = 3 * loops[start + i]; b = 3 * loops[start + (i + 1) % n];
+        nx += (co[a+1] - co[b+1]) * (co[a+2] + co[b+2]);
+        ny += (co[a+2] - co[b+2]) * (co[a] + co[b]);
+        nz += (co[a] - co[b]) * (co[a+1] + co[b+1]);
       }
+      var ax = Math.abs(nx), ay = Math.abs(ny), az = Math.abs(nz), u, v, s;
+      if (ax >= ay && ax >= az){ u = 1; v = 2; s = nx; }
+      else if (ay >= az){ u = 2; v = 0; s = ny; }
+      else { u = 0; v = 1; s = nz; }
+      var x = new Float64Array(n), y = new Float64Array(n), next = [], prev = [];
+      for (i = 0; i < n; i++){
+        a = 3 * loops[start + i];
+        x[i] = co[a + u] * (s < 0 ? -1 : 1); y[i] = co[a + v];
+        next.push((i + 1) % n); prev.push((i + n - 1) % n);
+      }
+      function area(p, q, r){
+        return (x[q] - x[p]) * (y[r] - y[p]) - (y[q] - y[p]) * (x[r] - x[p]);
+      }
+      function same(p, q){ return x[p] === x[q] && y[p] === y[q]; }
+      function isEar(p, q, r){
+        if (area(p, q, r) <= 0) return false;
+        for (var k = next[r]; k !== p; k = next[k]){
+          if (area(prev[k], k, next[k]) > 0 || same(k, p) || same(k, q) || same(k, r)) continue;
+          if (area(p, q, k) >= 0 && area(q, r, k) >= 0 && area(r, p, k) >= 0) return false;
+        }
+        return true;
+      }
+      var left = n, at = 0, tries = 0;
+      while (left > 3){
+        // without an ear (crossing outline) cut any corner
+        if (isEar(prev[at], at, next[at]) || tries > left){
+          out.push(prev[at], at, next[at]);
+          next[prev[at]] = next[at]; prev[next[at]] = prev[at];
+          left--; tries = 0; at = next[next[at]];
+        } else { at = next[at]; tries++; }
+      }
+      out.push(prev[at], at, next[at]);
     }
-    if (sceneAnim && sceneAnim.objects){
-      sceneAnim.objects.forEach(function(ob){
-        var m = ob.mats && ob.mats[idx]; if (!m) return;
-        var base = verts.length, i, j, k, v;
-        for (i = 0; i < ob.verts.length; i++){
-          v = ob.verts[i];
-          verts.push([
-            m[0]*v[0] + m[1]*v[1] + m[2]*v[2] + m[3],
-            m[4]*v[0] + m[5]*v[1] + m[6]*v[2] + m[7],
-            m[8]*v[0] + m[9]*v[1] + m[10]*v[2] + m[11],
-          ]);
+    function normals(g){
+      // area-weighted mean of the faces at every vertex
+      var co = g.co, loops = g.loops, sum = new Float32Array(co.length), s = 0;
+      for (var f = 0; f < g.count; f++){
+        var n = g.sizes ? g.sizes[f] : g.size, x = 0, y = 0, z = 0, k, a, b;
+        a = 3 * loops[s + n - 1];
+        for (k = 0; k < n; k++){
+          b = 3 * loops[s + k];
+          x += (co[a+1] - co[b+1]) * (co[a+2] + co[b+2]);
+          y += (co[a+2] - co[b+2]) * (co[a] + co[b]);
+          z += (co[a] - co[b]) * (co[a+1] + co[b+1]);
+          a = b;
         }
-        for (j = 0; j < ob.polys.length; j++){
-          var np = new Array(ob.polys[j].length);
-          for (k = 0; k < np.length; k++) np[k] = ob.polys[j][k] + base;
-          polys.push(np); cols.push(ob.cols ? ob.cols[j] : null);
+        for (k = 0; k < n; k++){
+          b = 3 * loops[s + k]; sum[b] += x; sum[b+1] += y; sum[b+2] += z;
         }
+        s += n;
+      }
+      for (k = 0; k < sum.length; k += 3){
+        var len = Math.sqrt(sum[k]*sum[k] + sum[k+1]*sum[k+1] + sum[k+2]*sum[k+2]) || 1;
+        sum[k] /= len; sum[k+1] /= len; sum[k+2] /= len;
+      }
+      return sum;
+    }
+    function perCorner(g, values){
+      if (!g.uv) return values;
+      var out = new Float32Array(g.loops.length * 3);
+      for (var i = 0; i < g.loops.length; i++)
+        for (var a = 0; a < 3; a++) out[3*i + a] = values[3*g.loops[i] + a];
+      return out;
+    }
+    function makeGeom(d){
+      if (d.text) return textGeom(d.text);
+      var g = { co: decode(d.co, Float32Array), loops: decode(d.loops, Uint32Array),
+                count: d.count || 0, size: d.size, groups: [], lines: null,
+                sizes: d.sizes ? decode(d.sizes, Uint32Array) : null,
+                loose: d.lines ? decode(d.lines, Uint32Array) : null,
+                uv: d.uv ? decode(d.uv, Float32Array) : null };
+      var tags = d.tags ? decode(d.tags, Uint16Array) : null, f, n, s, t;
+      var room = {}, order = [];
+      for (f = 0; f < g.count; f++){
+        t = tags ? tags[f] : d.tag;
+        if (room[t] === undefined){ room[t] = 0; order.push(t); }
+        room[t] += 3 * ((g.sizes ? g.sizes[f] : g.size) - 2);
+      }
+      var total = 0;
+      order.sort(function(a, b){ return a - b; }).forEach(function(t){
+        g.groups.push({ tag: t, start: total, count: room[t] });
+        var n = room[t]; room[t] = total; total += n;
+      });
+      var index = g.index = new Uint32Array(total), loops = g.loops, co = g.co;
+      function crossing(a, b, c, e){
+        // whether the triangles a-b-c and a-c-e of a quad face the same side
+        a = 3*loops[a]; b = 3*loops[b]; c = 3*loops[c]; e = 3*loops[e];
+        var ux = co[c]-co[a], uy = co[c+1]-co[a+1], uz = co[c+2]-co[a+2];
+        var vx = co[b]-co[a], vy = co[b+1]-co[a+1], vz = co[b+2]-co[a+2];
+        var wx = co[e]-co[a], wy = co[e+1]-co[a+1], wz = co[e+2]-co[a+2];
+        return (vy*uz - vz*uy)*(uy*wz - uz*wy) + (vz*ux - vx*uz)*(uz*wx - ux*wz)
+          + (vx*uy - vy*ux)*(ux*wy - uy*wx) >= 0;
+      }
+      for (f = 0, s = 0; f < g.count; f++, s += n){
+        n = g.sizes ? g.sizes[f] : g.size; t = tags ? tags[f] : d.tag;
+        var tri = n === 3 ? [0, 1, 2] : [];
+        if (n === 4) tri = crossing(s, s+1, s+2, s+3) ? [0, 1, 2, 0, 2, 3] : [1, 2, 3, 1, 3, 0];
+        else if (n > 4) earClip(co, loops, s, n, tri);
+        for (var k = 0; k < tri.length; k++)
+          index[room[t]++] = g.uv ? s + tri[k] : loops[s + tri[k]];
+      }
+      if (d.bones) g.skin = { bones: d.bones, rest: g.co.slice(), index: decode(d.bi, Uint16Array),
+                              weight: decode(d.bw, Float32Array), mats: decode(d.bm, Float32Array) };
+      finish(g);
+      return g;
+    }
+    function finish(g){
+      // everything that follows from the positions of the vertices
+      g.pos = perCorner(g, g.co);
+      g.nor = perCorner(g, normals(g));
+      var lo = [1e30, 1e30, 1e30], hi = [-1e30, -1e30, -1e30];
+      for (var i = 0; i < g.co.length; i++){
+        var a = i % 3, v = g.co[i];
+        if (v < lo[a]) lo[a] = v;
+        if (v > hi[a]) hi[a] = v;
+      }
+      g.lo = lo; g.hi = hi;
+    }
+    function bend(g, i){
+      // move the vertices with the bones at a frame of the animation
+      var k = g.skin, co = g.co, m = k.mats, first = i * k.bones * 12;
+      for (var v = 0; v < co.length / 3; v++){
+        var x = k.rest[3*v], y = k.rest[3*v+1], z = k.rest[3*v+2], X = 0, Y = 0, Z = 0, sum = 0;
+        for (var j = 4*v; j < 4*v + 4; j++){
+          var w = k.weight[j], b = first + 12 * k.index[j];
+          if (!w) continue;
+          sum += w;
+          X += w * (m[b]*x + m[b+1]*y + m[b+2]*z + m[b+3]);
+          Y += w * (m[b+4]*x + m[b+5]*y + m[b+6]*z + m[b+7]);
+          Z += w * (m[b+8]*x + m[b+9]*y + m[b+10]*z + m[b+11]);
+        }
+        if (sum){ co[3*v] = X; co[3*v+1] = Y; co[3*v+2] = Z; }
+      }
+      finish(g);
+      if (gl && g.vao){ upload(g.bufs.pos, g.pos); upload(g.bufs.nor, g.nor); }
+    }
+    function textGeom(t){
+      // a text in the font of the browser, drawn on a rectangle
+      var c = document.createElement('canvas'), x = c.getContext('2d'), px = 64, fit = 1;
+      function font(){
+        x.font = px * fit + 'px Arial, "Liberation Sans", Helvetica, sans-serif';
+        if ('letterSpacing' in x) x.letterSpacing = ((t.gap - 1) * 0.3 * px) + 'px';
+      }
+      x.font = px + 'px Arial, "Liberation Sans", Helvetica, sans-serif';
+      // as wide as in the font of Blender, whatever font the browser has
+      fit = 5.5 * px / (x.measureText('Hallo Blender').width || 6 * px);
+      font();
+      var limit = t.box[2] / t.size * px, rows = [];
+      t.s.split('\n').forEach(function(row){
+        if (!limit){ rows.push(row); return; }
+        var line = '';
+        row.split(' ').forEach(function(word){
+          var longer = line ? line + ' ' + word : word;
+          if (line && x.measureText(longer).width > limit){ rows.push(line); line = word; }
+          else line = longer;
+        });
+        rows.push(line);
+      });
+      var wide = 1;
+      rows.forEach(function(r){ wide = Math.max(wide, x.measureText(r).width); });
+      var high = (rows.length - 1) * t.line * px + 1.3 * px;
+      var k = Math.min(1, 2048 / wide, 2048 / high), unit = t.size / px;
+      c.width = Math.ceil(wide * k) + 2; c.height = Math.ceil(high * k) + 2;
+      x.scale(k, k); font(); x.fillStyle = '#fff';
+      var right = t.ax === 'RIGHT' ? 1 : (t.ax === 'CENTER' ? 0.5 : 0);
+      rows.forEach(function(r, i){
+        x.fillText(r, (wide - x.measureText(r).width) * right, px + i * t.line * px);
+      });
+      var width = t.box[2] || 0, base = 1.0 * t.size, rest = high * unit - base;
+      var x0 = t.x + t.box[0] + (width - wide * unit) * right;
+      var top = { TOP: 0, CENTER: high * unit / 2, BOTTOM: high * unit,
+                  BOTTOM_BASELINE: high * unit - rest + (rows.length - 1) * t.line * t.size
+                }[t.ay];
+      top = t.y + t.box[1] + (top === undefined ? base : top);
+      var x1 = x0 + c.width / k * unit, y1 = top - c.height / k * unit;
+      var g = { co: new Float32Array([x0, y1, 0, x1, y1, 0, x1, top, 0, x0, top, 0]),
+                loops: new Uint32Array([0, 1, 2, 3]), count: 1, size: 4, sizes: null,
+                uv: new Float32Array([0, 0, 1, 0, 1, 1, 0, 1]), loose: null, lines: null,
+                index: new Uint32Array([0, 1, 2, 0, 2, 3]),
+                groups: [{ tag: 1, start: 0, count: 6 }], mask: { source: c } };
+      finish(g);
+      return g;
+    }
+    function edgesOf(g){
+      if (g.lines) return g.lines;
+      var out = [], s = 0, i;
+      for (var f = 0; f < g.count; f++){
+        var n = g.sizes ? g.sizes[f] : g.size;
+        for (var k = 0; k < n; k++)
+          out.push(g.uv ? s + k : g.loops[s + k], g.uv ? s + (k+1)%n : g.loops[s + (k+1)%n]);
+        s += n;
+      }
+      if (g.loose && !g.uv) for (i = 0; i < g.loose.length; i++) out.push(g.loose[i]);
+      g.lines = new Uint32Array(out);
+      return g.lines;
+    }
+
+    // -- Scene --
+    function matrixAt(item, i){
+      var m = item.m;
+      if (i >= 0 && item.a !== undefined){
+        var o = (item.a * data.anim.count + i) * 12;
+        m = data.moved.subarray(o, o + 12);
+      }
+      return m;
+    }
+    function place(b){
+      // matrices of the copies of a batch, relative to the origin
+      b.items.forEach(function(item, k){
+        var m = matrixAt(item, frame);
+        for (var a = 0; a < 12; a++) b.mats[12*k + a] = m[a];
+        for (a = 0; a < 3; a++) b.mats[12*k + 4*a + 3] = m[4*a + 3] - origin[a];
+      });
+      if (gl) upload(b.buf, b.mats);
+    }
+    function measure(){
+      // box around every object
+      bounds = [];
+      data.items.forEach(function(item){
+        if (only && item.n !== only) return;
+        var g = geoms[item.g], m = matrixAt(item, frame), lo = [0,0,0], hi = [0,0,0];
+        if (!g || g.lo[0] > g.hi[0]) return;
+        for (var a = 0; a < 3; a++){
+          lo[a] = hi[a] = m[4*a + 3];
+          for (var b = 0; b < 3; b++){
+            var p = m[4*a + b] * g.lo[b], q = m[4*a + b] * g.hi[b];
+            lo[a] += Math.min(p, q); hi[a] += Math.max(p, q);
+          }
+        }
+        if (isFinite(lo[0] + lo[1] + lo[2] + hi[0] + hi[1] + hi[2])) bounds.push({ lo: lo, hi: hi, faces: g.count });
       });
     }
-    var g = { verts: verts, polys: polys, cols: cols };
-    animMergedCache = { key: idx, g: g };
-    return g;
-  }
-  function animMaxIdx(){
-    return (sceneAnim && sceneAnim.objects && sceneAnim.objects[0] && sceneAnim.objects[0].mats)
-      ? sceneAnim.objects[0].mats.length - 1 : 0;
-  }
-  function setAnimFrame(idx){
-    var mx = animMaxIdx();
-    idx = Math.max(0, Math.min(mx, idx));
-    animIdx = idx; animPos = idx;
-    if (curIsScenePreview && canvasMode && sceneAnim){
-      curGeom = animMergedGeom(idx);
-      drawPreview();
+    function around(list){
+      var lo = [1e30, 1e30, 1e30], hi = [-1e30, -1e30, -1e30];
+      list.forEach(function(b){
+        for (var a = 0; a < 3; a++){ lo[a] = Math.min(lo[a], b.lo[a]); hi[a] = Math.max(hi[a], b.hi[a]); }
+      });
+      return { lo: lo, hi: hi, size: Math.hypot(hi[0]-lo[0], hi[1]-lo[1], hi[2]-lo[2]) };
     }
-    var sl = document.getElementById('animSlider');
-    if (sl) sl.value = idx;
-    var lb = document.getElementById('animLabel');
-    if (lb && sceneAnim) lb.textContent = 'Frame ' + (sceneAnim.start + idx * (sceneAnim.step || 1)) + ' / ' + sceneAnim.end;
+    function findFocus(){
+      // The part of the scene to look at: single huge floors, skies or far
+      // away objects would make everything else as small as a dot.
+      var rest = bounds.slice(), whole = around(rest), best = whole, removed = 0;
+      var most = Math.max(2, Math.floor(rest.length / 4)), faces = 0, size = whole.size;
+      rest.forEach(function(b){ faces += b.faces; });
+      while (rest.length > 1 && removed < most){
+        var ends = {}, smallest = null, which = -1;
+        for (var a = 0; a < 3; a++){
+          var l = 0, h = 0;
+          for (var i = 1; i < rest.length; i++){
+            if (rest[i].lo[a] < rest[l].lo[a]) l = i;
+            if (rest[i].hi[a] > rest[h].hi[a]) h = i;
+          }
+          ends[l] = ends[h] = 1;
+        }
+        Object.keys(ends).forEach(function(k){
+          if (rest[k].faces * 2 > faces) return;
+          var b = around(rest.filter(function(_, i){ return i !== +k; }));
+          if (!smallest || b.size < smallest.size){ smallest = b; which = +k; }
+        });
+        if (!smallest) break;
+        rest.splice(which, 1); removed++;
+        // one object that makes a difference, or several far ones together
+        if (smallest.size > 0 && (smallest.size * 1.4 < size || smallest.size * 3 < best.size)) best = smallest;
+        size = smallest.size;
+      }
+      focus = best;
+      if (!(focus.size > 0)) focus.size = 1;
+      origin = [0, 1, 2].map(function(a){ return (whole.lo[a] + whole.hi[a]) / 2; });
+      if (whole.size > 100 * best.size) origin = middle(best);
+      reach = whole.size || 1;
+    }
+    function middle(b){
+      return [0, 1, 2].map(function(a){ return (b.lo[a] + b.hi[a]) / 2; });
+    }
+    function rebuild(){
+      batches.forEach(function(b){ if (gl){ gl.deleteBuffer(b.buf); gl.deleteVertexArray(b.vao); } });
+      batches = [];
+      var known = {};
+      data.items.forEach(function(item){
+        if (only && item.n !== only) return;
+        var key = item.g + '|' + item.l.join() + '|' + (item.w || 0), b = known[key];
+        if (!b){
+          b = known[key] = { g: geoms[item.g], looks: item.l, wire: !!item.w, items: [], moves: false };
+          batches.push(b);
+        }
+        b.items.push(item);
+        if (item.a !== undefined) b.moves = true;
+      });
+      measure(); findFocus();
+      batches.forEach(function(b){
+        b.mats = new Float32Array(12 * b.items.length);
+        if (gl) connect(b);
+        place(b);
+      });
+      grid = makeGrid();
+    }
+    function makeGrid(){
+      // lines on the ground for orientation
+      var step = Math.pow(10, Math.floor(Math.log10(focus.size))), n = 10;
+      if (focus.size / step > 5) step *= 2;
+      var m = middle(focus), x = Math.round(m[0]/step)*step, y = Math.round(m[1]/step)*step, co = [];
+      for (var i = -n; i <= n; i++)
+        co.push(x + i*step, y - n*step, 0, x + i*step, y + n*step, 0,
+                x - n*step, y + i*step, 0, x + n*step, y + i*step, 0);
+      for (i = 0; i < co.length; i++) co[i] -= origin[i % 3];
+      for (i = 2; i < co.length; i += 3) co[i] -= focus.size * 0.002;
+      var g = { pos: new Float32Array(co), nor: new Float32Array(co.length), uv: null, count: 0,
+                groups: [], index: new Uint32Array(0) };
+      g.lines = new Uint32Array(co.length / 3).map(function(_, i){ return i; });
+      var b = { g: g, items: [0], mats: new Float32Array([1,0,0,0, 0,1,0,0, 0,0,1,0]) };
+      if (gl){ connect(b); upload(b.buf, b.mats); }
+      return b;
+    }
+
+    // -- View --
+    function basis(){
+      var ca = Math.cos(view.az), sa = Math.sin(view.az), ce = Math.cos(view.el), se = Math.sin(view.el);
+      return { r: [ca, sa, 0], b: [sa*ce, -ca*ce, se], u: [-sa*se, ca*se, ce] };
+    }
+    function size(){
+      // of the picture on the page
+      var w = Math.round(box.clientWidth) || 560;
+      return [w, Math.round(Math.max(260, Math.min(480, w * 0.62)))];
+    }
+    function reset(){
+      if (!data) return;
+      var c = data.camera;
+      view = { az: 0.6, el: 0.42, dist: 1, tan: 0.36, ortho: false };
+      if (c){  // from the side of the camera, unless it looks up or straight down
+        var el = Math.asin(Math.max(-1, Math.min(1, c.m[10])));
+        if (el > 0.02 && el < 1.4){ view.el = Math.max(0.15, el); view.az = Math.atan2(c.m[2], -c.m[6]); }
+      }
+      var m = middle(focus), b = basis(), aspect = size()[0] / size()[1];
+      view.t = m;
+      view.dist = 0;
+      for (var i = 0; i < 8; i++){
+        var p = [0, 1, 2].map(function(a){ return ((i >> a) & 1 ? focus.hi[a] : focus.lo[a]) - m[a]; });
+        var x = Math.abs(dot(p, b.r)), y = Math.abs(dot(p, b.u)), z = dot(p, b.b);
+        view.dist = Math.max(view.dist, z + 1.06 * Math.max(x / view.tan / aspect, y / view.tan));
+      }
+      draw();
+    }
+    function toCamera(){
+      var c = data && data.camera;
+      if (!c) return;
+      var m = middle(focus), p = [c.m[3], c.m[7], c.m[11]], b = [c.m[2], c.m[6], c.m[10]];
+      var d = Math.max(-dot([m[0]-p[0], m[1]-p[1], m[2]-p[2]], b), focus.size * 0.05);
+      var len = Math.hypot(b[0], b[1], b[2]) || 1;
+      b = b.map(function(v){ return v / len; });
+      var aspect = size()[0] / size()[1];
+      // straight up or down only the direction of "up" gives the angle
+      var steep = Math.hypot(b[0], b[1]) < 1e-3;
+      view = { el: Math.asin(b[2]), dist: d, ortho: c.ortho,
+               az: steep ? Math.atan2(c.m[4], c.m[0]) : Math.atan2(b[0], -b[1]),
+               t: [0, 1, 2].map(function(a){ return p[a] - b[a] * d; }),
+               tan: c.tan / Math.min(c.aspect, aspect) };
+      if (c.ortho) view.tan = c.scale / 2 / Math.min(c.aspect, aspect) / d;
+      draw();
+    }
+    function dot(a, b){ return a[0]*b[0] + a[1]*b[1] + a[2]*b[2]; }
+    function projection(aspect){
+      // matrix (row by row) from positions relative to the origin to the
+      // picture; also the place of the eye
+      var b = basis(), t = [0, 1, 2].map(function(a){ return view.t[a] - origin[a]; });
+      var eye = [0, 1, 2].map(function(a){ return t[a] + b.b[a] * view.dist; });
+      var far = view.dist + 1.2 * (reach + Math.hypot(view.t[0] - origin[0], view.t[1] - origin[1], view.t[2] - origin[2]));
+      far = Math.max(far, view.dist + 30 * focus.size);
+      var near = Math.max(view.dist * 0.01, (view.dist - reach) * 0.5);
+      if (view.ortho) near = -far;
+      var fx = 1 / (view.tan * aspect), fy = 1 / view.tan, m;
+      var x = b.r.concat(-dot(b.r, eye)), y = b.u.concat(-dot(b.u, eye)), z = b.b.concat(-dot(b.b, eye));
+      if (view.ortho){
+        fx /= view.dist; fy /= view.dist;
+        m = [x.map(function(v){ return v*fx; }), y.map(function(v){ return v*fy; }),
+             z.map(function(v, i){ return -2*v/(far-near) - (i === 3 ? (far+near)/(far-near) : 0); }), [0,0,0,1]];
+      } else {
+        m = [x.map(function(v){ return v*fx; }), y.map(function(v){ return v*fy; }),
+             z.map(function(v, i){ return -v*(far+near)/(far-near) - (i === 3 ? 2*far*near/(far-near) : 0); }),
+             z.map(function(v){ return -v; })];
+      }
+      return { m: m, eye: eye, b: b, near: near };
+    }
+
+    // -- WebGL --
+    var VERTEX = '#version 300 es\n'
+      + 'in vec3 p; in vec3 n; in vec2 uv; in vec4 m0; in vec4 m1; in vec4 m2;\n'
+      + 'uniform mat4 vp; uniform vec3 eye; uniform vec2 scale; out vec3 at; out vec3 nn; out vec2 tc;\n'
+      + 'void main(){ vec4 q = vec4(p, 1.0); vec3 w = vec3(dot(m0, q), dot(m1, q), dot(m2, q));\n'
+      + ' at = w - eye; tc = uv * scale;\n'
+      + ' nn = vec3(dot(cross(m1.xyz, m2.xyz), n), dot(cross(m2.xyz, m0.xyz), n), dot(cross(m0.xyz, m1.xyz), n));\n'
+      + ' gl_Position = vp * vec4(w, 1.0); }';
+    var FRAGMENT = '#version 300 es\n'
+      + 'precision highp float; in vec3 at; in vec3 nn; in vec2 tc; out vec4 result;\n'
+      + 'uniform mat3 cam; uniform vec4 color; uniform vec4 look; uniform int kind; uniform bool ortho; uniform sampler2D tex;\n'
+      + 'void main(){\n'
+      + ' if (kind == 3){ result = vec4(pow(color.rgb, vec3(0.4545)), color.a); return; }\n'
+      + ' vec3 base = color.rgb;\n'
+      + ' if (kind > 0){ vec4 t = texture(tex, tc); if (t.a < 0.4) discard; if (kind == 1) base *= t.rgb; }\n'
+      + ' vec3 v = ortho ? cam[2] : normalize(-at);\n'
+      + ' vec3 g = cross(dFdx(at), dFdy(at)); float len = length(g); g = len > 0.0 ? g / len : v;\n'
+      + ' if (dot(g, v) < 0.0) g = -g;\n'
+      + ' vec3 n = g;\n'
+      + ' if (look.w > 0.5 && dot(nn, nn) > 0.0){ vec3 s = normalize(nn); if (dot(s, g) < 0.0) s = -s; if (dot(s, g) > 0.35) n = s; }\n'
+      + ' vec3 l1 = normalize(cam * vec3(-0.5, 0.75, 0.65)); vec3 l2 = normalize(cam * vec3(0.85, 0.1, 0.4));\n'
+      + ' float shine = pow(max(dot(n, normalize(l1 + v)), 0.0), mix(140.0, 8.0, look.y)) * mix(0.8, 0.06, look.y);\n'
+      + ' float light = 0.2 + 0.16 * (n.z * 0.5 + 0.5) + 0.72 * max(dot(n, l1), 0.0) + 0.2 * max(dot(n, l2), 0.0);\n'
+      + ' float rim = pow(1.0 - max(dot(n, v), 0.0), 4.0) * 0.25 * (1.0 - look.y * 0.7);\n'
+      + ' vec3 c = base * light * (1.0 - 0.35 * look.x) + mix(vec3(1.0), base * 2.5, look.x) * (shine * (0.35 + look.x) + rim);\n'
+      + ' c = mix(c, base * 1.1, look.z);\n'
+      + ' result = vec4(pow(min(c, vec3(1.0)), vec3(0.4545)), color.a); }';
+    function upload(buf, values){
+      gl.bindBuffer(gl.ARRAY_BUFFER, buf);
+      gl.bufferData(gl.ARRAY_BUFFER, values, gl.STATIC_DRAW);
+    }
+    function start3d(){
+      // false if WebGL 2 does not work here
+      if (/[?&]software\b/.test(location.search)) return false;
+      try {
+        gl = canvas.getContext('webgl2', { antialias: true, alpha: true, premultipliedAlpha: false, preserveDrawingBuffer: true });
+        if (!gl) return false;
+        prog = gl.createProgram();
+        [[gl.VERTEX_SHADER, VERTEX], [gl.FRAGMENT_SHADER, FRAGMENT]].forEach(function(s){
+          var sh = gl.createShader(s[0]);
+          gl.shaderSource(sh, s[1]); gl.compileShader(sh);
+          if (!gl.getShaderParameter(sh, gl.COMPILE_STATUS)) throw new Error(gl.getShaderInfoLog(sh));
+          gl.attachShader(prog, sh);
+        });
+        ['p', 'n', 'uv', 'm0', 'm1', 'm2'].forEach(function(name, i){ gl.bindAttribLocation(prog, i, name); });
+        gl.linkProgram(prog);
+        if (!gl.getProgramParameter(prog, gl.LINK_STATUS)) throw new Error(gl.getProgramInfoLog(prog));
+        ['vp', 'eye', 'scale', 'cam', 'color', 'look', 'kind', 'ortho', 'tex'].forEach(function(name){
+          uni[name] = gl.getUniformLocation(prog, name);
+        });
+        gl.useProgram(prog);
+        gl.enable(gl.DEPTH_TEST);
+        gl.pixelStorei(gl.UNPACK_FLIP_Y_WEBGL, true);
+        gl.blendFuncSeparate(gl.SRC_ALPHA, gl.ONE_MINUS_SRC_ALPHA, gl.ONE, gl.ONE_MINUS_SRC_ALPHA);
+        return true;
+      } catch (e){
+        if (window.console) console.warn('3D preview without WebGL: ' + e.message);
+        return false;
+      }
+    }
+    function newCanvas(software){
+      // a canvas can only ever have one kind of context
+      if (canvas) box.removeChild(canvas);
+      canvas = document.createElement('canvas');
+      canvas.id = 'previewCanvas'; canvas.tabIndex = 0;
+      canvas.setAttribute('aria-label', '3D preview: drag to orbit, mouse wheel to zoom, arrow keys to rotate');
+      canvas.title = 'Drag to orbit · wheel to zoom · Shift+drag to pan';
+      box.appendChild(canvas);
+      gl = null; prog = null;
+      if (software || !start3d()){
+        if (gl){ gl = null; newCanvas(true); return; }
+        canvas.setAttribute('data-renderer', 'software');
+      } else {
+        canvas.setAttribute('data-renderer', 'webgl');
+        canvas.addEventListener('webglcontextlost', function(e){
+          e.preventDefault();
+          if (!canvas.isConnected) return;
+          newCanvas(true);
+          geoms.forEach(function(g){ g.vao = null; });
+          if (data){ rebuild(); draw(); }
+        });
+      }
+      listen(canvas);
+    }
+    function connect(b){
+      // the arrays of the geometry and one matrix per copy
+      var g = b.g;
+      if (!g.bufs){
+        g.bufs = {};
+        ['pos', 'nor', 'uv'].forEach(function(k){
+          if (g[k]){ g.bufs[k] = gl.createBuffer(); upload(g.bufs[k], g[k]); trash.push(g.bufs[k]); }
+        });
+        gl.bindVertexArray(null);
+        g.bufs.index = gl.createBuffer(); trash.push(g.bufs.index);
+        gl.bindBuffer(gl.ELEMENT_ARRAY_BUFFER, g.bufs.index);
+        gl.bufferData(gl.ELEMENT_ARRAY_BUFFER, g.index, gl.STATIC_DRAW);
+      }
+      g.vao = true;
+      b.vao = gl.createVertexArray(); b.buf = gl.createBuffer();
+      gl.bindVertexArray(b.vao);
+      [['pos', 0, 3], ['nor', 1, 3], ['uv', 2, 2]].forEach(function(s){
+        if (!g.bufs[s[0]]) return;
+        gl.bindBuffer(gl.ARRAY_BUFFER, g.bufs[s[0]]);
+        gl.enableVertexAttribArray(s[1]);
+        gl.vertexAttribPointer(s[1], s[2], gl.FLOAT, false, 0, 0);
+      });
+      gl.bindBuffer(gl.ARRAY_BUFFER, b.buf);
+      for (var k = 0; k < 3; k++){
+        gl.enableVertexAttribArray(3 + k);
+        gl.vertexAttribPointer(3 + k, 4, gl.FLOAT, false, 48, 16 * k);
+        gl.vertexAttribDivisor(3 + k, 1);
+      }
+      gl.bindVertexArray(null);
+    }
+    function lineBuffer(g, which){
+      var name = which + 'Buffer';
+      if (!g[name]){
+        g[name] = gl.createBuffer(); trash.push(g[name]);
+        gl.bindBuffer(gl.ELEMENT_ARRAY_BUFFER, g[name]);
+        gl.bufferData(gl.ELEMENT_ARRAY_BUFFER, which === 'loose' ? g.loose : edgesOf(g), gl.STATIC_DRAW);
+      }
+      return g[name];
+    }
+    function texture(image){
+      if (image.texture || !image.source) return image.texture;
+      var t = image.texture = gl.createTexture();
+      trash.push(t);
+      gl.bindTexture(gl.TEXTURE_2D, t);
+      gl.texImage2D(gl.TEXTURE_2D, 0, gl.SRGB8_ALPHA8, gl.RGBA, gl.UNSIGNED_BYTE, image.source);
+      gl.generateMipmap(gl.TEXTURE_2D);
+      gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, gl.LINEAR_MIPMAP_LINEAR);
+      return t;
+    }
+    function draw3d(W, H, dpr){
+      var p = projection(W / H), m = p.m, b = p.b;
+      gl.viewport(0, 0, canvas.width, canvas.height);
+      gl.clearColor(0, 0, 0, 0); gl.depthMask(true);
+      gl.clear(gl.COLOR_BUFFER_BIT | gl.DEPTH_BUFFER_BIT);
+      gl.uniformMatrix4fv(uni.vp, true, [].concat(m[0], m[1], m[2], m[3]));
+      gl.uniform3fv(uni.eye, p.eye);
+      gl.uniformMatrix3fv(uni.cam, false, [].concat(b.r, b.u, b.b));
+      gl.uniform1i(uni.ortho, view.ortho ? 1 : 0);
+      gl.enable(gl.BLEND);
+      gl.enable(gl.POLYGON_OFFSET_FILL); gl.polygonOffset(1, 1);
+      function lines(batch, which, color){
+        var g = batch.g, count = (which === 'loose' ? g.loose : edgesOf(g)).length;
+        if (!count) return;
+        gl.uniform1i(uni.kind, 3); gl.uniform4fv(uni.color, color);
+        gl.bindVertexArray(batch.vao);
+        gl.bindBuffer(gl.ELEMENT_ARRAY_BUFFER, lineBuffer(g, which));
+        gl.drawElementsInstanced(gl.LINES, count, gl.UNSIGNED_INT, 0, batch.items.length);
+      }
+      function fill(clear){
+        batches.forEach(function(batch){
+          if (batch.wire || mode === 1) return;
+          batch.g.groups.forEach(function(group){
+            var look = lookOf(batch, group.tag), image = batch.g.mask || images[look.t];
+            if ((look.a < 0.99) !== clear || look.a < 0.02) return;
+            var t = batch.g.uv && image && texture(image), s = look.s || [1, 1];
+            gl.bindVertexArray(batch.vao);
+            gl.bindBuffer(gl.ELEMENT_ARRAY_BUFFER, batch.g.bufs.index);
+            if (t) gl.bindTexture(gl.TEXTURE_2D, t);
+            gl.uniform2fv(uni.scale, batch.g.mask ? [1, 1] : s);
+            gl.uniform1i(uni.kind, batch.g.mask ? 2 : (t ? 1 : 0));
+            gl.uniform4f(uni.color, look.c[0], look.c[1], look.c[2], look.a);
+            gl.uniform4f(uni.look, look.m, look.r, look.e, group.tag & 1);
+            gl.drawElementsInstanced(gl.TRIANGLES, group.count, gl.UNSIGNED_INT, 4 * group.start, batch.items.length);
+          });
+        });
+      }
+      fill(false);
+      batches.forEach(function(batch){
+        if (mode || batch.wire) lines(batch, 'lines', mode === 2 ? [0, 0, 0, 0.55] : WIRE.concat(mode === 1 ? 0.8 : 0.5));
+        else if (batch.g.loose) lines(batch, 'loose', lookOf(batch, 0).c.concat(1));
+      });
+      gl.depthMask(false);
+      lines(grid, 'lines', [0.5, 0.55, 0.65, 0.22]);
+      fill(true);
+      gl.depthMask(true);
+      gl.bindVertexArray(null);
+    }
+    function lookOf(batch, tag){
+      return data.looks[batch.looks[Math.min(tag >> 1, batch.looks.length - 1)]];
+    }
+
+    // -- Without WebGL --
+    function pixels(image){
+      // small copy of an image for the renderer below
+      if (image.pixels || !image.source) return image.pixels;
+      var c = document.createElement('canvas'), s = image.source, x = c.getContext('2d');
+      c.width = Math.min(256, s.width); c.height = Math.min(256, s.height);
+      x.drawImage(s, 0, 0, c.width, c.height);
+      image.pixels = { w: c.width, h: c.height, d: x.getImageData(0, 0, c.width, c.height).data };
+      return image.pixels;
+    }
+    function draw2d(W, H){
+      var p = projection(W / H), m = p.m, b = p.b, x = canvas.getContext('2d');
+      var picture = x.createImageData(W, H), out = picture.data;
+      var depth = new Float32Array(W * H).fill(-1e30);
+      function unit(v){ var l = Math.hypot(v[0], v[1], v[2]) || 1; return [v[0]/l, v[1]/l, v[2]/l]; }
+      function inWorld(v){ return unit([0, 1, 2].map(function(a){ return b.r[a]*v[0] + b.u[a]*v[1] + b.b[a]*v[2]; })); }
+      var l1 = inWorld([-0.5, 0.75, 0.65]), l2 = inWorld([0.85, 0.1, 0.4]);
+      var gamma = new Uint8Array(1025);
+      for (var i = 0; i < 1025; i++) gamma[i] = Math.round(255 * Math.pow(i / 1024, 0.4545));
+      function shade(nx, ny, nz, dx, dy, dz){
+        // the same light as in the shader, without gloss
+        var len = Math.sqrt(nx*nx + ny*ny + nz*nz) || 1;
+        if (nx*dx + ny*dy + nz*dz < 0) len = -len;
+        nx /= len; ny /= len; nz /= len;
+        return 0.24 + 0.16 * (nz * 0.5 + 0.5) + 0.72 * Math.max(0, nx*l1[0] + ny*l1[1] + nz*l1[2])
+          + 0.2 * Math.max(0, nx*l2[0] + ny*l2[1] + nz*l2[2]);
+      }
+      function put(o, c, light, a){
+        for (var k = 0; k < 3; k++){
+          var v = gamma[Math.min(1024, (c[k] * light * 1024) | 0)];
+          out[o + k] = a >= 1 ? v : out[o + k] * (1 - a) + v * a;
+        }
+        out[o + 3] = Math.max(out[o + 3], 255 * a);
+      }
+      function corners(batch, k){
+        // position in the picture (x, y, 1/w) and in space of all corners
+        var pos = batch.g.pos, t = batch.mats, o = 12 * k, n = pos.length / 3;
+        var s = new Float32Array(3 * n), w = new Float32Array(3 * n);
+        for (var i = 0; i < n; i++){
+          var a = pos[3*i], c = pos[3*i+1], d = pos[3*i+2];
+          var X = t[o]*a + t[o+1]*c + t[o+2]*d + t[o+3], Y = t[o+4]*a + t[o+5]*c + t[o+6]*d + t[o+7];
+          var Z = t[o+8]*a + t[o+9]*c + t[o+10]*d + t[o+11];
+          var q = m[3][0]*X + m[3][1]*Y + m[3][2]*Z + m[3][3];
+          w[3*i] = X; w[3*i+1] = Y; w[3*i+2] = Z;
+          s[3*i] = ((m[0][0]*X + m[0][1]*Y + m[0][2]*Z + m[0][3]) / q * 0.5 + 0.5) * W;
+          s[3*i+1] = (0.5 - (m[1][0]*X + m[1][1]*Y + m[1][2]*Z + m[1][3]) / q * 0.5) * H;
+          s[3*i+2] = view.ortho ? -(m[2][0]*X + m[2][1]*Y + m[2][2]*Z + m[2][3]) + 2
+            : (q > p.near ? 1 / q : -1);
+        }
+        return { s: s, w: w };
+      }
+      function triangles(batch, k, group, look){
+        var g = batch.g, c = corners(batch, k), s = c.s, w = c.w, t = batch.mats, o = 12 * k;
+        var image = g.uv && (g.mask || images[look.t]), pix = image ? pixels(image) : null;
+        var ts = g.mask ? [1, 1] : (look.s || [1, 1]), light = [0, 0, 0], ids = [0, 0, 0];
+        for (var f = group.start; f < group.start + group.count; f += 3){
+          ids[0] = g.index[f]; ids[1] = g.index[f+1]; ids[2] = g.index[f+2];
+          var A = 3*ids[0], B = 3*ids[1], C = 3*ids[2];
+          var za = s[A+2], zb = s[B+2], zc = s[C+2];
+          if (za <= 0 || zb <= 0 || zc <= 0) continue;
+          var ax = s[A], ay = s[A+1], bx = s[B], by = s[B+1], cx = s[C], cy = s[C+1];
+          var x0 = Math.max(0, Math.ceil(Math.min(ax, bx, cx) - 0.5)), x1 = Math.min(W - 1, Math.floor(Math.max(ax, bx, cx) - 0.5));
+          var y0 = Math.max(0, Math.ceil(Math.min(ay, by, cy) - 0.5)), y1 = Math.min(H - 1, Math.floor(Math.max(ay, by, cy) - 0.5));
+          if (x0 > x1 || y0 > y1) continue;
+          var size = (bx - ax) * (cy - ay) - (by - ay) * (cx - ax);
+          if (!size) continue;
+          var ux = w[B]-w[A], uy = w[B+1]-w[A+1], uz = w[B+2]-w[A+2];
+          var vx = w[C]-w[A], vy = w[C+1]-w[A+1], vz = w[C+2]-w[A+2];
+          var nx = uy*vz - uz*vy, ny = uz*vx - ux*vz, nz = ux*vy - uy*vx;
+          var dx = b.b[0], dy = b.b[1], dz = b.b[2];
+          if (!view.ortho){ dx = p.eye[0]-w[A]; dy = p.eye[1]-w[A+1]; dz = p.eye[2]-w[A+2]; }
+          if (nx*dx + ny*dy + nz*dz < 0){ nx = -nx; ny = -ny; nz = -nz; }
+          light[0] = light[1] = light[2] = shade(nx, ny, nz, dx, dy, dz);
+          if (group.tag & 1) for (var j = 0; j < 3; j++){
+            var q = 3*ids[j], a = g.nor[q], d = g.nor[q+1], e = g.nor[q+2];
+            var r0 = t[o]*a + t[o+1]*d + t[o+2]*e, r1 = t[o+4]*a + t[o+5]*d + t[o+6]*e, r2 = t[o+8]*a + t[o+9]*d + t[o+10]*e;
+            var cosine = (r0*nx + r1*ny + r2*nz) / (Math.hypot(r0, r1, r2) * Math.hypot(nx, ny, nz) || 1);
+            if (cosine < 0){ r0 = -r0; r1 = -r1; r2 = -r2; cosine = -cosine; }
+            if (cosine > 0.35) light[j] = shade(r0, r1, r2, nx, ny, nz);
+          }
+          for (var y = y0; y <= y1; y++) for (var xx = x0; xx <= x1; xx++){
+            var wa = ((bx - xx - 0.5) * (cy - y - 0.5) - (by - y - 0.5) * (cx - xx - 0.5)) / size;
+            var wb = ((cx - xx - 0.5) * (ay - y - 0.5) - (cy - y - 0.5) * (ax - xx - 0.5)) / size;
+            var wc = 1 - wa - wb;
+            if (wa < 0 || wb < 0 || wc < 0) continue;
+            var z = wa*za + wb*zb + wc*zc, at = y * W + xx;
+            if (z <= depth[at]) continue;
+            var color = look.c;
+            if (pix){
+              var tu = (wa*za*g.uv[2*ids[0]] + wb*zb*g.uv[2*ids[1]] + wc*zc*g.uv[2*ids[2]]) / z * ts[0];
+              var tv = (wa*za*g.uv[2*ids[0]+1] + wb*zb*g.uv[2*ids[1]+1] + wc*zc*g.uv[2*ids[2]+1]) / z * ts[1];
+              var px = Math.min(pix.w - 1, ((tu - Math.floor(tu)) * pix.w) | 0);
+              var py = Math.min(pix.h - 1, ((1 - tv + Math.floor(tv)) * pix.h) | 0);
+              var pp = 4 * (py * pix.w + px);
+              if (pix.d[pp + 3] < 100) continue;
+              if (!g.mask) color = [0, 1, 2].map(function(k){ return look.c[k] * Math.pow(pix.d[pp + k] / 255, 2.2); });
+            }
+            if (look.a >= 0.99) depth[at] = z;
+            put(4 * at, color, look.e + (1 - look.e) * (wa*light[0] + wb*light[1] + wc*light[2]), look.a);
+          }
+        }
+      }
+      function lines(batch, list, color, a){
+        for (var k = 0; k < batch.items.length; k++){
+          var s = corners(batch, k).s;
+          for (var i = 0; i < list.length; i += 2){
+            var A = 3*list[i], B = 3*list[i+1];
+            if (s[A+2] <= 0 || s[B+2] <= 0) continue;
+            var dx = s[B]-s[A], dy = s[B+1]-s[A+1], n = Math.min(4000, Math.ceil(Math.max(Math.abs(dx), Math.abs(dy)))) || 1;
+            for (var j = 0; j <= n; j++){
+              var X = Math.floor(s[A] + dx*j/n), Y = Math.floor(s[A+1] + dy*j/n);
+              if (X < 0 || Y < 0 || X >= W || Y >= H) continue;
+              if ((s[A+2] + (s[B+2]-s[A+2])*j/n) * 1.002 >= depth[Y*W + X]) put(4*(Y*W + X), color, 1, a);
+            }
+          }
+        }
+      }
+      function fill(clear){
+        if (mode === 1) return;
+        batches.forEach(function(batch){
+          if (!batch.wire) batch.g.groups.forEach(function(group){
+            var look = lookOf(batch, group.tag);
+            if ((look.a < 0.99) !== clear || look.a < 0.02) return;
+            for (var k = 0; k < batch.items.length; k++) triangles(batch, k, group, look);
+          });
+        });
+      }
+      fill(false);
+      batches.forEach(function(batch){
+        if (mode || batch.wire) lines(batch, edgesOf(batch.g), mode === 2 ? [0, 0, 0] : WIRE, mode === 2 ? 0.55 : 0.8);
+        else if (batch.g.loose) lines(batch, batch.g.loose, lookOf(batch, 0).c, 1);
+      });
+      lines(grid, grid.g.lines, [0.5, 0.55, 0.65], 0.22);
+      fill(true);
+      x.putImageData(picture, 0, 0);
+    }
+
+    // -- Drawing and input --
+    function draw(){
+      if (queued || !data || !view) return;
+      queued = true;
+      requestAnimationFrame(function(){
+        queued = false;
+        if (!data || !view) return;
+        var W = size()[0], H = size()[1];
+        var dpr = gl ? Math.min(window.devicePixelRatio || 1, 2) : 1;
+        canvas.style.height = H + 'px';
+        if (canvas.width !== Math.round(W * dpr)) canvas.width = Math.round(W * dpr);
+        if (canvas.height !== Math.round(H * dpr)) canvas.height = Math.round(H * dpr);
+        if (gl) draw3d(W, H, dpr); else draw2d(W, H);
+      });
+    }
+    function zoom(f){
+      view.dist = Math.max(focus.size * 0.002, Math.min((reach + focus.size) * 20, view.dist * f));
+    }
+    function pan(dx, dy){
+      var b = basis(), k = 2 * view.tan * view.dist / size()[1];
+      view.t = view.t.map(function(v, a){ return v - b.r[a]*dx*k + b.u[a]*dy*k; });
+    }
+    function turn(dx, dy){
+      view.az -= dx; view.el = Math.max(-1.57, Math.min(1.57, view.el + dy));
+    }
+    function listen(cv){
+      var fingers = {}, last = null, gap = 0, panning = false;
+      function at(e){ var r = cv.getBoundingClientRect(); return { x: e.clientX - r.left, y: e.clientY - r.top }; }
+      function state(){
+        // centre of all fingers and the distance between two
+        var p = Object.keys(fingers).map(function(k){ return fingers[k]; }), n = p.length;
+        if (!n) return null;
+        gap = n > 1 ? Math.hypot(p[0].x - p[1].x, p[0].y - p[1].y) : 0;
+        return { n: n, x: p.reduce(function(s, q){ return s + q.x / n; }, 0), y: p.reduce(function(s, q){ return s + q.y / n; }, 0) };
+      }
+      cv.addEventListener('contextmenu', function(e){ e.preventDefault(); });
+      cv.addEventListener('pointerdown', function(e){
+        try { cv.setPointerCapture(e.pointerId); } catch (err) {}
+        fingers[e.pointerId] = at(e);
+        panning = !!(e.shiftKey || e.button === 1 || e.button === 2);
+        last = state();
+      });
+      cv.addEventListener('pointermove', function(e){
+        if (!fingers[e.pointerId] || !view) return;
+        var before = gap;
+        fingers[e.pointerId] = at(e);
+        var now = state();
+        if (last && last.n === now.n){
+          if (now.n > 1){ pan(now.x - last.x, now.y - last.y); if (before && gap) zoom(before / gap); }
+          else if (panning) pan(now.x - last.x, now.y - last.y);
+          else turn((now.x - last.x) * 0.01, (now.y - last.y) * 0.01);
+        }
+        last = now;
+        draw();
+      });
+      ['pointerup', 'pointercancel'].forEach(function(name){
+        cv.addEventListener(name, function(e){ delete fingers[e.pointerId]; last = state(); });
+      });
+      cv.addEventListener('wheel', function(e){
+        if (!view) return;
+        e.preventDefault();
+        zoom(Math.exp(Math.max(-60, Math.min(60, e.deltaY * (e.deltaMode ? 20 : 1))) * 0.004)); draw();
+      }, { passive: false });
+      cv.addEventListener('dblclick', reset);
+      cv.addEventListener('keydown', function(e){
+        if (!view || e.ctrlKey || e.metaKey || e.altKey) return;
+        var keys = { ArrowLeft: function(){ turn(0.12, 0); }, ArrowRight: function(){ turn(-0.12, 0); },
+                     ArrowUp: function(){ turn(0, 0.12); }, ArrowDown: function(){ turn(0, -0.12); },
+                     '+': function(){ zoom(0.87); }, '=': function(){ zoom(0.87); },
+                     '-': function(){ zoom(1.15); }, '0': reset };
+        if (!keys[e.key]) return;
+        e.preventDefault(); keys[e.key](); draw();
+      });
+    }
+    window.addEventListener('resize', draw);
+
+    return {
+      load: function(scene){
+        // false if the browser cannot show the scene
+        if (gl) trash.forEach(function(t){
+          if (gl.isBuffer(t)) gl.deleteBuffer(t); else gl.deleteTexture(t);
+        });
+        trash = [];
+        if (grid && gl) gl.deleteVertexArray(grid.vao);
+        batches.forEach(function(b){ if (gl){ gl.deleteBuffer(b.buf); gl.deleteVertexArray(b.vao); } });
+        batches = []; grid = null; data = null; view = null; only = ''; frame = -1;
+        if (!scene) return false;
+        if (!canvas) newCanvas(false);
+        geoms = scene.geoms.map(makeGeom);
+        images = scene.images.map(function(url){
+          var image = { source: null, texture: null }, img = new Image();
+          img.onload = function(){
+            var c = document.createElement('canvas'), k = Math.min(1, 2048 / Math.max(img.width, img.height));
+            c.width = Math.max(1, Math.round(img.width * k)); c.height = Math.max(1, Math.round(img.height * k));
+            c.getContext('2d').drawImage(img, 0, 0, c.width, c.height);
+            image.source = c; draw();
+          };
+          img.src = url;
+          return image;
+        });
+        data = scene;
+        if (scene.anim) scene.moved = decode(scene.anim.m, Float32Array);
+        rebuild();
+        return true;
+      },
+      show: function(name){ only = name || ''; rebuild(); reset(); },
+      setFrame: function(i){
+        if (!data || !data.anim || i === frame) return;
+        frame = i;
+        geoms.forEach(function(g){ if (g.skin) bend(g, i); });
+        batches.forEach(function(b){ if (b.moves) place(b); });
+        draw();
+      },
+      setMode: function(m){ mode = m; draw(); },
+      reset: reset, toCamera: toCamera, redraw: draw
+    };
+  })();
+  var sceneNow = null, animIdx = 0, animPos = 0, animPlaying = false, animLastTs = 0, viewMode = 0;
+  function setupPreview(scene){
+    setAnimPlaying(false);
+    sceneNow = scene || null;
+    var card = document.getElementById('previewCard');
+    card.style.display = scene ? 'block' : 'none';
+    try {
+      if (!viewer.load(scene)) return;
+    } catch (e){
+      card.style.display = 'none';
+      setError('The 3D preview could not be shown: ' + e.message);
+      return;
+    }
+    var sel = document.getElementById('previewSel'), names = {};
+    sel.innerHTML = '';
+    [''].concat(scene.items.map(function(i){ return i.n; })).forEach(function(name){
+      if (names[name] || sel.options.length > 1000) return;
+      names[name] = true;
+      var op = document.createElement('option');
+      op.value = name; op.textContent = name || 'Whole scene';
+      sel.appendChild(op);
+    });
+    document.getElementById('cameraBtn').style.display = scene.camera ? '' : 'none';
+    document.getElementById('previewInfo').textContent = fmt(scene.items.length) + ' objects · '
+      + fmt(scene.vertices) + ' vertices · ' + fmt(scene.faces) + ' faces';
+    var notes = scene.notes || [];
+    document.getElementById('previewNotes').textContent = notes.length
+      ? 'Simplified or missing in this preview, not in the script: ' + notes.join(' · ') : '';
+    var anim = scene.anim;
+    document.getElementById('animControls').style.display = anim ? 'flex' : 'none';
+    if (anim){
+      document.getElementById('animSlider').max = anim.count - 1;
+      setAnimFrame(Math.round((anim.now - anim.start) / anim.step));
+    }
+    viewer.show('');
+  }
+  // ---- Animation of the preview ----
+  function setAnimFrame(idx){
+    var anim = sceneNow && sceneNow.anim;
+    if (!anim) return;
+    animIdx = Math.max(0, Math.min(anim.count - 1, idx));
+    viewer.setFrame(animIdx);
+    document.getElementById('animSlider').value = animIdx;
+    document.getElementById('animLabel').textContent = 'Frame ' + (anim.start + animIdx * anim.step)
+      + ' / ' + (anim.start + (anim.count - 1) * anim.step);
   }
   function animLoop(ts){
-    if (!animPlaying) return;
-    if (!animLastTs) animLastTs = ts;
-    var dt = (ts - animLastTs) / 1000; animLastTs = ts;
-    var fps = (sceneAnim && sceneAnim.fps) || 24;
-    var step = (sceneAnim && sceneAnim.step) || 1;
-    animPos += dt * fps / step;
-    if (animPos > animMaxIdx()) animPos = 0;
-    var idx = Math.floor(animPos);
-    if (idx !== animIdx) setAnimFrame(idx);
-    animRafId = requestAnimationFrame(animLoop);
+    var anim = sceneNow && sceneNow.anim;
+    if (!animPlaying || !anim) return;
+    if (animLastTs) animPos += (ts - animLastTs) / 1000 * anim.fps / anim.step;
+    animLastTs = ts;
+    if (animPos >= anim.count) animPos %= anim.count;
+    if (Math.floor(animPos) !== animIdx) setAnimFrame(Math.floor(animPos));
+    requestAnimationFrame(animLoop);
   }
   function setAnimPlaying(p){
+    if (p === animPlaying) return;
     animPlaying = p;
-    var btn = document.getElementById('animPlayBtn');
-    if (btn) btn.textContent = p ? '\u275a\u275a Pause' : '\u25b6 Play';
-    if (p){ animLastTs = 0; animRafId = requestAnimationFrame(animLoop); }
-    else if (animRafId){ cancelAnimationFrame(animRafId); animRafId = null; }
+    document.getElementById('animPlayBtn').textContent = p ? '\u275a\u275a Pause' : '\u25b6 Play';
+    if (p){ animLastTs = 0; animPos = animIdx; requestAnimationFrame(animLoop); }
   }
-  function updateAnimUI(){
-    var c = document.getElementById('animControls');
-    var show = !!(sceneAnim && curIsScenePreview && canvasMode);
-    if (c) c.style.display = show ? 'flex' : 'none';
-    if (!show && animPlaying) setAnimPlaying(false);
-    if (show && sceneAnim){
-      var sl = document.getElementById('animSlider');
-      if (sl){ sl.max = animMaxIdx(); sl.value = animIdx; }
-      setAnimFrame(animIdx);
-    }
-  }
-  function initAnimControls(){
-    if (initAnimControls._done) return; initAnimControls._done = true;
-    var b = document.getElementById('animPlayBtn');
-    if (b) b.addEventListener('click', function(){ setAnimPlaying(!animPlaying); });
-    var sl = document.getElementById('animSlider');
-    if (sl) sl.addEventListener('input', function(){
-      animPos = parseInt(sl.value, 10) || 0;
-      setAnimFrame(animPos);
-    });
-  }
-  // ---- Interactive 3D viewer (canvas: orbit / zoom / pan) ----
-  var VIEW0_EL = 0.61548;  // ~35.26 degrees (isometric start view as in the SVG)
-  function resetView(){
-    curView = { az: Math.PI/4, el: VIEW0_EL, dist: 1, tx: 0, ty: 0, fit: true };
-  }
-  function prepGeom(g){
-    var mn = [1e18,1e18,1e18], mx = [-1e18,-1e18,-1e18];
-    g.verts.forEach(function(v){
-      for (var k=0;k<3;k++){
-        if (v[k] < mn[k]) mn[k] = v[k];
-        if (v[k] > mx[k]) mx[k] = v[k];
-      }
-    });
-    geomCenter = [(mn[0]+mx[0])/2, (mn[1]+mx[1])/2, (mn[2]+mx[2])/2];
-    geomMin = mn.slice(); geomMax = mx.slice();
-    var dx = mx[0]-mn[0], dy = mx[1]-mn[1], dz = mx[2]-mn[2];
-    geomRadius = Math.sqrt(dx*dx + dy*dy + dz*dz)/2 || 1;
-  }
-  function fitTransform(W, H){
-    var ca = Math.cos(curView.az), sa = Math.sin(curView.az);
-    var ce = Math.cos(curView.el), se = Math.sin(curView.el);
-    var mnx = 1e18, mxx = -1e18, mny = 1e18, mxy = -1e18;
-    for (var i0 = 0; i0 < 2; i0++) for (var i1 = 0; i1 < 2; i1++) for (var i2 = 0; i2 < 2; i2++){
-      var x = (i0 ? geomMax[0] : geomMin[0]) - geomCenter[0];
-      var y = (i1 ? geomMax[1] : geomMin[1]) - geomCenter[1];
-      var z = (i2 ? geomMax[2] : geomMin[2]) - geomCenter[2];
-      var x1 = x * ca - y * sa;
-      var y1 = x * sa + y * ca;
-      var p0 = x1, p2 = y1 * se + z * ce;
-      if (p0 < mnx) mnx = p0; if (p0 > mxx) mxx = p0;
-      if (p2 < mny) mny = p2; if (p2 > mxy) mxy = p2;
-    }
-    var rx = Math.max(mxx - mnx, 1e-9), ry = Math.max(mxy - mny, 1e-9);
-    var b = Math.min(W * 0.94 / rx, H * 0.92 / ry);
-    return { base: b, ox: W / 2 - (mnx + mxx) / 2 * b, oy: H / 2 + (mny + mxy) / 2 * b };
-  }
-  function freezeFit(){
-    if (!curView || !curView.fit || !curGeom) return;
-    var cv = document.getElementById('previewCanvas');
-    var W = cv.clientWidth || 560;
-    var H = Math.round(Math.max(240, Math.min(430, W * 0.62)));
-    var f = fitTransform(W, H);
-    var def = Math.min(W, H) * 0.92 / (2 * geomRadius);
-    if (def > 0) curView.dist = f.base / def;
-    curView.tx = f.ox - W / 2;
-    curView.ty = f.oy - H / 2;
-    curView.fit = false;
-  }
-  function drawPreview(){
-    if (!canvasMode || !curGeom || !curView) return;
-    var cv = document.getElementById('previewCanvas');
-    var W = cv.clientWidth || (cv.parentNode ? cv.parentNode.clientWidth : 560) || 560;
-    var H = Math.round(Math.max(240, Math.min(430, W * 0.62)));
-    var dpr = Math.min(window.devicePixelRatio || 1, 2);
-    var bw = Math.round(W*dpr), bh = Math.round(H*dpr);
-    if (cv.width !== bw) cv.width = bw;
-    if (cv.height !== bh) cv.height = bh;
-    cv.style.height = H + 'px';
-    var ctx = cv.getContext('2d');
-    ctx.setTransform(dpr,0,0,dpr,0,0);
-    ctx.clearRect(0,0,W,H);
-    var _bg = ctx.createLinearGradient(0, 0, 0, H);
-    _bg.addColorStop(0, '#454e5e');
-    _bg.addColorStop(1, '#15181e');
-    ctx.fillStyle = _bg;
-    ctx.fillRect(0, 0, W, H);
-    var cx = geomCenter[0], cy = geomCenter[1], cz = geomCenter[2];
-    var ca = Math.cos(curView.az), sa = Math.sin(curView.az);
-    var ce = Math.cos(curView.el), se = Math.sin(curView.el);
-    var verts = curGeom.verts, polys = curGeom.polys;
-    var pts = new Array(verts.length);
-    for (var i=0;i<verts.length;i++){
-      var x = verts[i][0]-cx, y = verts[i][1]-cy, z = verts[i][2]-cz;
-      var x1 = x*ca - y*sa;
-      var y1 = x*sa + y*ca;
-      pts[i] = [x1, y1*ce - z*se, y1*se + z*ce];
-    }
-    var base, ox, oy;
-    if (curView.fit){
-      var _f = fitTransform(W, H);
-      base = _f.base; ox = _f.ox; oy = _f.oy;
-    } else {
-      base = Math.min(W,H) * 0.92 / (2*geomRadius) * curView.dist;
-      ox = W/2 + curView.tx; oy = H/2 + curView.ty;
-    }
-    if (viewMode !== 1 && geomMin && geomMax){
-      var _dz = geomMin[2] - geomCenter[2];
-      ctx.save();
-      ctx.fillStyle = 'rgba(0,0,0,0.38)';
-      ctx.beginPath();
-      ctx.ellipse(ox, oy - _dz * ce * base, geomRadius * base * 0.85, geomRadius * base * 0.22, 0, 0, Math.PI * 2);
-      ctx.fill();
-      ctx.restore();
-    }
-    var Lx=-0.45, Ly=-0.75, Lz=0.7, Ll=Math.sqrt(Lx*Lx+Ly*Ly+Lz*Lz);
-    Lx/=Ll; Ly/=Ll; Lz/=Ll;
-    var vcols = curGeom.cols || null;
-    var vnrm = (curGeom.norms && curGeom.norms.length === verts.length) ? curGeom.norms : null;
-    var vint = null;
-    if (vnrm){
-      var L2x = 0.62, L2y = -0.28, L2z = 0.42;
-      var L2l = Math.sqrt(L2x*L2x + L2y*L2y + L2z*L2z);
-      L2x /= L2l; L2y /= L2l; L2z /= L2l;
-      vint = new Array(verts.length);
-      for (var vi = 0; vi < verts.length; vi++){
-        var nnx = vnrm[vi][0], nny = vnrm[vi][1], nnz = vnrm[vi][2];
-        var _mx = nnx * ca - nny * sa;
-        var _my = nnx * sa + nny * ca;
-        var _mvx = _mx, _mvy = _my * ce - nnz * se, _mvz = _my * se + nnz * ce;
-        var _d1 = _mvx * Lx + _mvy * Ly + _mvz * Lz; if (_d1 < 0) _d1 = 0;
-        var _d2 = _mvx * L2x + _mvy * L2y + _mvz * L2z; if (_d2 < 0) _d2 = 0;
-        var _vv = 0.30 + 0.72 * _d1 + 0.28 * _d2;
-        vint[vi] = _vv > 1.25 ? 1.25 : _vv;
-      }
-    }
-    var faces = [];
-    for (var f=0;f<polys.length;f++){
-      var idx = polys[f];
-      var nx=0, ny=0, nz=0, dep=0;
-      for (var a=0;a<idx.length;a++){
-        var p = pts[idx[a]], q = pts[idx[(a+1)%idx.length]];
-        nx += (p[1]-q[1])*(p[2]+q[2]);
-        ny += (p[2]-q[2])*(p[0]+q[0]);
-        nz += (p[0]-q[0])*(p[1]+q[1]);
-        dep += p[1];
-      }
-      var inten;
-      if (vint){
-        var _sum = 0;
-        for (var a2 = 0; a2 < idx.length; a2++) _sum += vint[idx[a2]];
-        inten = _sum / idx.length;
-      } else {
-        var nl = Math.sqrt(nx*nx+ny*ny+nz*nz) || 1;
-        var _dd = (nx/nl)*Lx + (ny/nl)*Ly + (nz/nl)*Lz;
-        inten = _dd > 0 ? 0.30 + 0.95 * _dd : 0.30;
-      }
-      faces.push({ idx: idx, dep: dep/idx.length, inten: inten, fi: f });
-    }
-    faces.sort(function(a,b){ return b.dep - a.dep; });  // distant faces first
-    var _doStroke = faces.length <= 9000;
-    ctx.lineJoin = 'round';
-    for (var f2=0;f2<faces.length;f2++){
-      var fc = faces[f2], id2 = fc.idx;
-      ctx.beginPath();
-      for (var b=0;b<id2.length;b++){
-        var pp = pts[id2[b]];
-        var sx = ox + pp[0]*base, sy = oy - pp[2]*base;
-        if (b === 0) ctx.moveTo(sx,sy); else ctx.lineTo(sx,sy);
-      }
-      ctx.closePath();
-      if (viewMode === 1){
-        ctx.strokeStyle = '#f5792a';
-        ctx.lineWidth = 1;
-        ctx.stroke();
-      } else {
-        var bc = (vcols && vcols[fc.fi]) ? vcols[fc.fi] : [128, 138, 158];
-        var rr = Math.min(255, Math.round(bc[0] * fc.inten));
-        var gg = Math.min(255, Math.round(bc[1] * fc.inten));
-        var bb = Math.min(255, Math.round(bc[2] * fc.inten));
-        ctx.fillStyle = 'rgb(' + rr + ',' + gg + ',' + bb + ')';
-        ctx.fill();
-        if (viewMode === 2){
-          ctx.strokeStyle = 'rgba(255,140,40,0.9)';
-          ctx.lineWidth = 0.9;
-        } else if (_doStroke) {
-          ctx.strokeStyle = 'rgba(0,0,0,0.28)';
-          ctx.lineWidth = 0.7;
-        }
-        if (viewMode === 2 || _doStroke) ctx.stroke();
-      }
-    }
-  }
-  var pvPointers = {}, pvLast = null, pvPinch = 0, pvPan = false;
-  function pvPos(e){
-    var r = document.getElementById('previewCanvas').getBoundingClientRect();
-    return { x: e.clientX - r.left, y: e.clientY - r.top };
-  }
-  function initViewer(){
-    var cv = document.getElementById('previewCanvas');
-    if (!cv) return;
-    cv.addEventListener('contextmenu', function(e){ e.preventDefault(); });
-    cv.addEventListener('pointerdown', function(e){
-      freezeFit();
-      try { cv.setPointerCapture(e.pointerId); } catch (err) {}
-      pvPointers[e.pointerId] = pvPos(e);
-      pvPan = !!(e.shiftKey || e.button === 2 || e.button === 1);
-      if (Object.keys(pvPointers).length === 2){
-        var ps = Object.values(pvPointers);
-        pvPinch = Math.hypot(ps[0].x-ps[1].x, ps[0].y-ps[1].y);
-      }
-      pvLast = pvPos(e);
-    });
-    cv.addEventListener('pointermove', function(e){
-      if (!pvPointers[e.pointerId] || !curView) return;
-      var p = pvPos(e);
-      pvPointers[e.pointerId] = p;
-      var ids = Object.keys(pvPointers);
-      if (ids.length === 2){
-        var a = pvPointers[ids[0]], b = pvPointers[ids[1]];
-        var d = Math.hypot(a.x-b.x, a.y-b.y);
-        if (pvPinch > 0 && d > 0)
-          curView.dist = Math.max(0.05, Math.min(25, curView.dist * d / pvPinch));
-        pvPinch = d;
-        if (pvLast){ curView.tx += (p.x - pvLast.x)/2; curView.ty += (p.y - pvLast.y)/2; }
-      } else if (pvPan){
-        if (pvLast){ curView.tx += p.x - pvLast.x; curView.ty += p.y - pvLast.y; }
-      } else {
-        if (pvLast){
-          curView.az -= (p.x - pvLast.x) * 0.01;
-          curView.el += (p.y - pvLast.y) * 0.01;
-          var lim = 1.48;
-          if (curView.el > lim) curView.el = lim;
-          if (curView.el < -lim) curView.el = -lim;
-        }
-      }
-      pvLast = p;
-      drawPreview();
-    });
-    function pvUp(e){
-      delete pvPointers[e.pointerId];
-      pvPinch = 0;
-      var ids = Object.keys(pvPointers);
-      pvLast = ids.length ? pvPointers[ids[0]] : null;
-    }
-    cv.addEventListener('pointerup', pvUp);
-    cv.addEventListener('pointercancel', pvUp);
-    cv.addEventListener('wheel', function(e){
-      if (!canvasMode || !curView) return;
-      freezeFit();
-      e.preventDefault();
-      var f = Math.exp(-e.deltaY * 0.0012);
-      curView.dist = Math.max(0.05, Math.min(25, curView.dist * f));
-      drawPreview();
-    }, { passive: false });
-    cv.addEventListener('dblclick', function(){ resetView(); drawPreview(); });
-    cv.addEventListener('keydown', function(e){
-      if (!canvasMode || !curView) return;
-      freezeFit();
-      var step = 0.12, handled = true;
-      if (e.key === 'ArrowLeft') curView.az -= step;
-      else if (e.key === 'ArrowRight') curView.az += step;
-      else if (e.key === 'ArrowUp') curView.el = Math.min(1.48, curView.el + step);
-      else if (e.key === 'ArrowDown') curView.el = Math.max(-1.48, curView.el - step);
-      else if (e.key === '+' || e.key === '=') curView.dist = Math.min(25, curView.dist * 1.15);
-      else if (e.key === '-' || e.key === '_') curView.dist = Math.max(0.05, curView.dist / 1.15);
-      else if (e.key === '0'){ resetView(); }
-      else handled = false;
-      if (handled){ e.preventDefault(); drawPreview(); }
-    });
-    var rst = document.getElementById('resetViewBtn');
-    if (rst) rst.addEventListener('click', function(){ resetView(); drawPreview(); });
-    window.addEventListener('resize', function(){ drawPreview(); });
-  }
+  document.getElementById('animPlayBtn').addEventListener('click', function(){ setAnimPlaying(!animPlaying); });
+  document.getElementById('animSlider').addEventListener('input', function(){
+    setAnimFrame(parseInt(this.value, 10) || 0);
+    animPos = animIdx;
+  });
   function loadSettings(){
     try {
       var s = JSON.parse(localStorage.getItem('btc-settings') || '{}');
@@ -13018,13 +18270,13 @@ INDEX_HTML = r'''<!DOCTYPE html>
     var el = document.getElementById(id);
     if (el) el.addEventListener('change', saveSettings);
   });
-  initViewer();
-  document.getElementById('previewSel').addEventListener('change', function(){ showPreview(this.value); });
+  document.getElementById('previewSel').addEventListener('change', function(){ viewer.show(this.value); });
+  document.getElementById('resetViewBtn').addEventListener('click', viewer.reset);
+  document.getElementById('cameraBtn').addEventListener('click', viewer.toCamera);
   document.getElementById('wireBtn').addEventListener('click', function(){
     viewMode = (viewMode + 1) % 3;
-    document.getElementById('previewSvg').classList.toggle('wire', viewMode === 1);
-    if (canvasMode) drawPreview();
-    this.textContent = viewMode === 0 ? 'Wireframe' : (viewMode === 1 ? 'Shaded + wire' : 'Shaded');
+    viewer.setMode(viewMode);
+    this.textContent = ['Wireframe', 'Solid + wire', 'Solid'][viewMode];
   });
   document.getElementById('preset').addEventListener('change', function(){
     var v = this.value;
@@ -13268,8 +18520,8 @@ def _run_benchmark():
     except Exception:
         _L.append("zstandard:     not installed (built-in pure-Python decoder active)")
     _L.append("Max upload:    %d MB (env BLEND2CODE_MAX_INPUT_MB)" % (_SINGLE_MAX_UPLOAD // (1024 * 1024)))
-    _L.append("Analyze cap:   %d verts (env BLEND2CODE_ANALYZE_MAX_VERTS)"
-              % _env_int("BLEND2CODE_ANALYZE_MAX_VERTS", 1500000))
+    _L.append("3D preview:    up to %d faces (env BLEND2CODE_PREVIEW_MAX_FACES)"
+              % _env_int("BLEND2CODE_PREVIEW_MAX_FACES", ScenePreview.MAX_FACES))
 
     _sec("Converter benchmark (demo file)")
     _demo = None
@@ -13288,7 +18540,7 @@ def _run_benchmark():
         _a = _timed("Analyze demo (incl. preview)", lambda: analyze_blend(_demo, filename="demo.blend"))
         if _a:
             _L.append("  demo: %s objects, %s vertices (file declares %s)"
-                      % (_a.get("objects"), (_a.get("scene_preview") or {}).get("verts") and len((_a.get("scene_preview") or {}).get("verts") or []), _a.get("vertices")))
+                      % (_a.get("objects"), (_a.get("scene_preview") or {}).get("vertices"), _a.get("vertices")))
         _c1 = _timed("Export demo - Everything", lambda: export_blend_to_code(
             _demo, filename="demo.blend", options={"comments": False, "max_output_mb": 0}))
         if _c1:
@@ -13582,6 +18834,7 @@ class _SingleHandler(_BaseHTTPRequestHandler):
             mode = "alles"
         options = {
             "max_verts": _SINGLE_MODES[mode],
+            "preview": path == "/api/convert",
             "rekonstruktiv": mode == "rekonstruktiv",
             "kompakt": mode == "kompakt",
             "comments": q("comments", "0") == "1",

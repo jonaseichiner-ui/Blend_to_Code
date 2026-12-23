@@ -20,6 +20,7 @@ block between the BEGIN/END GENERATED FIELD MAPS markers in main.py.
 Entry format, see read_mapped() in main.py:
     (rna_attr, dna_path, kind, arg, default)
 """
+import copy
 import json
 import math
 import os
@@ -40,14 +41,21 @@ END = "# END GENERATED FIELD MAPS"
 SKIP = {
     "rna_type", "name", "type", "is_active", "use_pin_to_last",
     "execution_time", "persistent_uid", "show_expanded", "active",
+    "parent", "select", "hide", "color_tag", "use_fake_user", "tag",
+    "is_runtime_data", "use_extra_user", "filepath", "cache_directory",
+}
+# only for nodes: the look of the node, written separately
+SKIP_NODE = {
     "bl_idname", "bl_label", "bl_description", "bl_icon", "bl_static_type",
     "bl_width_default", "bl_width_min", "bl_width_max", "bl_height_default",
-    "bl_height_min", "bl_height_max", "parent", "location", "width",
-    "height", "width_hidden", "select", "show_options", "show_preview",
-    "show_texture", "hide", "use_custom_color", "color_tag", "warning_propagation",
-    "location_absolute", "use_fake_user", "tag", "is_runtime_data",
-    "use_extra_user", "filepath", "cache_directory",
+    "bl_height_min", "bl_height_max", "location", "width", "height",
+    "width_hidden", "show_options", "show_preview", "show_texture",
+    "use_custom_color", "warning_propagation", "location_absolute",
 }
+# those of them that every struct has, or that say nothing about the content
+GENERAL = {"rna_type", "name", "is_active", "use_pin_to_last", "tag",
+           "execution_time", "persistent_uid", "show_expanded", "active",
+           "use_fake_user", "is_runtime_data", "use_extra_user"}
 SKIP_BY_KIND = {
     "constraint": {"owner_space_object"},
     "object": set(),
@@ -83,20 +91,44 @@ OVERRIDE_VALUES = {
     ("CON/*", "target_space"): SPACES,
 }
 OVERRIDE_PATHS = {
+    # a new struct changes with them, which hides the field itself
+    ("SOFTBODY", "collision_collection"): "soft.collision_group",
+    ("SOFTBODY", "effector_weights.collection"):
+        "soft.effector_weights.group",
+    ("PARTICLESYSTEM", "reactor_target_object"): "target_ob",
     ("LIGHT/POINT", "energy"): "energy_new|energy",
     ("LIGHT/SUN", "energy"): "energy_new|energy",
     ("LIGHT/SPOT", "energy"): "energy_new|energy",
     ("LIGHT/AREA", "energy"): "energy_new|energy",
+    # clamped against each other, so the probe finds only one end
+    ("FMOD/LIMITS", "min_x"): "data.rect.xmin",
+    ("FMOD/LIMITS", "min_y"): "data.rect.ymin",
+    ("FMOD/*", "frame_start"): "sfra",
 }
 TWIST_MODE = ["twist_mode", "twist_mode", "e",
               [0, {"0": "Z_UP", "3": "MINIMUM", "4": "TANGENT"}], "MINIMUM"]
 ACTIVE_CLIP = ["use_active_clip", "data.flag", "b", [1, False], None]
+FILE_FORMAT = ["format.file_format", "storage.format.imtype", "e",
+               [0, {"0": "TARGA", "1": "IRIS", "4": "JPEG", "14": "TARGA_RAW",
+                    "17": "PNG", "20": "BMP", "21": "HDR", "22": "TIFF",
+                    "23": "OPEN_EXR", "26": "CINEON", "27": "DPX",
+                    "28": "OPEN_EXR_MULTILAYER", "30": "JPEG2000",
+                    "35": "WEBP"}], None]
+IMAGE_FORMATS = (
+    ("SCENE", "render.image_settings", "r.im_format", "IMAGE"),
+    ("NODE/CompositorNodeOutputFile", "format", "storage.format", None),
+    ("NODE/CompositorNodeOutputFile@4", "format", "storage.format", None))
 AUTO_TEXSPACE = ["use_auto_texspace", "texflag", "b", [1, False], True]
 OVERRIDE_ENTRIES = {
+    ("FLUID/FLOW", "flow_settings.flow_type"): [
+        "flow_settings.flow_type", "flow.type", "e",
+        [0, {"1": "SMOKE", "2": "FIRE", "3": "BOTH", "4": "LIQUID"}], "SMOKE"],
     ("OBJECT", "instance_type"): [
         "instance_type", "transflag", "e",
         [784, {"0": "NONE", "16": "VERTS", "256": "COLLECTION",
                "512": "FACES"}], "NONE"],
+    ("FMOD/*", "blend_in"): ["blend_in", "blendin", "v", None, 0.0],
+    ("FMOD/*", "blend_out"): ["blend_out", "blendout", "v", None, 0.0],
     ("MODBASE", "show_on_cage"): [
         "show_on_cage", "modifier.mode", "b", [8, False], False],
     ("MODBASE", "use_apply_on_spline"): [
@@ -127,6 +159,42 @@ OVERRIDE_ENTRIES = {
         "aerosol_density|dust_density", "storage.dust_density", "v", None,
         1.0],
     ("MOD/MESH_CACHE", "filepath"): ["filepath", "filepath", "s", None, ""],
+    ("MOD/OCEAN", "filepath"): ["filepath", "cachepath", "s", None, None],
+    **{("NODE/CompositorNode" + n, "scene"): ["scene", "id", "r", None, None]
+       for v in ("", "@4") for n in (
+           "RLayers" + v, "CryptomatteV2" + v, "Defocus" + v)},
+    **{("NODE/CompositorNodeMapValue@4", k): [k, "storage." + p, "v", None, d]
+       for k, p, d in (("offset", "loc", None), ("size", "size", None),
+                       ("min", "min", None), ("max", "max", None))},
+    ("NODE/CompositorNodeOutputFile", "format.file_format"): FILE_FORMAT,
+    ("NODE/CompositorNodeOutputFile@4", "format.file_format"): FILE_FORMAT,
+    **{(key, attr + ".media_type"): [
+        attr + ".media_type", path + ".imtype", "e",
+        [0, {k: {"28": "MULTI_LAYER_IMAGE", "24": "VIDEO"}.get(k, "IMAGE")
+             for k in [*FILE_FORMAT[3][1], "24"]}], default]
+       for key, attr, path, default in IMAGE_FORMATS},
+    **{(key, attr + ".color_depth"): [
+        attr + ".color_depth", path + ".depth", "e",
+        [0, {"1": "8", "2": "8", "4": "10", "8": "12", "16": "16",
+             "64": "32"}], None]
+       for key, attr, path, default in IMAGE_FORMATS},
+    # the choice of the type changes other settings, which the probe finds
+    ("NODE/CompositorNodeGlare@4", "glare_type"): [
+        "glare_type", "storage.type", "e",
+        [0, {"0": "SIMPLE_STAR", "1": "FOG_GLOW", "2": "STREAKS",
+             "3": "GHOSTS", "4": "BLOOM", "5": "SUN_BEAMS"}], "STREAKS"],
+    ("CON/ACTION", "action"): ["action", "data.act", "r", None, None],
+    ("PARTICLESYSTEM", "parent"): ["parent", "parent", "r", None, None],
+    ("PARTICLESYSTEM", "use_hair_dynamics"): [
+        "use_hair_dynamics", "flag", "b", [4, False], False],
+    ("COLLISION", "use"): ["use", "pd.deflect", "v", None, 1],
+    ("FIELD", "texture"): ["texture", "pd.tex", "r", None, None],
+    ("ARMATURE", "use_mirror_x"): [
+        "use_mirror_x", "flag", "b", [256, False], False],
+    ("SPLINE", "hide"): ["hide", "hide", "b", [1, False], False],
+    # drawn against border_max_x, so the probe does not find it
+    ("SCENE", "render.border_min_x"): [
+        "render.border_min_x", "r.border.xmin", "v", None, 0.0],
     # Blender keeps an older property with other names in sync with this one
     ("MATERIAL", "surface_render_method"): [
         "surface_render_method", "surface_render_method", "e",
@@ -136,11 +204,24 @@ OVERRIDE_ENTRIES = {
         "show_in_editmode", "modifier.mode", "b", [4, False], None],
 }
 # Used for files that do not have the field of the first entry
+# bits that Blender changes on its own (selected, needs an update)
+NOISE_BITS = {("BONE", "flag"): 4, ("FLUID/EFFECTOR", "effector.flags"): 8,
+              ("FLUID/FLOW", "flow.flags"): 128}
 FALLBACK_ENTRIES = {
     "MATERIAL": [["surface_render_method", "blend_method", "e",
                   [0, {"5": "BLENDED"}], "DITHERED"]],
 }
 DROP_ENTRIES = {("MATERIAL", "blend_method"),
+                ("BONE", "hide"),  # hides in another mode since 5.0
+                # filter settings of the old renderer, removed in 5.0
+                ("TEXTURE/IMAGE", "use_mipmap"),
+                ("TEXTURE/IMAGE", "use_mipmap_gauss"),
+                ("TEXTURE/IMAGE", "filter_type"),
+                ("TEXTURE/IMAGE", "filter_lightprobes"),
+                ("TEXTURE/IMAGE", "filter_eccentricity"),
+                ("TEXTURE/IMAGE", "use_filter_size_min"),
+                ("TEXTURE/IMAGE", "use_normal_map"),
+                ("FLUID/DOMAIN", "domain_settings.openvdb_cache_compress_type"),
                 ("NODE/ShaderNodeTexSky", "dust_density"),
                 ("NODE/ShaderNodeOutputLineStyle", "target"),
                 ("CON/COPY_ROTATION", "use_offset"),  # older name of mix_mode
@@ -150,6 +231,24 @@ SCENE_GROUPS = ["render", "render.image_settings", "view_settings",
                 "display_settings", "unit_settings", "eevee"]
 SCENE_SKIP = {"resolution_x", "resolution_y", "fps", "fps_base", "engine",
               "file_extension", "is_movie_format", "border_min_x"}
+
+
+# Pointers to structs that belong to their owner alone: read them, too
+NESTED = ("sim_parms", "coll_parms", "effector_weights", "soft", "pd",
+          "domain", "flow", "effector", "coba", "custom_shape_transform")
+TEXTURE_TYPES = ("BLEND", "CLOUDS", "DISTORTED_NOISE", "IMAGE", "MAGIC",
+                 "MARBLE", "MUSGRAVE", "NOISE", "STUCCI", "VORONOI", "WOOD")
+FMODIFIER_TYPES = ("GENERATOR", "FNGENERATOR", "ENVELOPE", "CYCLES", "NOISE",
+                   "LIMITS", "STEPPED")
+FLUID_CACHE = {"cache_frame_start", "cache_frame_end", "cache_frame_offset",
+               "cache_type", "cache_data_format", "cache_mesh_format",
+               "cache_noise_format", "cache_particle_format",
+               "cache_resumable",
+               "cache_frame_pause_data",
+               "cache_frame_pause_noise", "cache_frame_pause_mesh",
+               "cache_frame_pause_particles", "cache_frame_pause_guide"} | {
+    state + name for state in ("is_cache_baking_", "has_cache_baked_")
+    for name in ("data", "noise", "mesh", "particles", "guide", "any")}
 
 
 def flatten(struct, prefix="", depth=0, out=None):
@@ -182,7 +281,7 @@ def flatten(struct, prefix="", depth=0, out=None):
             if b2c.safe_get(v, "id") is not None and b2c.safe_get(
                     b2c.safe_get(v, "id"), "name") is not None:
                 out[path] = ["ID", type(v).__name__, b2c.obj_name(v)]
-            elif a in ("storage", "data"):
+            elif a in ("storage", "data") + NESTED:
                 flatten(v, path + ".", depth + 1, out)
             continue
         if isinstance(v, bytes):
@@ -319,6 +418,11 @@ def infer(prop_type, is_array, is_flag, base_rna, base, tests):
         for p in sorted(common):
             if all(dna.get(p) == rna for _t, rna, dna in tests):
                 return p, "s", None
+        for p in sorted(common, key=lambda x: (x.count("."), x)):
+            # the number of a vertex group, 0 = none ("zz" is the first one)
+            if base.get(p, 0) == 0 and all(
+                    dna.get(p) == 1 for _t, _r, dna in tests):
+                return p, "g", None
         return None
     if prop_type == "POINTER":
         for p in sorted(common):
@@ -367,6 +471,7 @@ class Probe:
         self.maps = {}
         self.classes = {}  # probe key -> DNA struct name
         self.unmapped = []
+        self.menu_inputs = {}
 
     def reset(self):
         bpy = self.bpy
@@ -397,12 +502,14 @@ class Probe:
             "Material": bpy.data.materials.new("T_mat"),
             "Text": bpy.data.texts.new("T_txt"),
             "Texture": bpy.data.textures.new("T_tex", "CLOUDS"),
+            "World": bpy.data.worlds.new("T_world"),
         }
 
     def object_candidates(self):
         return [self.t_mesh, self.t_curve, self.t_arm, self.t_lat, self.t_cam]
 
-    def run(self, key, make, find, groups=("",), only=None, skip=()):
+    def run(self, key, make, find, groups=("",), only=None, skip=(),
+            also=()):
         """make(name) -> RNA struct; find(exporter) -> {name: DNA struct}."""
         def keep(item):
             # data-blocks without users are not written to the file
@@ -426,7 +533,13 @@ class Probe:
             for prop in holder.bl_rna.properties:
                 pid = prop.identifier
                 attr = (grp + "." if grp else "") + pid
-                if pid in SKIP or pid in skip or prop.is_readonly:
+                if prop.is_readonly:
+                    continue
+                node = key.startswith("NODE/")
+                if (pid in SKIP and pid not in also) or pid in skip or \
+                        node and pid in SKIP_NODE:
+                    if pid not in GENERAL:
+                        self.unmapped.append((key, attr, "left out"))
                     continue
                 if getattr(prop, "is_deprecated", False):
                     continue
@@ -446,8 +559,11 @@ class Probe:
                             cur = getattr(cur, part)
                         if not near(plain(getattr(cur, pid)), default):
                             known = None
-                except Exception:
+                except Exception as e:
+                    self.unmapped.append((key, attr, f"unreadable: {e}"))
                     continue
+                if not tests:
+                    self.unmapped.append((key, attr, "no test value"))
                 done = []
                 for tag, val in tests:
                     n += 1
@@ -534,7 +650,7 @@ class Probe:
         def find(exp):
             out = {}
             for ob in exp.list_struct("Object"):
-                if b2c.obj_name(ob) != "o":
+                if b2c.obj_name(ob) != self.host.name:
                     continue
                 cur = b2c.safe_get(b2c.safe_get(ob, "modifiers"), "first")
                 while cur is not None:
@@ -543,17 +659,27 @@ class Probe:
                     cur = b2c.safe_get(m, "next")
             return out
         for t in types:
-            if t.startswith("GREASE_PENCIL") or t in (
-                    "NODES", "FLUID", "PARTICLE_SYSTEM", "CLOTH", "COLLISION",
-                    "SOFT_BODY", "DYNAMIC_PAINT", "SURFACE",
-                    "MESH_TO_VOLUME", "VOLUME_DISPLACE"):
+            if t in ("NODES", "FLUID", "PARTICLE_SYSTEM", "COLLISION",
+                     "SOFT_BODY", "DYNAMIC_PAINT", "SURFACE", "CLOTH"):
                 continue
             self.reset()
+            self.host = self.obj
+            if t.startswith("GREASE_PENCIL"):
+                new = getattr(self.bpy.data, "grease_pencils_v3",
+                              self.bpy.data.grease_pencils).new
+                self.host = self.bpy.data.objects.new("host", new("gp"))
+            elif t in ("MESH_TO_VOLUME", "VOLUME_DISPLACE"):
+                self.host = self.bpy.data.objects.new(
+                    "host", self.bpy.data.volumes.new("vol"))
+            if self.host is not self.obj:
+                if self.host.type != "VOLUME":
+                    self.host.vertex_groups.new(name="zz")
+                self.bpy.context.collection.objects.link(self.host)
 
             def make(name):
                 try:
-                    m = self.obj.modifiers.new(name, t)
-                except TypeError:
+                    m = self.host.modifiers.new(name, t)
+                except (TypeError, RuntimeError):
                     return None
                 if m is not None:
                     m.show_viewport = m.show_render = False
@@ -564,6 +690,7 @@ class Probe:
                            "use_pin_to_last"})
 
         self.reset()
+        self.host = self.obj
         self.run("MODBASE", lambda n: self.obj.modifiers.new(n, "CAST"),
                  find, only={"show_viewport", "show_render", "show_in_editmode",
                              "show_on_cage"})
@@ -593,13 +720,21 @@ class Probe:
         for tree_type, prefixes in (
                 ("ShaderNodeTree", ("ShaderNode",)),
                 ("GeometryNodeTree", ("GeometryNode", "FunctionNode",
-                                      "ShaderNode"))):
+                                      "ShaderNode")),
+                ("CompositorNodeTree", ("CompositorNode",))):
             names = sorted(n for n in dir(bpy.types) if n.startswith(prefixes))
             for idname in names:
                 if "NODE/" + idname in self.maps or idname.endswith("Tree"):
                     continue
                 self.reset()
-                tree = bpy.data.node_groups.new("T_tree", tree_type)
+                scene = bpy.context.scene
+                if tree_type == "CompositorNodeTree" and \
+                        hasattr(scene, "node_tree"):  # before 5.0
+                    scene.use_nodes = True
+                    tree = scene.node_tree
+                    tree.nodes.clear()
+                else:
+                    tree = bpy.data.node_groups.new("T_tree", tree_type)
                 self.targets["NodeTree"] = bpy.data.node_groups.new(
                     "T_sub", tree_type)
 
@@ -612,14 +747,74 @@ class Probe:
                     return node
 
                 def find(exp):
+                    embedded = [b2c.safe_get(x, "nodetree")
+                                for x in exp.list_struct("Scene")]
                     for cls in ("bNodeTree", "NodeTree"):
-                        for t in exp.list_struct(cls):
-                            if b2c.obj_name(t) == "T_tree":
+                        for t in [x for x in embedded if x is not None] \
+                                + exp.list_struct(cls):
+                            if b2c.obj_name(t) in ("T_tree",
+                                                   "Compositing Nodetree",
+                                                   "Compositor Nodetree",
+                                                   "Compositing Node Tree"):
                                 return {b2c.cstr(b2c.safe_get(x, "name")): x
                                         for x in b2c.listbase_items(
                                             b2c.safe_get(t, "nodes"))}
                     return {}
-                self.run("NODE/" + idname, make, find)
+                self.run("NODE/" + idname, make, find,
+                         groups=("", "format") if idname ==
+                         "CompositorNodeOutputFile" else ("",))
+
+    def menus(self):
+        """Menu inputs with fixed entries: a file stores only their number.
+        One node per entry, then read back what was stored."""
+        bpy = self.bpy
+        self.reset()
+        found = {}
+        for tree_type in ("ShaderNodeTree", "GeometryNodeTree",
+                          "CompositorNodeTree"):
+            tree = bpy.data.node_groups.new("T_menus", tree_type)
+            tree.use_fake_user = True
+            for idname in sorted(n for n in dir(bpy.types) if n.startswith(
+                    ("ShaderNode", "GeometryNode", "FunctionNode",
+                     "CompositorNode"))):
+                try:
+                    first = tree.nodes.new(idname)
+                except RuntimeError:
+                    continue
+                for i, sock in enumerate(first.inputs):
+                    if sock.type != "MENU" or idname in found:
+                        continue
+                    try:
+                        sock.default_value = "?"
+                    except TypeError as e:
+                        names = re.findall(r"'([^']*)'",
+                                           str(e).split("not found in", 1)[-1])
+                    for name in names if idname != \
+                            "GeometryNodeMenuSwitch" else ():
+                        node = tree.nodes.new(idname)
+                        node.inputs[i].default_value = name
+                        node.label = "|".join((idname, sock.identifier, name))
+                tree.nodes.remove(first)
+            self.bpy.ops.wm.save_as_mainfile(filepath=self.path,
+                                             check_existing=False)
+            with open(self.path, "rb") as fh:
+                exp = b2c.BlendExporter(fh.read())
+            exp.open()
+            try:
+                for t in exp.list_struct("bNodeTree"):
+                    for node in b2c.listbase_items(b2c.safe_get(t, "nodes")):
+                        label = b2c.cstr(b2c.safe_get(node, "label"))
+                        if label.count("|") != 2:
+                            continue
+                        idname, ident, name = label.split("|")
+                        for sock in b2c.listbase_items(node.inputs):
+                            if b2c.cstr(sock.identifier) == ident:
+                                self.menu_inputs.setdefault(
+                                    idname, {}).setdefault(ident, {})[str(
+                                        sock.default_value.value)] = name
+            finally:
+                exp.close()
+            found = dict(self.menu_inputs)
 
     def data(self):
         bpy = self.bpy
@@ -662,7 +857,8 @@ class Probe:
                        "paint_clone_slot"})
         self.reset()
         self.run("WORLD", lambda n: bpy.data.worlds.new(n),
-                 self.by_id("World"), skip={"use_nodes"})
+                 self.by_id("World"), skip={"use_nodes"},
+                 groups=("", "mist_settings", "light_settings"))
         self.reset()
         self.run("SPEAKER", lambda n: bpy.data.speakers.new(n),
                  self.by_id("Speaker"))
@@ -671,7 +867,13 @@ class Probe:
         def scene(name):
             return bpy.data.scenes.new(name)
         self.run("SCENE", scene, self.by_id("Scene"),
-                 groups=("",), only={"frame_step", "gravity", "use_gravity"})
+                 groups=("",), only={
+                     "frame_step", "gravity", "use_gravity",
+                     "use_preview_range", "frame_preview_start",
+                     "frame_preview_end", "show_subframe",
+                     "sync_mode", "use_audio_scrub", "audio_volume",
+                     "audio_distance_model", "audio_doppler_speed",
+                     "audio_doppler_factor"})
         entries = self.maps.get("SCENE", [])
         for grp in SCENE_GROUPS:
             self.reset()
@@ -682,21 +884,264 @@ class Probe:
         self.maps["SCENE"] = entries
 
 
+    def object_with(self, name, data=None):
+        ob = self.bpy.data.objects.new(
+            name, data or self.bpy.data.meshes.new(name))
+        self.bpy.context.collection.objects.link(ob)
+        ob.use_fake_user = True
+        if ob.type == "MESH":
+            ob.vertex_groups.new(name="zz")
+            ob.data.uv_layers.new(name="zz")
+        return ob
+
+    def animation(self):
+        """Modifiers of F-Curves, and NLA strips."""
+        for t in FMODIFIER_TYPES:
+            self.reset()
+
+            def make(name):
+                curve = self.object_with(name).driver_add("location", 0)
+                while curve.modifiers:
+                    curve.modifiers.remove(curve.modifiers[0])
+                return curve.modifiers.new(t)
+
+            def find(exp):
+                out = {}
+                for ob in exp.list_struct("Object"):
+                    adt = b2c.safe_get(ob, "adt")
+                    for curve in b2c.listbase_items(
+                            b2c.safe_get(adt, "drivers")) if adt else ():
+                        out[b2c.obj_name(ob)] = b2c.listbase_items(
+                            b2c.safe_get(curve, "modifiers"))[0]
+                return out
+            self.run("FMOD/" + t, make, find,
+                     skip={"active", "is_valid"})
+        self.reset()
+
+        def strip(name):
+            ob = self.object_with(name)
+            ob.keyframe_insert("location", frame=1)
+            ob.keyframe_insert("location", frame=11)
+            action = ob.animation_data.action
+            ob.animation_data.action = None
+            return ob.animation_data.nla_tracks.new().strips.new(
+                name, 1, action)
+
+        def find_strip(exp):
+            out = {}
+            for ob in exp.list_struct("Object"):
+                adt = b2c.safe_get(ob, "adt")
+                for track in b2c.listbase_items(
+                        b2c.safe_get(adt, "nla_tracks")) if adt else ():
+                    out[b2c.obj_name(ob)] = b2c.listbase_items(
+                        b2c.safe_get(track, "strips"))[0]
+            return out
+        self.run("STRIP", strip, find_strip,
+                 skip={"action", "action_slot", "action_slot_handle",
+                       "frame_start_ui", "frame_end_ui", "strip_time",
+                       "influence", "last_slot_identifier",
+                       "action_frame_start", "action_frame_end",
+                       "frame_start", "frame_end", "scale", "repeat"})
+
+    def bones(self):
+        bpy = self.bpy
+
+        def make(name):
+            ob = self.object_with(name, bpy.data.armatures.new(name))
+            ob.data.use_fake_user = True
+            bpy.context.view_layer.objects.active = ob
+            bpy.ops.object.mode_set(mode="EDIT")
+            ob.data.edit_bones.new("bone").tail = (0, 0, 1)
+            bpy.ops.object.mode_set(mode="OBJECT")
+            return ob
+
+        def find_bone(exp):
+            return {b2c.obj_name(a): b2c.listbase_items(
+                b2c.safe_get(a, "bonebase"))[0]
+                for a in exp.list_struct("bArmature")
+                if b2c.listbase_items(b2c.safe_get(a, "bonebase"))}
+
+        def find_pose(exp):
+            out = {}
+            for ob in exp.list_struct("Object"):
+                pose = b2c.safe_get(ob, "pose")
+                items = b2c.listbase_items(
+                    b2c.safe_get(pose, "chanbase")) if pose else ()
+                if items:
+                    out[b2c.obj_name(ob)] = items[0]
+            return out
+        self.reset()
+        self.run("BONE", lambda n: make(n).data.bones[0], find_bone,
+                 groups=("", "color"), also={"hide"}, skip={
+                     "select_head", "select_tail", "head_radius_",
+                     "bbone_custom_handle_start", "bbone_custom_handle_end"})
+        self.reset()
+        self.run("POSEBONE", lambda n: make(n).pose.bones[0], find_pose,
+                 groups=("", "color"), skip={
+                     "rotation_mode", "rotation_euler", "rotation_quaternion",
+                     "rotation_axis_angle", "scale", "matrix", "matrix_basis",
+                     "location", "bone_group", "bone_group_index"})
+        self.reset()
+        self.run("ARMATURE", lambda n: bpy.data.armatures.new(n),
+                 self.by_id("bArmature"), skip={"use_mirror_x"})
+
+    def physics(self):
+        bpy = self.bpy
+        self.reset()
+
+        def soft(name):
+            ob = self.object_with(name)
+            return ob.modifiers.new("m", "SOFT_BODY").settings
+        self.run("SOFTBODY", soft, self.by_id("Object"),
+                 groups=("", "effector_weights"))
+        self.reset()
+
+        def collision(name):
+            ob = self.object_with(name)
+            ob.modifiers.new("m", "COLLISION")
+            return ob.collision
+        self.run("COLLISION", collision, self.by_id("Object"), skip={"use"})
+        self.reset()
+
+        def field(name):
+            ob = self.object_with(name)
+            with bpy.context.temp_override(object=ob, active_object=ob):
+                bpy.ops.object.forcefield_toggle()
+            return ob.field
+        self.run("FIELD", field, self.by_id("Object"), skip={
+            "source_object", "texture"}, also={"type"})
+
+        def first_modifier(exp):
+            return {name: b2c.safe_get(b2c.safe_get(ob, "modifiers"), "first")
+                    for name, ob in self.by_id("Object")(exp).items()}
+
+        def cloth(name):
+            return self.object_with(name).modifiers.new("m", "CLOTH")
+        self.reset()
+        self.run("MOD/CLOTH", cloth, first_modifier, groups=(
+            "", "settings", "collision_settings",
+            "settings.effector_weights"), skip={
+                "show_viewport", "show_render", "show_in_editmode",
+                "show_on_cage", "use_apply_on_spline", "use_pin_to_last"})
+        for t, part in (("DOMAIN", "domain_settings"),
+                        ("FLOW", "flow_settings"),
+                        ("EFFECTOR", "effector_settings")):
+            self.reset()
+
+            def make(name):
+                m = self.object_with(name).modifiers.new("m", "FLUID")
+                m.show_viewport = m.show_render = False
+                m.fluid_type = t
+                return m
+            self.run("FLUID/" + t, make, first_modifier, groups=(
+                (part, part + ".effector_weights") if t == "DOMAIN"
+                else (part,)), skip=FLUID_CACHE)
+        self.reset()
+        self.run("PARTICLES", lambda n: bpy.data.particles.new(n),
+                 self.by_id("ParticleSettings"), also={"type"},
+                 groups=("", "effector_weights"), skip={
+                     "active_dupliweight", "active_instanceweight"})
+
+        def system(name):
+            ob = self.object_with(name)
+            ob.data.from_pydata([(0, 0, 0), (1, 0, 0), (0, 1, 0)], [],
+                                [(0, 1, 2)])
+            ob.modifiers.new(name, "PARTICLE_SYSTEM")
+            return ob.particle_systems[0]
+
+        def find_system(exp):
+            out = {}
+            for ob in exp.list_struct("Object"):
+                items = b2c.listbase_items(b2c.safe_get(ob, "particlesystem"))
+                if items:
+                    out[b2c.obj_name(ob)] = items[0]
+            return out
+        self.reset()
+        self.run("PARTICLESYSTEM", system, find_system,
+                 skip={"settings", "use_hair_dynamics"})
+
+    def other_data(self):
+        bpy = self.bpy
+        for key, coll, struct, groups in (
+                ("LATTICE", "lattices", "Lattice", ("",)),
+                ("META", "metaballs", "MetaBall", ("",)),
+                ("VOLUME", "volumes", "Volume", ("", "display", "render"))):
+            self.reset()
+            self.run(key, getattr(bpy.data, coll).new, self.by_id(struct),
+                     groups=groups, skip={"points_u", "points_v", "points_w"})
+        self.reset()
+
+        def element(name):
+            data = bpy.data.metaballs.new(name)
+            data.use_fake_user = True
+            return data.elements.new()
+        self.run("METAELEMENT", element, lambda exp: {
+            b2c.obj_name(m): b2c.listbase_items(b2c.safe_get(m, "elems"))[0]
+            for m in exp.list_struct("MetaBall")
+            if b2c.listbase_items(b2c.safe_get(m, "elems"))},
+            also={"type", "hide"})
+        for t in ("SPHERE", "PLANE", "VOLUME"):
+            self.reset()
+            if t not in [i.identifier for i in bpy.types.LightProbe.bl_rna
+                         .properties["type"].enum_items]:
+                continue
+            self.run("PROBE/" + t, lambda n: bpy.data.lightprobes.new(n, t),
+                     self.by_id("LightProbe"))
+        for t in TEXTURE_TYPES:
+            self.reset()
+            self.run("TEXTURE/" + t, lambda n: bpy.data.textures.new(n, t),
+                     self.by_id("Tex"), skip={"use_nodes"})
+        self.reset()
+        self.run("COLLECTION", lambda n: bpy.data.collections.new(n),
+                 self.by_id("Collection"), also={"color_tag"},
+                 skip={"active_exporter_index"})
+        self.reset()
+        self.run("VIEWLAYER", bpy.context.scene.view_layers.new,
+                 lambda exp: {b2c.cstr(b2c.safe_get(v, "name")): v
+                              for s in exp.list_struct("Scene")
+                              for v in b2c.listbase_items(
+                                  b2c.safe_get(s, "view_layers"))},
+                 groups=("", "eevee"), skip={"active_lightgroup_index",
+                                             "active_aov_index"})
+
+
 def cmd_probe(out):
     import bpy
     p = Probe(bpy)
+    p.animation()
+    p.bones()
+    p.physics()
+    p.other_data()
     p.data()
     p.modifiers()
     p.constraints()
     p.nodes()
+    p.menus()
     with open(out, "w", encoding="utf-8") as fh:
         json.dump({"blender": bpy.app.version_string, "maps": p.maps, "classes": p.classes,
+                   "menus": p.menu_inputs,
                    "unmapped": p.unmapped}, fh, indent=1)
     print("%s: %d structs, %d properties mapped, %d not mapped -> %s" % (
         bpy.app.version_string, len(p.maps),
         sum(map(len, p.maps.values())), len(p.unmapped), out))
     sys.stdout.flush()
     os._exit(0)
+
+
+def split_versions(merged, probes):
+    """Many node settings became inputs in Blender 5.0, but files still hold
+    the old fields. Such nodes get maps of their own for older files ("@4")."""
+    def attrs(pr, key):
+        return {e[0] for e in pr["maps"].get(key, [])}
+    new = [p for p in probes if int(p["blender"].split(".")[0]) >= 5]
+    old = [p for p in probes if p not in new]
+    for key in [k for k in merged if k.startswith("NODE/")]:
+        now = set().union(*(attrs(p, key) for p in new))
+        before = set().union(*(attrs(p, key) for p in old))
+        if before - now and any(key in p["maps"] for p in new):
+            merged[key + "@4"] = [copy.deepcopy(e) for e in merged[key]
+                                  if e[0] in before]
+            merged[key] = [e for e in merged[key] if e[0] in now]
 
 
 def merge(probes):
@@ -722,6 +1167,7 @@ def merge(probes):
                             # renamed between versions: try both
                             h[3][1][val] = (cur if isinstance(cur, list)
                                             else [cur]) + [ident]
+    split_versions(merged, probes)
     # Scene settings are always written if they differ from the startup
     # scene, so leave out those that the newest version does not have, and
     # flags that any version lacks: their bit exists there, without meaning.
@@ -735,18 +1181,30 @@ def merge(probes):
         for i, e in enumerate(entries):
             e[1] = OVERRIDE_PATHS.get((key, e[0]), e[1])
             entries[i] = OVERRIDE_ENTRIES.get((key, e[0]), e)
+            if e[2] == "b" and (key, e[1]) in NOISE_BITS:
+                e[3][0] &= ~NOISE_BITS[key, e[1]]
             if key.startswith("NODE/") and e[0] == "mute":
                 # output nodes also change the "active output" bit
                 entries[i] = ["mute", "flag", "b", [512, False], False]
             if e[0] == "is_active_output":
                 e[4] = None  # depends on the other output nodes: always emit
-        merged[key] = [e for e in entries if (key, e[0]) not in DROP_ENTRIES]
+        merged[key] = [e for e in entries if (key, e[0]) not in DROP_ENTRIES
+                       and not (key == "FLUID/DOMAIN"
+                                and e[0].split(".")[-1] in FLUID_CACHE)]
         merged[key] += FALLBACK_ENTRIES.get(key, [])
     for (key, attr), entry in OVERRIDE_ENTRIES.items():
         if key in merged and attr not in [
                 e[0].split("|")[0] for e in merged[key]]:
             merged[key].append(entry)
     merged = factor(merged)
+    for (key, attr), path in OVERRIDE_PATHS.items():
+        for e in merged.get(key, []) if key.endswith("*") else ():
+            if e[0] == attr:
+                e[1] = path
+    for (key, attr), entry in OVERRIDE_ENTRIES.items():
+        if key.endswith("*") and key in merged and attr not in [
+                e[0].split("|")[0] for e in merged[key]]:
+            merged[key].append(entry)
     for (key, attr), table in OVERRIDE_VALUES.items():
         for e in merged.get(key, []):
             if e[0] == attr:
@@ -756,7 +1214,8 @@ def merge(probes):
 
 def factor(merged):
     """Move entries shared by most structs of a group to a '<group>/*' key."""
-    for group in ("NODE", "CON", "MOD", "LIGHT", "CURVE"):
+    for group in ("NODE", "CON", "MOD", "LIGHT", "CURVE", "TEXTURE", "PROBE",
+                  "FMOD"):
         keys = [k for k in merged if k.startswith(group + "/")]
         count = {}
         for k in keys:
@@ -800,7 +1259,20 @@ def cmd_write(files):
                     if k.startswith("NODE/")})
     lines += ["}", "KNOWN_NODE_TYPES = set(\"\"\""]
     lines += textwrap.wrap(" ".join(nodes), 78)
-    lines += ["\"\"\".split())", "FIELD_MAPS = {"]
+    lines += ["\"\"\".split())",
+              "# Menu inputs of nodes: {node: {input: {stored: entry}}}",
+              "MENU_INPUTS = {"]
+    menus = {}
+    for pr in reversed(probes):
+        for idname, inputs in pr["menus"].items():
+            for ident, table in inputs.items():
+                menus.setdefault(idname, {}).setdefault(ident, {}).update(
+                    {int(k): v for k, v in table.items()})
+    for idname in sorted(menus):
+        lines.append("    %r: {" % idname)
+        lines += ["        %r: %r," % kv for kv in menus[idname].items()]
+        lines.append("    },")
+    lines += ["}", "FIELD_MAPS = {"]
     for key in sorted(merged):
         lines.append("    %r: (" % key)
         for e in merged[key]:

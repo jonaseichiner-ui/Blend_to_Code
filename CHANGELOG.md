@@ -3,6 +3,47 @@
 All notable changes to this project are documented here.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
+## [1.8.0] - 2026-12-23
+
+3D viewer:
+
+- New viewer: it draws real, shaded surfaces with material colors, image
+  textures, transparency and texts. The old one left out most faces, so that
+  often only dots were visible. Without WebGL it draws in software.
+- It shows the visible objects of the scene as Blender does: collection
+  instances, hidden objects, curves, NURBS surfaces, metaballs, armatures,
+  shape keys, Mirror, Array, Solidify, Screw and Subdivision modifiers.
+- Camera view, start view that fits the scene, and playback that includes
+  bones. What the preview simplifies is listed below it.
+- Meshes with millions of faces are simplified without holes.
+
+Now converted:
+
+- Compositor nodes with their groups, animation and output files, also from
+  4.x files to the node groups of Blender 5.0.
+- Item lists of repeat, simulation, for-each, bake, capture, menu switch and
+  index switch nodes; zones, panels and menus of node groups.
+- NURBS surfaces, F-Curve modifiers, NLA, action slots, light probes, force
+  fields, fluid settings, curve maps and custom bevel profiles, legacy
+  textures, hair curves, fonts, sounds, bone targets of Armature constraints,
+  own texture spaces, view layers, data-blocks and actions without users.
+
+Fixed:
+
+- Small meshes could lose their faces when a large scene was reduced to fit
+  the size limit, for example the floor below a detailed figure.
+- `--reconstruct` put UVs, materials and other data on the wrong faces of
+  recognized primitives. An operator is now used only if it creates exactly
+  the same mesh including its UVs.
+- The render formats JPEG 2000, DPX, Cineon and raw Targa, and color depths
+  of 10 and 12 bit, became another format or depth.
+- Scripts from files of 4.x lost the content of repeat zones in Blender 5.0,
+  because sockets were found by their position only.
+- Node settings that are inputs since Blender 5.0 (menus such as the type of
+  the Glare node) were written as numbers or not at all.
+- Reading zstd data and large meshes is faster and needs less memory.
+- `--benchmark` reported no vertices for the preview.
+
 ## [1.7.0] - 2026-12-22
 
 Changed behavior:

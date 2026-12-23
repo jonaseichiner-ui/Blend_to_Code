@@ -132,6 +132,8 @@ out. If the code still does not fit, the warning says so.
 - **Geometry Nodes:** geometry node groups are exported as real node trees
   (interface sockets, node defaults, material assignments, nested groups)
   and attached to the corresponding `NODES` modifiers.
+- **Compositor:** node trees with groups, curves, animation and File Output
+  slots, for Blender 4.x and 5.0.
 - **Grease Pencil:** GP v3 (Blender ≥ 5.0) and legacy GP v2 strokes are
   exported with layers, frames, stroke points and materials.
 - **Materials:** node trees rebuilt node by node; packed images embedded.
@@ -149,14 +151,12 @@ out. If the code still does not fit, the warning says so.
   edge-collapse with topology/material/UV barriers and flip protection
   reduces it while preserving shape and materials (grid clustering
   as fallback for extreme ratios).
-- **Interactive preview** in the browser: whole scene or per mesh,
-  orbit/zoom/pan, shaded or wireframe. Preview geometry is produced by
-  voxel clustering with dual faces, so dense meshes stay solid and small
-  objects don't vanish; local Mirror, Array and Subdivision modifiers
-  are applied (approximations — the generated code contains the real ones).
-  Animated objects (location/rotation/scale, following parent chains)
-  can be played back with the play button / frame slider under the
-  canvas.
+- **Interactive 3D preview** in the browser: shaded surfaces with material
+  colors and image textures, whole scene or one object, orbit/zoom/pan, camera
+  view, wireframe. Collection instances, curves, NURBS, metaballs, texts and
+  the Mirror, Array, Solidify, Screw and Subdivision modifiers are rebuilt.
+  Animated objects and armatures can be played back. It uses WebGL and falls
+  back to a software renderer. Simplified parts are listed below the picture.
 
 ## How it works
 
@@ -175,23 +175,20 @@ out. If the code still does not fit, the warning says so.
 - The generated code is tested with Blender 4.2, 4.5 and 5.0 (see
   [Development](#development)). A setting that your version does not have is
   skipped and printed as `Not set: …`.
-- Not transferred, with a warning: data linked from other files, sounds, fonts,
-  movie clips, masks, brush and particle textures, light probes, hair curves,
-  the video sequencer and compositor nodes.
-- Also not transferred, with a warning: the item lists of simulation, repeat, bake
-  and menu switch nodes, F-Curve modifiers other than Cycles, the bone list of
-  Armature constraints and the point grids of NURBS surfaces.
-- Not transferred, without a warning: Multires levels, the layer selection of
-  Data Transfer, the vertex group of Explode, Spline IK joint bindings and the
-  texture space of meshes.
+- Not transferred, with a warning: data linked from other files, movie clips,
+  masks, Alembic and USD cache files, the strips of the video sequencer, combed
+  particle hair, sculpted Multires levels, texture slots of particles, and
+  lists of a few modifiers (Dynamic Paint, Grease Pencil Dash, Time and Tint).
+- Not transferred, without a warning: a few rarely used settings, such as the
+  layer selection of Data Transfer and the joint bindings of Spline IK.
 - Files from before 2.5: animation is not read, and UV maps can be missing
   (seen with a 2.41 file).
 - A few very old shader node types no longer exist in modern Blender and
   are skipped (noted in the generated code).
 - Physics *settings* are transferred; baked simulation caches are not.
-- The browser preview is an approximation (modifier stack limited to
-  Mirror/Array/Subdivision; animation shows object transforms only, no
-  shape keys/drivers) — the generated code is the full fidelity path.
+- The browser preview is an approximation: Geometry Nodes, other modifiers,
+  particles, constraints and procedural patterns are left out or simplified.
+  The generated code contains the real ones.
 - The whole source file is held in RAM during conversion; very large
   scenes (100 MB+) want a machine with plenty of memory (16–32 GB
   recommended).
@@ -203,7 +200,7 @@ Safety limits can be tuned without code changes:
 | Variable | Default | Effect |
 |---|---|---|
 | `BLEND2CODE_MAX_INPUT_MB` | `1024` | Maximum accepted upload size (MB) in the web server. |
-| `BLEND2CODE_ANALYZE_MAX_VERTS` | `1500000` | Vertex budget for preview extraction during analysis. |
+| `BLEND2CODE_PREVIEW_MAX_FACES` | `1000000` | Largest number of faces in the 3D preview. |
 | `BLEND2CODE_MAX_UNPACKED_MB` | `8192` | Maximum size of a compressed file after unpacking. |
 | `PORT` | `8000` | Port of the web server. |
 | `BLEND2CODE_JOBS` | all cores | Worker processes for parallel object extraction on large files (`0`/`off` = serial; CLI: `--jobs N`). |
@@ -213,7 +210,7 @@ Safety limits can be tuned without code changes:
 Example (larger machine, local use only):
 
 ```bash
-BLEND2CODE_MAX_INPUT_MB=4096 BLEND2CODE_ANALYZE_MAX_VERTS=8000000 python main.py
+BLEND2CODE_MAX_INPUT_MB=4096 BLEND2CODE_PREVIEW_MAX_FACES=4000000 python main.py
 ```
 
 ## Requirements
