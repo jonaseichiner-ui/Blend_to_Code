@@ -3,6 +3,28 @@
 All notable changes to this project are documented here.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
+## [1.11.0] - 2026-12-23
+
+More of the `.blend` is in the script. Found by comparing every readable
+setting of a real rig before and after:
+
+- Drivers: "Use Self" was read wrongly, so expressions with `self` stopped
+  working. Muted drivers stay muted, and fallback values, context properties
+  and the shape of driver curves are kept.
+- Actions: blending, influence, extrapolation and "NLA off" when an action
+  is mixed with NLA tracks.
+- Rigs: the settings of the iTaSC solver, mirrored posing, locked vertex
+  groups. Objects on a bone are attached after the bones are built.
+- Nodes: muted links stay muted, in the 3D viewer as well. Collapsed nodes,
+  their width, own colors and hidden options.
+- Lights: light and shadow linking with excluded members, and the visibility
+  of lights for the camera and as shadow catchers.
+- Scenes: ray tracing of EEVEE, the shutter curve of motion blur, stereo
+  views, muted sound, shading of Workbench renders.
+- Meshes: hidden points, edges and faces. Images: "View as Render" and half
+  precision. Line Art settings of objects and materials.
+- A note says that line sets of Freestyle are not exported.
+
 ## [1.10.0] - 2026-12-23
 
 The 3D viewer is now an editor:

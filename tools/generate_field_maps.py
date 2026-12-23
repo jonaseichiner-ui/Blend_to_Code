@@ -83,7 +83,10 @@ OBJECT_ATTRS = [
     "use_shape_key_edit_mode", "use_camera_lock_parent",
     "lightgroup", "shadow_terminator_normal_offset",
     "shadow_terminator_geometry_offset", "shadow_terminator_shading_offset",
-    "display.show_shadows",
+    "display.show_shadows", "use_grease_pencil_lights", "lineart.usage",
+    "lineart.use_crease_override", "lineart.crease_threshold",
+    "lineart.use_intersection_priority_override",
+    "lineart.intersection_priority",
 ]
 # Corrections the probe cannot measure: values that only exist on data the
 # probe does not build (bones, meshes with instancing), and fields that Blender
@@ -287,7 +290,8 @@ SCENE_GROUPS = ["render", "render.image_settings", "view_settings",
                 "render.image_settings.display_settings",
                 "render.image_settings.stereo_3d_format",
                 "render.ffmpeg", "render.bake", "safe_areas", "display",
-                "grease_pencil_settings", "hydra"]
+                "grease_pencil_settings", "hydra",
+                "eevee.ray_tracing_options", "display.shading"]
 SCENE_SKIP = {"resolution_x", "resolution_y", "fps", "fps_base", "engine",
               "file_extension", "is_movie_format", "border_min_x"}
 
@@ -959,7 +963,7 @@ class Probe:
         self.reset()
         self.run("OBJECT", lambda n: bpy.data.objects.new(n, None),
                  self.by_id("Object"), only=set(OBJECT_ATTRS),
-                 groups=("", "display"))
+                 groups=("", "display", "lineart"))
         self.reset()
         self.run("MESH", lambda n: bpy.data.meshes.new(n), self.by_id("Mesh"),
                  only={"remesh_mode", "remesh_voxel_size",
@@ -973,7 +977,7 @@ class Probe:
         self.run("MATERIAL", lambda n: bpy.data.materials.new(n),
                  self.by_id("Material"),
                  skip={"use_nodes", "diffuse_color", "paint_active_slot",
-                       "paint_clone_slot"})
+                       "paint_clone_slot"}, groups=("", "lineart"))
         self.reset()
         self.run("WORLD", lambda n: bpy.data.worlds.new(n),
                  self.by_id("World"), skip={"use_nodes"},

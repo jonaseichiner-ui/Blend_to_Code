@@ -191,10 +191,15 @@ out. If the code still does not fit, the warning says so.
   and Map Value, and the shader node Point Density.
 - Not transferred, with a warning: data linked from other files, movie clips,
   masks, Alembic and USD cache files, the strips of the video sequencer, combed
-  particle hair, sculpted Multires levels, texture slots of particles, and
-  the surfaces of Dynamic Paint.
+  particle hair, sculpted Multires levels, texture slots of particles, the
+  line sets of Freestyle, and the surfaces of Dynamic Paint.
 - Not transferred, without a warning: a few rarely used settings, such as the
-  layer selection of Data Transfer and the joint bindings of Spline IK.
+  layer selection of Data Transfer and the joint bindings of Spline IK, and
+  what only concerns the editor: tool and brush settings, keying sets,
+  selected edges, and motion path display.
+- The script is usually larger than the `.blend`, about twice as large for a
+  textured model: a `.blend` can be compressed, while the script is plain
+  text, in which embedded images take a third more space.
 - Files from before 2.5: animation is not read, and UV maps can be missing
   (seen with a 2.41 file).
 - A few very old shader node types no longer exist in modern Blender and
