@@ -994,7 +994,7 @@ try:
 except ImportError:  # left out of some builds of Python
     lzma = None
 
-__version__ = "1.14.0"
+__version__ = "1.14.1"
 
 warnings.filterwarnings("ignore")
 
@@ -1200,6 +1200,11 @@ def fnum(x):
         _FNUM_CACHE.clear()
     _FNUM_CACHE[xf] = result
     return result
+
+
+def short_float(x):
+    """The number that `fnum` writes."""
+    return float(x) if math.isinf(x) else float(fnum(x))
 
 
 def _mesh_geom_key(info):
@@ -11558,20 +11563,17 @@ class Reader:
 # Generic extraction
 # ----------------------------------------------------------------------
 
-def walk_linked(first, max_items=1000000):
-    """Follow a linked list through .next (protected against endless loops)."""
-    out = []
-    seen = set()
-    cur = first
+def walk_linked(first, max_items=1000000, head=None):
+    """Follow a linked list through .next. Every item is read again from the
+    file, so a list that ends in itself is recognized by the position."""
+    out, seen, cur = [], set(), first
     while cur is not None and len(out) < max_items:
-        if id(cur) in seen:
+        at = getattr(cur, "_blk_off", None) or id(cur)
+        if at in seen:
             break
-        seen.add(id(cur))
+        seen.add(at)
         out.append(cur)
-        nxt = safe_get(cur, "next")
-        if nxt is cur:
-            break
-        cur = nxt
+        cur = safe_get(safe_get(cur, head) if head else cur, "next")
     return out
 
 
@@ -11592,12 +11594,7 @@ def listbase_items(lb, max_items=1000000):
 
 def linked_by(lb, head):
     """Items of a list whose link to the next one is in a nested struct."""
-    out, seen, cur = [], set(), safe_get(lb, "first")
-    while cur is not None and id(cur) not in seen:
-        seen.add(id(cur))
-        out.append(cur)
-        cur = safe_get(safe_get(cur, head), "next")
-    return out
+    return walk_linked(safe_get(lb, "first"), head=head)
 
 
 def simple_scalar(v):
@@ -12488,7 +12485,7 @@ class BlendExporter:
             return None, None
         vals = struct.unpack(self.reader.endian + "f" * (count * 4),
                              raw[: count * 16])
-        return [tuple(float(fnum(c)) for c in vals[i:i + 4])
+        return [tuple(short_float(c) for c in vals[i:i + 4])
                 for i in range(0, len(vals), 4)], "f"
 
     def _read_weights(self, raw, count):
@@ -14196,9 +14193,17 @@ class BlendExporter:
         parent = {}
         for i, coll in enumerate(items):
             first = int_val(safe_get(coll, "child_index"))
-            for c in range(first, first + int_val(
-                    safe_get(coll, "child_count"))):
+            for c in range(max(first, 0), min(len(items), first + int_val(
+                    safe_get(coll, "child_count")))):
                 parent[c] = i
+        for i in range(len(items)):
+            # damaged file: a collection inside itself would never end
+            above, at = {i}, parent.get(i)
+            while at is not None and at not in above:
+                above.add(at)
+                at = parent.get(at)
+            if at is not None:
+                parent.pop(i)
         out = []
         for i, coll in enumerate(items):
             flags = int_val(safe_get(coll, "flags"))
@@ -16130,6 +16135,9 @@ class BlendExporter:
     def _gen_helpers(self, L, body):
         text = "\n".join(line for line in body
                          if not line.lstrip().startswith(("#", "'", '"')))
+        if re.search(r"\b(inf|nan)\b", text):
+            L.append("inf, nan = float('inf'), 0.0")
+            L.append("")
         used = {h for h in SCRIPT_HELPERS if h + "(" in text}
         for h in list(used):
             used.update(SCRIPT_HELPER_NEEDS.get(h, ()))
@@ -16386,7 +16394,7 @@ class BlendExporter:
                               if k == "scene" and v), None)
                 layers = next((sc.get("view_layers") for sc in self.scenes_info
                                if sc["name"] == scene), None) or ()
-                if node["view_layer"] < len(layers):
+                if 0 <= node["view_layer"] < len(layers):
                     name = layers[node["view_layer"]]["name"]
                     ap(f"_set({nv}, {{'layer': {name!r}}})")
             if node.get("file_slots") is not None:
@@ -17594,7 +17602,8 @@ class BlendExporter:
                                   for k, v in fields),
                         ", ".join("%r: [%s]" % (k, ", ".join(map(fnum, v)))
                                   for k, v in points.items()),
-                        [(g, p, float(fnum(w))) for g, p, w in weights])
+                        [(g, p, short_float(min(max(w, 0), 1)))
+                         for g, p, w in weights])
                     for fields, points, weights in strokes).split(", ")
                 if strokes else (), "])")
 
@@ -27579,6 +27588,17 @@ class _ThreadingHTTPServer(ThreadingHTTPServer):
     allow_reuse_address = os.name != "nt"
 
 
+def _finite(value):
+    """Without the numbers that JSON does not know."""
+    if isinstance(value, float):
+        return value if math.isfinite(value) else 0.0
+    if isinstance(value, dict):
+        return {k: _finite(v) for k, v in value.items()}
+    if isinstance(value, (list, tuple)):
+        return [_finite(v) for v in value]
+    return value
+
+
 class _SingleHandler(_BaseHTTPRequestHandler):
     server_version = "BlendToCode/" + __version__
     protocol_version = "HTTP/1.1"
@@ -27696,7 +27716,11 @@ class _SingleHandler(_BaseHTTPRequestHandler):
                 pass
 
     def _send_json(self, status, obj):
-        self._send(status, json.dumps(obj, ensure_ascii=False))
+        try:
+            text = json.dumps(obj, ensure_ascii=False, allow_nan=False)
+        except ValueError:  # a browser cannot read NaN and Infinity
+            text = json.dumps(_finite(obj), ensure_ascii=False)
+        self._send(status, text)
 
     def log_message(self, fmt, *args):
         sys.stderr.write("[server] %s\n" % (fmt % args))
@@ -27730,7 +27754,7 @@ class _SingleHandler(_BaseHTTPRequestHandler):
             with _PREVIEWS_LOCK:
                 _view = _PREVIEWS.get(_qs.get("id", [""])[0])
             _n = _qs.get("n", [""])[0]
-            if _view is None or not _n.isdecimal() or \
+            if _view is None or not _n.isdecimal() or len(_n) > 9 or \
                     int(_n) >= len(_view.files):
                 self._send_json(404, {"error": "Unknown image."})
             else:
@@ -27783,7 +27807,8 @@ class _SingleHandler(_BaseHTTPRequestHandler):
         if path == "/api/edits":
             try:
                 self._send_json(200, {"id": _add_edits(data)})
-            except (ValueError, TypeError, AttributeError) as e:
+            except (ValueError, TypeError, AttributeError,
+                    RecursionError) as e:
                 self._send_json(400, {"error": f"Damaged changes: {e}"})
             return
         if path == "/api/texture":

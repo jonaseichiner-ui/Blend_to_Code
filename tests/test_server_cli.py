@@ -14,6 +14,7 @@ import subprocess
 import sys
 import threading
 import time
+import types
 import urllib.parse
 import zlib
 
@@ -444,6 +445,63 @@ def test_waiting_files_are_limited(server, monkeypatch):
                  for _ in range(4)]
     assert [status for status, _text in found] == [200, 200, 503, 503]
     assert "waiting" in json.loads(found[3][1])["error"]
+
+
+def test_damaged_requests_are_answered(server):
+    rig = (ROOT / "tests" / "files" / "rig.blend").read_bytes()
+    scene = json.loads(request(
+        server, "POST", "/api/analyze", rig)[1])["scene_preview"]
+    assert request(server, "GET", "/api/preview/image?id="
+                   + scene["id"] + "&n=" + "9" * 5000)[0] == 404
+    assert request(server, "POST", "/api/edits", b"[" * 100000)[0] == 400
+
+
+def test_answers_without_infinite_numbers():
+    found = b2c._finite({"a": [1.5, float("nan")], "b": (float("inf"), "x")})
+    assert json.loads(json.dumps(found, allow_nan=False)) == {
+        "a": [1.5, 0.0], "b": [0.0, "x"]}
+
+
+# ------------------------------------------------------------- damaged files
+class Item:
+    """Item of a list; the next one is read again each time, as in a file."""
+    def __init__(self, places, at):
+        self.places, self._blk_off = places, at
+
+    @property
+    def next(self):
+        after = self.places[self._blk_off]
+        return after and Item(self.places, after)
+
+    @property
+    def base(self):
+        return self
+
+
+@pytest.mark.parametrize("places, found", [
+    ({1: 2, 2: 3, 3: None}, [1, 2, 3]), ({1: 2, 2: 3, 3: 2}, [1, 2, 3]),
+    ({1: 1}, [1])])
+def test_lists_that_lead_back_into_themselves(places, found):
+    first = Item(places, 1)
+    assert [i._blk_off for i in b2c.walk_linked(first, 50)] == found
+    assert [i._blk_off for i in b2c.linked_by(
+        types.SimpleNamespace(first=first), "base")] == found
+
+
+def test_bone_collections_inside_each_other():
+    def item(name, first, count):
+        return types.SimpleNamespace(
+            name=name, child_index=first, child_count=count, flags=1,
+            bones=None, prop=None, next=None)
+    items = [item(b"A", 1, 1), item(b"B", 0, 1), item(b"C", 2, 1),
+             item(b"D", 4, 2 ** 31 - 1), item(b"E", -5, 0)]
+    for one, after in zip(items, items[1:]):
+        one.next = after
+    found = b2c.BlendExporter(b"")._bone_collections(types.SimpleNamespace(
+        collections=types.SimpleNamespace(first=items[0])))
+    parents = [row[1] for row in found]
+    assert parents[2:] == [None, None, 3]
+    assert parents[:2] in ([None, 0], [1, None])
 
 
 @pytest.mark.parametrize("number", ["9" * 5000, "\u00b2", "-1", "x", ""])

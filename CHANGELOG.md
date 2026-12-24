@@ -3,6 +3,20 @@
 All notable changes to this project are documented here.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
+## [1.14.1] - 2026-12-24
+
+Found with about 16,000 damaged files and with program code in every text that
+is read from a file. No such text became a command in a script.
+
+- Fixed: bone collections that contain each other kept the page busy forever,
+  and their script would have frozen Blender. The circle is cut now.
+- Fixed: a list in the file that leads back into itself was read up to a
+  million times, or without an end. It is read once now.
+- Fixed: numbers that are infinite or not a number no longer stop the
+  conversion, the script or the page.
+- Fixed: a compositor node with a wrong view layer stopped the conversion.
+- The server answers damaged requests that ended the connection before.
+
 ## [1.14.0] - 2026-12-24
 
 - Scripts are always compressed now, without loss: a character with textures
