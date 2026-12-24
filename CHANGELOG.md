@@ -23,7 +23,8 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
   shape keys in the script. The check of the page did report it.
 - Fixed: after opening a second file without reloading the page, the viewer
   could show it with the materials of the first one.
-- `start.bat` starts the page on Windows with a double-click. A second start
+- A double-click on `main.py` starts everything and opens the page. If that
+  fails on Windows, the window stays open and shows the reason. A second start
   opens the page that is already running.
 
 Safety:

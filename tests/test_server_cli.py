@@ -107,17 +107,67 @@ def test_second_start_opens_the_running_page(monkeypatch, capsys):
     assert not b2c._is_running(server.server_port)
 
 
+def test_opening_the_file_starts_everything(tmp_path):
+    """main.py without arguments, from any folder: server and browser."""
+    with socket.socket() as free:
+        free.bind(("127.0.0.1", 0))
+        port = free.getsockname()[1]
+    browser, opened = tmp_path / "browser.py", tmp_path / "opened.txt"
+    browser.write_text("import sys\nopen(sys.argv[1], 'w').write(sys.argv[2])")
+    command = [pathlib.Path(p).as_posix()
+               for p in (sys.executable, browser, opened)]
+    process = subprocess.Popen(
+        [sys.executable, str(ROOT / "main.py")], cwd=tmp_path,
+        stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
+        stderr=subprocess.DEVNULL, env={
+            **os.environ, "PORT": str(port),
+            "BROWSER": " ".join(f"'{part}'" for part in command) + " %s"})
+    try:
+        for _ in range(300):
+            if opened.exists() and opened.read_text():
+                break
+            assert process.poll() is None
+            time.sleep(0.1)
+        assert opened.read_text() == f"http://127.0.0.1:{port}/"
+        assert b2c._is_running(port)
+    finally:
+        process.kill()
+        process.wait()
+
+
 @pytest.mark.skipif(os.name != "nt", reason="only for Windows")
-def test_start_bat(tmp_path):
-    def start(*args):
-        return subprocess.run(
-            ["cmd", "/c", str(ROOT / "start.bat"), *map(str, args)],
-            capture_output=True, text=True, timeout=120, cwd=tmp_path,
-            stdin=subprocess.DEVNULL)
-    result = start("--version")
+def test_windows_opens_the_file_with_python():
+    if subprocess.run(["cmd", "/c", "assoc", ".py"],
+                      capture_output=True).returncode:
+        pytest.skip("Python files are not linked to Python here")
+    result = subprocess.run(["cmd", "/c", str(ROOT / "main.py"), "--version"],
+                            capture_output=True, text=True, timeout=60)
     assert result.returncode == 0 and b2c.__version__ in result.stdout
-    result = start("--unknown")
-    assert result.returncode == 1 and "went wrong" in result.stdout
+
+
+@pytest.mark.parametrize("args, system, waits", [
+    ([], "nt", True), (["8000"], "nt", False), ([], "posix", False)])
+def test_window_stays_open_after_an_error(args, system, waits, monkeypatch):
+    def broken(argv):
+        raise ValueError("broken")
+    asked = []
+    monkeypatch.setattr(b2c, "_standalone_main", broken)
+    monkeypatch.setattr("traceback.print_exc", lambda: None)
+    monkeypatch.setattr("builtins.input", asked.append)
+    with monkeypatch.context() as patch:
+        patch.setattr(b2c.os, "name", system)
+        code = b2c._start(["main.py", *args])
+    assert code == 1 and bool(asked) is waits
+
+
+def test_old_python_is_explained(monkeypatch, capsys):
+    text = (ROOT / "main.py").read_text(encoding="utf-8")
+    monkeypatch.setattr("builtins.input", lambda _text: "")
+    with monkeypatch.context() as patch:
+        patch.setattr(sys, "version_info", (3, 8, 1))
+        with pytest.raises(SystemExit):
+            exec(text[:text.index("# SDNA parser")], {"__name__": "__main__"})
+    assert "needs Python 3.10" in capsys.readouterr().out
 
 
 def test_help_and_version():

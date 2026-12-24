@@ -21,13 +21,14 @@ dependencies** (Python 3.10+ standard library only). Just run it:
 
 ## Quick start
 
-### Windows, with a double-click
+### With a double-click
 
 1. Install [Python](https://www.python.org/downloads/) 3.10 or newer, once.
 2. On GitHub press **Code**, then **Download ZIP**, and unpack the file.
-3. Double-click `start.bat`. The page opens in the browser.
+3. Double-click `main.py`. The page opens in the browser.
 
-Close the black window to stop.
+Close the black window to stop. If an editor opens instead: right-click
+`main.py`, **Open with**, **Python**.
 
 ### Web UI
 

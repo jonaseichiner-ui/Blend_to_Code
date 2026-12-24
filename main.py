@@ -4,7 +4,7 @@
 ======================================================================
  Blend -> Code  (all-in-one file)
 ======================================================================
- Just run:  python main.py
+ Double-click this file, or run:  python main.py
  -> starts the web server and opens the browser automatically.
  -> Upload a .blend file there, copy the code, paste it into an AI
     chat or run it directly in Blender. The output is code only.
@@ -24,6 +24,18 @@
  comment before the parser code), the exporter and the web UI.
 ======================================================================
 """
+
+import sys
+
+if sys.version_info < (3, 10) and __name__ == "__main__":
+    print("Blend -> Code needs Python 3.10 or newer, this is Python %d.%d.\n"
+          "Download it from https://www.python.org/downloads/, install it,\n"
+          "and open main.py again." % sys.version_info[:2])
+    try:
+        input("\nPress Enter to close this window.")
+    except (EOFError, RuntimeError):
+        pass  # not started with a double-click
+    sys.exit(1)
 
 
 # ======================================================================
@@ -955,7 +967,6 @@ class BlenderFile(object):
 
 # ======================================================================
 
-import sys
 import os
 import argparse
 import ast
@@ -27906,5 +27917,25 @@ def _standalone_main(argv):
     return _single_serve(port, not args.no_browser)
 
 
+def _start(argv):
+    """After a double-click on Windows the window closes with the program:
+    keep it open if something went wrong, so that the reason can be read."""
+    try:
+        code = _standalone_main(argv)
+    except SystemExit as e:
+        code = e.code
+    except Exception:
+        import traceback
+        traceback.print_exc()
+        code = 1
+    if code and len(argv) == 1 and os.name == "nt":
+        try:
+            input("\nSomething went wrong, see the message above.\n"
+                  "Press Enter to close this window.")
+        except (EOFError, RuntimeError, KeyboardInterrupt):
+            pass
+    return code
+
+
 if __name__ == "__main__":
-    raise SystemExit(_standalone_main(sys.argv))
+    raise SystemExit(_start(sys.argv))
