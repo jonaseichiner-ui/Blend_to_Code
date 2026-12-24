@@ -107,42 +107,45 @@ def test_second_start_opens_the_running_page(monkeypatch, capsys):
     assert not b2c._is_running(server.server_port)
 
 
-def test_opening_the_file_starts_everything(tmp_path):
+@pytest.mark.parametrize("how", ["python", pytest.param(
+    "double-click", marks=pytest.mark.skipif(
+        os.name != "nt", reason="only for Windows"))])
+def test_opening_the_file_starts_everything(how, tmp_path, monkeypatch):
     """main.py without arguments, from any folder: server and browser."""
     with socket.socket() as free:
         free.bind(("127.0.0.1", 0))
         port = free.getsockname()[1]
     browser, opened = tmp_path / "browser.py", tmp_path / "opened.txt"
-    browser.write_text("import sys\nopen(sys.argv[1], 'w').write(sys.argv[2])")
+    browser.write_text(
+        "import sys\nopen(sys.argv[1], 'w').write(sys.argv[2])")
     command = [pathlib.Path(p).as_posix()
                for p in (sys.executable, browser, opened)]
-    process = subprocess.Popen(
-        [sys.executable, str(ROOT / "main.py")], cwd=tmp_path,
-        stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
-        stderr=subprocess.DEVNULL, env={
-            **os.environ, "PORT": str(port),
-            "BROWSER": " ".join(f"'{part}'" for part in command) + " %s"})
+    monkeypatch.setenv("PORT", str(port))
+    monkeypatch.setenv(
+        "BROWSER", " ".join(f"'{part}'" for part in command) + " %s")
+    monkeypatch.chdir(tmp_path)
+    if how == "python":
+        process = subprocess.Popen(
+            [sys.executable, str(ROOT / "main.py")], stdin=subprocess.DEVNULL,
+            stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    else:
+        os.startfile(ROOT / "main.py")  # what the Explorer does
     try:
         for _ in range(300):
             if opened.exists() and opened.read_text():
                 break
-            assert process.poll() is None
             time.sleep(0.1)
         assert opened.read_text() == f"http://127.0.0.1:{port}/"
         assert b2c._is_running(port)
     finally:
-        process.kill()
-        process.wait()
-
-
-@pytest.mark.skipif(os.name != "nt", reason="only for Windows")
-def test_windows_opens_the_file_with_python():
-    if subprocess.run(["cmd", "/c", "assoc", ".py"],
-                      capture_output=True).returncode:
-        pytest.skip("Python files are not linked to Python here")
-    result = subprocess.run(["cmd", "/c", str(ROOT / "main.py"), "--version"],
-                            capture_output=True, text=True, timeout=60)
-    assert result.returncode == 0 and b2c.__version__ in result.stdout
+        if how == "python":
+            process.kill()
+            process.wait()
+        else:
+            for line in subprocess.run(["netstat", "-ano"], text=True,
+                                       capture_output=True).stdout.split("\n"):
+                if f"127.0.0.1:{port} " in line and "LISTENING" in line:
+                    os.kill(int(line.split()[-1]), 9)
 
 
 @pytest.mark.parametrize("args, system, waits", [
