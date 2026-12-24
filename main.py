@@ -4,7 +4,7 @@
 ======================================================================
  Blend -> Code  (all-in-one file)
 ======================================================================
- Just run:  python main.py
+ Double-click this file, or run:  python main.py
  -> starts the web server and opens the browser automatically.
  -> Upload a .blend file there, copy the code, paste it into an AI
     chat or run it directly in Blender. The output is code only.
@@ -18,12 +18,24 @@
 
  Requirements: Python 3.10+ (standard library only).
  Compressed .blend files are read with a built-in decoder, or faster
- with the optional package 'zstandard' (--install-zstandard).
+ with the optional package 'zstandard' (pip install zstandard).
 
  This file contains: the tinyblend SDNA parser (MIT license, see the
  comment before the parser code), the exporter and the web UI.
 ======================================================================
 """
+
+import sys
+
+if sys.version_info < (3, 10) and __name__ == "__main__":
+    print("Blend -> Code needs Python 3.10 or newer, this is Python %d.%d.\n"
+          "Download it from https://www.python.org/downloads/, install it,\n"
+          "and open main.py again." % sys.version_info[:2])
+    try:
+        input("\nPress Enter to close this window.")
+    except (EOFError, RuntimeError):
+        pass  # not started with a double-click
+    sys.exit(1)
 
 
 # ======================================================================
@@ -46,10 +58,6 @@ scenes = blend_file.list('Scene')
 
 for scene in scenes:
     print(scene.id.name)
-
-# Dont know the fields names of a certain blender struct, no problem:
-print(blend_file.tree('World'))
-
 ```
 
 Author: Gabriel Dube
@@ -298,9 +306,6 @@ class BlenderObject(object):
         
         return file
 
-    def tree(self, recursive=True, max_level=999):
-        return self.file.tree(type(self).__name__, recursive, max_level)
-
 class BlenderObjectFactory(object):
     """
         Object that reads blender structures from datablocks. A BlenderObjectFactory
@@ -485,24 +490,6 @@ class BlenderObjectFactory(object):
             raise RuntimeError('Parent blend file was freed')
         
         return file
-
-    def find_by_name(self, name):
-        """
-            Find and build an object by name. If the object does not have a name,
-            raise a BlenderFileReadException.
-
-            author: Gabriel Dube
-        """
-        if not self.has_name:
-            raise BlenderFileReadException('Object type do not have a name')
-
-        name_bytes = name.encode()
-        for obj in self:
-            _name = obj.id.name
-            if _name[2:_name.index(0)] == name_bytes:
-                return obj
-
-        raise KeyError('File do not have {} objects named \'{}\''.format(self.object_name, name))
 
 
 class BlenderFile(object):
@@ -969,45 +956,6 @@ class BlenderFile(object):
         except ValueError:
             raise BlenderFileReadException('Data type {} could not be found in the blend file'.format(factory_name))
 
-    def tree(self, type_name, recursive=True, max_level=999):
-        """
-            Return a representation of the struct. Useful when looking for attributes in a struct
-
-            author: Gabriel Dube
-        """
-        def field_lookup(struct, indent_level=0):
-            indent = '    '*indent_level
-            fields = ''
-            for ftype, fname in struct.fields:
-                type_name, field_name = type_names[ftype], field_names[fname]
-                fields += indent+'|-- {} {}'.format(type_name, field_name)+'\n'
-                if recursive and indent_level < max_level:
-                    if ftype in struct_indexes and not '*' in field_name:
-                        fields += field_lookup(self._struct_lookup(ftype), indent_level+1)
-
-            return fields
-
-
-        field_names = self.index.field_names
-        type_names = self.index.type_names
-        struct_indexes = [s.index for s in self.index.structures]
-        
-        type_index = type_names.index(type_name)
-        dna = self._struct_lookup(type_index)
-
-        repr = '{} ({})\n'.format(type_name, self.header.version)
-        repr += field_lookup(dna)
-
-        return repr
-
-    def list_structures(self):
-        names = []
-        types = self.index.type_names
-        for s in self.index.structures:
-            names.append(types[s.index])
-
-        return sorted(names)
-
     def close(self):
         self.handle.close()
 
@@ -1019,7 +967,6 @@ class BlenderFile(object):
 
 # ======================================================================
 
-import sys
 import os
 import argparse
 import ast
@@ -1027,6 +974,7 @@ import base64
 import errno
 import gzip
 import hashlib
+import itertools
 import secrets
 import struct
 import math
@@ -1039,17 +987,31 @@ import unicodedata
 import warnings
 import zlib
 from array import array
+from concurrent.futures import ThreadPoolExecutor
 
 try:
     import lzma
 except ImportError:  # left out of some builds of Python
     lzma = None
 
-__version__ = "1.13.1"
+__version__ = "1.14.0"
 
 warnings.filterwarnings("ignore")
 
 # (tinyblend is embedded above in this all-in-one file)
+
+
+# Up to this many characters, the script is also written without compression,
+# and the shorter one is used.
+TRY_PLAIN = 200000
+
+
+# A PNG with more bytes of pixels than this is stored as it is (16K, 8 bits)
+MAX_PIXELS = 1 << 30
+
+
+class _NotTheSame(Exception):
+    """A compressed part is not what went into it."""
 
 
 class BlendExportError(Exception):
@@ -1215,11 +1177,14 @@ def fnum(x):
         # for bpy: from_pydata and float properties convert them.
         packed = struct.pack("<f", xf)
         if struct.unpack("<f", packed)[0] == xf:
-            cands = []
+            if xf != int(xf) and abs(xf) > 1e-30:
+                # 6 digits are never enough for two different numbers, so
+                # fewer digits need not be tried: %g leaves out zeros
+                cands = ["%.6g" % xf, "%.7g" % xf, "%.8g" % xf, "%.9g" % xf]
+            else:
+                cands = [format(xf, ".%dg" % prec) for prec in range(1, 10)]
             if xf == int(xf) and abs(xf) < 1e15:
                 cands.append(str(int(xf)))
-            for prec in range(1, 10):
-                cands.append(format(xf, ".%dg" % prec))
             for s in sorted(set(cands), key=len):
                 try:
                     if struct.pack("<f", float(s)) == packed:
@@ -2083,17 +2048,138 @@ def _packed_file(data):
         pos += 12 + size
     plain = _packed_text(data, True)
     try:
-        rows = zlib.decompress(b"".join(pixels))
+        reader = zlib.decompressobj()
+        rows = reader.decompress(b"".join(pixels), MAX_PIXELS)
     except zlib.error:
         return plain
-    if first is None or pos != len(data):
-        return plain
+    if first is None or pos != len(data) or not reader.eof:
+        return plain  # damaged, or made to fill the memory
     head, tail = b"".join(parts[:first]), b"".join(parts[first:])
-    kind, *text = _packed_text(struct.pack("<II", len(head), len(tail))
-                               + head + tail + rows)
-    if kind != "2" or len(text) >= len(plain):
+    frame = struct.pack("<II", len(head), len(tail)) + head + tail
+    ways = [("3", frame + rows)]
+    if data[12:16] == b"IHDR" and len(data) > 29:
+        wide, _high, bits, colors, _c, _f, laced = struct.unpack(
+            ">IIBBBBB", data[16:29])
+        step = {0: 1, 2: 3, 4: 2, 6: 4}.get(colors, 0) * bits // 8
+        size = wide * step + 1
+        if step > 1 and not laced and len(rows) % size == 0:
+            # first all red values, then all green ones ...: shorter
+            body = bytearray(rows)
+            del body[::size]
+            split = ("4", frame + struct.pack("<II", size, step)
+                     + rows[::size] + b"".join(
+                         body[i::step] for i in range(step)))
+            ways = ways + [split] if len(rows) < 1000000 else [split]
+    found = [(kind, _packed_text(raw)) for kind, raw in ways]
+    kind, text = min(found, key=lambda f: len(f[1]))
+    if text[0] != "2" or len(text) >= len(plain):
         return plain
-    return "3" + "".join(text)
+    return kind + text[1:]
+
+
+def _same_file(a, b):
+    """The same content: every byte, for a PNG every pixel and every other
+    part (its pixels are compressed again when the script runs)."""
+    if a == b:
+        return True
+
+    def parts(data):
+        rest, pixels, pos = [data[:8]], [], 8
+        while pos + 12 <= len(data):
+            size = int.from_bytes(data[pos:pos + 4], "big")
+            if data[pos + 4:pos + 8] == b"IDAT":
+                pixels.append(data[pos + 8:pos + 8 + size])
+            else:
+                rest.append(data[pos:pos + 12 + size])
+            pos += 12 + size
+        return rest, zlib.decompress(b"".join(pixels)), data[pos:]
+    try:
+        return a[:8] == b[:8] == b"\x89PNG\r\n\x1a\n" and parts(a) == parts(b)
+    except zlib.error:
+        return False
+
+
+def _column(values):
+    """Numbers of the same kind as bytes, see _rows in SCRIPT_HELPERS: the
+    first byte of all of them, then the second ... Similar bytes are next to
+    each other then, which makes the compressed text shorter."""
+    whole = float not in set(map(type, values))
+    if whole or all(map(float.is_integer, map(float, values))):
+        numbers = list(map(int, values))
+        if max(map(abs, numbers), default=0) < 1 << 30:
+            # whole numbers: the difference to the one before
+            steps = map(operator.sub, numbers, itertools.chain([0], numbers))
+            kind, data = "d" if whole else "n", array(
+                "I", [v << 1 ^ v >> 63 for v in steps])
+        else:
+            kind = "i" if whole else "f"
+            data = array(kind, numbers)
+    else:
+        kind, data = "f", array("f", values)
+    if sys.byteorder == "big":
+        data.byteswap()
+    data = data.tobytes()
+    return kind.encode() + b"".join(data[i::4] for i in range(4))
+
+
+def _packed_rows(rows):
+    """Rows of numbers as text. Blender stores floats with 32 bits, and so
+    does the script: nothing is rounded. Rows of the same length are stored
+    column by column; the shortest way is used."""
+    def head(how, width, stored):
+        return struct.pack("<BBII", how, width, len(rows), stored)
+
+    def by_length():
+        flat = list(itertools.chain.from_iterable(rows))
+        return head(2, 1, len(flat)) + _column(list(map(len, rows))) \
+            + _column(flat)
+
+    def by_column(rows, how=0, first=b""):
+        return head(how, width, len(rows)) + first + b"".join(
+            map(_column, zip(*rows)))
+
+    def by_repeats():
+        places, first = {}, []
+        for row in rows:  # 0: a new row, else how many new ones to go back
+            place = places.get(row)
+            first.append(0 if place is None else len(places) - place)
+            if place is None:
+                places[row] = len(places)
+        return by_column(list(places), 1, _column(first))
+    width = len(rows[0]) if len(set(map(len, rows))) == 1 else 0
+    if not 1 < width <= 16:
+        return _packed_text(by_length())
+    different = len(set(rows))
+    ways = []
+    if different < 0.9 * len(rows):
+        ways.append(by_repeats)
+    if width * len(rows) < 200000 or not ways:
+        ways.append(lambda: by_column(rows))
+    if width * len(rows) < 200000 and not any(
+            isinstance(v, float) for v in rows[0]):
+        ways.append(by_length)
+    return min((_packed_text(way()) for way in ways), key=len)
+
+
+def _same_numbers(rows, back):
+    """Rows of numbers: the same rows with the same values. Blender stores
+    floats with 32 bits, so that is what has to be equal."""
+    if len(rows) != len(back):
+        return False
+    for a, b in zip(rows, back):
+        if a != b and (len(a) != len(b) or any(
+                x != y and (isinstance(x, int) or array("f", [x])[0] != y)
+                for x, y in zip(a, b))):
+            return False
+    return True
+
+
+def _script_helpers():
+    """The functions that unpack in the script, to check with the same code."""
+    space = {}
+    for name in ("_unpack", "_rows"):
+        exec(SCRIPT_HELPERS[name], space)
+    return space["_unpack"], space["_rows"]
 
 
 def vec_repr(seq, trim=None):
@@ -2815,45 +2901,7 @@ def _zstd_decompress_any(data):
         return rdr.read()
     except Exception:
         pass
-    # 3) external zstd program
-    try:
-        import shutil as _shutil
-        import subprocess as _subprocess
-        exe = (_shutil.which("zstd") or _shutil.which("unzstd")
-               or _shutil.which("pzstd"))
-        if exe:
-            p = _subprocess.run([exe, "-d", "-c", "-q"], input=data,
-                                stdout=_subprocess.PIPE,
-                                stderr=_subprocess.DEVNULL, timeout=600)
-            if p.returncode == 0 and p.stdout:
-                return p.stdout
-    except Exception:
-        pass
-    # 4) system library libzstd through ctypes (single frame only)
-    try:
-        import ctypes
-        import ctypes.util
-        libname = ctypes.util.find_library("zstd")
-        if libname:
-            lib = ctypes.CDLL(libname)
-            lib.ZSTD_getFrameContentSize.restype = ctypes.c_ulonglong
-            lib.ZSTD_decompress.restype = ctypes.c_size_t
-            lib.ZSTD_isError.restype = ctypes.c_uint
-            lib.ZSTD_findFrameCompressedSize.restype = ctypes.c_size_t
-            frame_size = lib.ZSTD_findFrameCompressedSize(
-                ctypes.c_char_p(data), len(data))
-            if frame_size == len(data):
-                size = lib.ZSTD_getFrameContentSize(
-                    ctypes.c_char_p(data), len(data))
-                if 0 < size < (1 << 31):
-                    dst = ctypes.create_string_buffer(size)
-                    got = lib.ZSTD_decompress(
-                        dst, size, ctypes.c_char_p(data), len(data))
-                    if not lib.ZSTD_isError(got) and got == size:
-                        return dst.raw
-    except Exception:
-        pass
-    # 5) built-in pure Python decoder (slow, but always available)
+    # 3) built-in pure Python decoder (slow, but always available)
     return _pzstd_decompress(data)
 
 
@@ -2899,8 +2947,8 @@ def decompress_blend(data):
     return _out
 
 
-# Refuse files that unpack to more than this (default 8 GB)
-_MAX_UNPACKED = max(1, _env_int("BLEND2CODE_MAX_UNPACKED_MB", 8192)) * 1024 * 1024
+# Refuse files that unpack to more than this (default 4 GB)
+_MAX_UNPACKED = max(1, _env_int("BLEND2CODE_MAX_UNPACKED_MB", 4096)) * 1024 * 1024
 
 
 def _check_unpacked(size):
@@ -2938,20 +2986,6 @@ def _decompress_blend_uncached(data):
                 f"The zstd data could not be decompressed: {e}. If the file "
                 "opens in Blender, save it there without compression "
                 "(File > Save As > Compress off).")
-    _is_xz = data[:6] == b"\xfd7zXZ\x00"
-    _is_lzma = _is_xz or (len(data) > 13 and data[0] <= 224
-                          and 4096 <= int.from_bytes(data[1:5], "little") < 2 ** 31)
-    if _is_lzma:
-        # xz/LZMA: not written by Blender, but accepted
-        try:
-            import lzma
-            out = lzma.decompress(data)
-            if out[:7] == b"BLENDER":
-                return out
-        except Exception as e:
-            if _is_xz:
-                raise BlendExportError(
-                    f"The LZMA data could not be decompressed: {e}")
     kind = _magic_hint(data)
     raise BlendExportError(
         "This is not a .blend file" + (f", it looks like {kind}" if kind else "")
@@ -3012,10 +3046,6 @@ MODIFIER_SKIP_TYPES = {"SMOKE", "FLUIDSIM", "NURBS_PATH"}
 
 RB_SHAPE_MAP = {0: "BOX", 1: "SPHERE", 2: "CAPSULE", 3: "CYLINDER", 4: "CONE",
                 5: "CONVEX_HULL", 6: "MESH", 7: "COMPOUND"}
-PARTICLE_RENDER_MAP = {0: "NONE", 1: "HALO", 5: "LINE", 6: "PATH",
-                       7: "OBJECT", 8: "COLLECTION"}
-SOFT_COLLISION_MAP = {0: "MANUAL", 1: "AVERAGE", 2: "MINIMAL",
-                      3: "MAXIMAL", 4: "MINMAX"}
 
 CONSTRAINT_TYPE_MAP = {
     "bLocLimitConstraint": "LIMIT_LOCATION",
@@ -10040,16 +10070,26 @@ def _cycles(owner, group, props):
 ''',
     "_unpack": '''
 def _unpack(text):
-    """Bytes from compressed text (option "Smaller file")."""
+    """Bytes from compressed text."""
     import base64
     data = base64.b85decode(text[1:])
-    if text[0] in '23':
+    if text[0] in '234':
         import lzma
         data = lzma.decompress(data)
-    if text[0] == '3':  # PNG: sizes, start, end, pixels
+    if text[0] in '34':  # PNG: sizes, start, end, pixels
         import struct, zlib
         head, tail = struct.unpack('<II', data[:8])
-        body = b'IDAT' + zlib.compress(data[8 + head + tail:], 1)
+        rows = data[8 + head + tail:]
+        if text[0] == '4':  # first the start of all rows, then color by color
+            size, step = struct.unpack('<II', rows[:8])
+            high = (len(rows) - 8) // size
+            part = high * (size - 1) // step
+            colors = bytearray(part * step)
+            for i in range(step):
+                colors[i::step] = rows[8 + high + i * part:8 + high + (i + 1) * part]
+            rows = b''.join(rows[8 + y:9 + y] + colors[y * (size - 1):(y + 1) * (size - 1)]
+                            for y in range(high))
+        body = b'IDAT' + zlib.compress(rows, 1)
         return (data[8:8 + head] + struct.pack('>I', len(body) - 4) + body
                 + struct.pack('>I', zlib.crc32(body)) + data[8 + head:8 + head + tail])
     if text[0] == '1':
@@ -10058,9 +10098,35 @@ def _unpack(text):
     return data
 ''',
     "_rows": '''
-def _rows(text, kind=float):
+def _rows(text):
     """Rows of numbers from compressed text."""
-    return [tuple(map(kind, row.split())) for row in _unpack(text).decode().split('\\n')]
+    import array, itertools, struct, sys
+    data = _unpack(text)
+    how, width, count, stored = struct.unpack('<BBII', data[:10])
+    pos = 10
+    def column(size):
+        nonlocal pos
+        kind, raw = chr(data[pos]), bytearray(4 * size)
+        for i in range(4):  # first all the first bytes, then the second ...
+            raw[i::4] = data[pos + 1 + i * size:pos + 1 + (i + 1) * size]
+        pos += 1 + 4 * size
+        values = array.array(kind if kind in 'if' else 'I', bytes(raw))
+        if sys.byteorder == 'big':
+            values.byteswap()
+        if kind in 'if':
+            return values
+        # whole numbers: the difference to the one before
+        values = itertools.accumulate(v >> 1 ^ -(v & 1) for v in values)
+        return values if kind == 'd' else map(float, values)
+    first = column(count) if how else ()
+    rows = zip(*[column(stored) for i in range(width)])
+    if how == 1:  # every different row once
+        new = []
+        return [new[-back] if back else new.append(next(rows)) or new[-1] for back in first]
+    if how == 2:  # rows with different lengths
+        flat = (row[0] for row in rows)
+        return [tuple(itertools.islice(flat, size)) for size in first]
+    return list(rows)
 ''',
     "_literal": '''
 def _literal(text):
@@ -10930,9 +10996,15 @@ def _modifiers(curve, items):
         if kind == 'GENERATOR' and extra:
             m.coefficients = extra
         elif kind == 'ENVELOPE':
-            for frame, low, high in extra:
-                p = m.control_points.add(frame)
-                p.min, p.max = low, high
+            points, values = m.control_points, []
+            for frame, low, high in sorted(extra):
+                points.add(frame)
+                if len(points) > len(values):  # not twice at one frame
+                    values.append((low, high))
+            # point.min = ... can crash Blender (it reads foreign memory)
+            points.foreach_set('min', [v[0] for v in values])
+            points.foreach_set('max', [v[1] for v in values])
+            m.default_min = m.default_min  # show the change
 ''',
     "_keys": '''
 def _keys(owner, action, path, index, keys, linear_extend=False, modifiers=(), mute=False, group=None):
@@ -11019,6 +11091,10 @@ def _driver(owner, path, index, kind, expression, use_self, variables, curve_dat
     curve.mute = mute
 ''',
 }
+# Names in the expression of a driver that can do more than calculate
+DRIVER_CODE = re.compile(
+    r"\b__\w|\bbpy\s*\.\s*(ops|app|utils)\b|\b(os|sys|subprocess)\s*\.|"
+    r"\b(exec|eval|compile|open|[gs]etattr|globals|locals|vars|input)\s*\(")
 # What each helper needs besides itself
 SCRIPT_HELPER_NEEDS = {
     "_rows": ("_unpack",), "_literal": ("_unpack",),
@@ -11847,8 +11923,8 @@ class BlendExporter:
             "include_nodes": True,
             "max_verts": 100000000,
             "reconstruct": False,
-            "compact": False,  # few points, no comments, "small"
-            "small": False,    # numbers and pictures as compressed text
+            "compact": False,  # few points, no comments
+            "small": True,     # numbers and pictures as compressed text
             "comments": True,
             "include_uvs": True,
             "embed_images": True,
@@ -15185,7 +15261,6 @@ class BlendExporter:
                     mn = self.reader.name_from_ptr(mp)
                     if mn:
                         masters.add(mn)
-        self._master_collections = masters
         for col in self.list_struct("Collection"):
             name = obj_name(col) or "Collection"
             if name in self.collections or name in masters:
@@ -15550,8 +15625,11 @@ class BlendExporter:
 
     def generate_code(self):
         self._progress(53, "Generating code")
-        self._small = bool(self.options.get("small")
-                           or self.options.get("compact"))
+        self._small = bool(self.options.get("small"))
+        self.proof = {"blocks": 0, "numbers": 0, "files": 0}
+        self._unpack, self._read_rows = _script_helpers()
+        if self._small and self.options.get("embed_images", True):
+            self._pack_files()
         _drop_comments = bool(self.options.get("compact")) or not self.options.get("comments", True)
 
         class _CodeLines(list):
@@ -15895,15 +15973,43 @@ class BlendExporter:
         self._ready.add("Tex")
         ap("")
 
+    def _pack_files(self):
+        """Compress pictures, fonts and sounds, several at the same time and
+        while the rest of the script is written. The result is kept for the
+        next attempt."""
+        infos = [info for found in (self.images, self.fonts, self.sounds)
+                 for info in found.values() if "small" not in info
+                 and 0 < len(info.get("packed") or b"") <= 64 * 1024 * 1024]
+        if not infos:
+            return
+        pool = ThreadPoolExecutor(min(4, os.cpu_count() or 1))
+        for info in sorted(infos, key=lambda i: -len(i["packed"])):
+            info["small"] = pool.submit(self._pack_file, info["packed"])
+        pool.shutdown(wait=False)
+
+    def _pack_file(self, data):
+        text = _packed_file(data)
+        if not _same_file(self._unpack(text), data):
+            text = _packed_text(data, True)  # as it is
+            self._must_be_same(self._unpack(text) == data)
+        return text
+
     def _emit_file(self, ap, head, info, data, tail):
         """Content of a file as text."""
         if self._small:
-            if "small" not in info:  # kept for the next attempt
-                info["small"] = _packed_file(data)
+            if not isinstance(info["small"], str):
+                info["small"] = info["small"].result()
+            self.proof["blocks"] += 1
+            self.proof["files"] += 1
             self._emit_text(ap, head + "_unpack(", info["small"], ")" + tail)
         else:
             self._emit_text(ap, head, base64.b64encode(data).decode("ascii"),
                             tail)
+
+    @staticmethod
+    def _must_be_same(same):
+        if not same:
+            raise _NotTheSame
 
     @staticmethod
     def _emit_text(ap, head, text, tail):
@@ -15914,15 +16020,18 @@ class BlendExporter:
 
     def _emit_rows(self, ap, head, rows, tail):
         """`head` + rows of numbers as compressed text + `tail`."""
-        rows, kind = list(rows), ""
-        if not any(isinstance(v, float) for row in rows for v in row):
-            kind = ", int"
-        text = "\n".join(" ".join(
-            repr(v) if v in (math.inf, -math.inf) else fnum(v)
-            for v in row) if not kind else " ".join(
-                str(int(v)) for v in row) for row in rows)
-        self._emit_text(ap, head + "_rows(", _packed_text(text.encode()),
-                        kind + ")" + tail)
+        # "not a number" becomes 0, with and without compression
+        rows = [row if all(map(operator.eq, row, row)) else tuple(
+            0.0 if v != v else v for v in row) for row in map(tuple, rows)]
+        try:
+            packed = _packed_rows(rows)
+        except OverflowError:  # a whole number with more than 32 bits
+            raise _NotTheSame from None
+        # read it back like the script will do, and compare every number
+        self._must_be_same(_same_numbers(rows, self._read_rows(packed)))
+        self.proof["blocks"] += 1
+        self.proof["numbers"] += sum(map(len, rows))
+        self._emit_text(ap, head + "_rows(", packed, ")" + tail)
 
     def _emit_numbers(self, ap, head, values, tail):
         """`head` + a list of numbers + `tail`."""
@@ -16112,8 +16221,12 @@ class BlendExporter:
                 except (ValueError, SyntaxError, MemoryError, RecursionError):
                     pass
                 else:
-                    self._emit_text(ap, head[:-1] + "_literal(", _packed_text(
-                        text.encode("utf-8", "surrogatepass")), ")" + tail[1:])
+                    data = text.encode("utf-8", "surrogatepass")
+                    packed = _packed_text(data)
+                    self._must_be_same(self._unpack(packed) == data)
+                    self.proof["blocks"] += 1
+                    self._emit_text(ap, head[:-1] + "_literal(", packed,
+                                    ")" + tail[1:])
                     return
         lines, cur = [], ""
         for item in items:
@@ -17101,8 +17214,9 @@ class BlendExporter:
                        f"        name={_ca['name']!r}, type={_bt!r}, domain={_dom!r})")
                     ap("    _ca_flat = []")
                     _flat = [c for rgba in _ca["data"] for c in rgba]
-                    if self._small:
-                        self._emit_numbers(ap, "    _ca_flat = ", _flat, "")
+                    if self._small and _flat:
+                        self._emit_rows(ap, "    _ca_flat = [c for _c in ",
+                                        _ca["data"], " for c in _c]")
                     for _s0 in range(0, 0 if self._small else len(_flat), 32):
                         ap(f"    _ca_flat += {_flat[_s0:_s0 + 32]!r}")
                     ap("    _ca.data.foreach_set('color', _ca_flat)")
@@ -17511,7 +17625,8 @@ class BlendExporter:
             # from the first user of the mesh, this object gets a copy of the
             # mesh, so that it does not inherit foreign groups.
             _minfo0 = self.meshes.get(info.get("data_name") or "")
-            _dname0 = info.get("data_name") or ""
+            # A mesh and an armature may have the same name
+            _dname0 = info.get("data_class"), info.get("data_name") or ""
             _desired0 = info.get("vgroup_names")
             if _desired0 is None and _minfo0:
                 _desired0 = _minfo0.get("vertex_groups") or []
@@ -17525,7 +17640,7 @@ class BlendExporter:
                     and _mesh_vgroup_sig[_dname0] != _sig0 and _dvar != "None"):
                 _clone_var = f"{ov}_mesh"
                 ap(f"{_clone_var} = {_dvar}.copy()")
-            if _dname0 and _dname0 not in _mesh_vgroup_sig:
+            if _dname0[1] and _dname0 not in _mesh_vgroup_sig:
                 _mesh_vgroup_sig[_dname0] = _sig0
             # An empty for unknown data types, so that the rest works
             ap(f"{ov} = bpy.data.objects.new(name={info['name']!r}, "
@@ -17580,8 +17695,8 @@ class BlendExporter:
             _start = len(L)
             _minfo = self.meshes.get(info.get("data_name") or "")
             _dname = info.get("data_name") or ""
-            _first_mesh_use = _dname not in _mesh_extras_done
-            _mesh_extras_done.add(_dname)
+            _first_mesh_use = _dname0 not in _mesh_extras_done
+            _mesh_extras_done.add(_dname0)
             if _can_groups and (_first_mesh_use or _clone_var is not None):
                 if _clone_var is not None:
                     ap(f"{ov}.vertex_groups.clear()")
@@ -18223,6 +18338,11 @@ class BlendExporter:
                 targets.append("{" + ", ".join(
                     f"{k!r}: {v}" for k, v in props) + "}")
             variables.append(f"({var['name']!r}, {kind!r}, [{', '.join(targets)}])")
+        if DRIVER_CODE.search(drv.get("expression") or ""):
+            self.warn(f"The driver of {owner}.{path} contains program code: "
+                      f"{one_line(drv['expression'])} - Blender does not run "
+                      "it while 'Auto Run Python Scripts' in its settings is "
+                      "off. Keep it off unless you know who made the file.")
         ap(f"_driver({owner}, {self._path_code(path, owner)}, "
            f"{drv['array_index']}, "
            f"{DRIVER_TYPE_MAP.get(drv['type_int'], 'SCRIPTED')!r}, "
@@ -23718,15 +23838,36 @@ def _export_blend_to_code(data, filename, options, progress):
     exp.extract_all()
     undo = apply_edits(exp, _opts["edits"]) if _opts.get("edits") else None
     _compressed = False
+    _opts.setdefault("small", True)
+
+    def _write():
+        """The script as text. For very little data the packed text is longer
+        than the numbers themselves: then these are used."""
+        try:
+            code = exp.generate_code()
+        except _NotTheSame:
+            exp.options["small"] = False
+            exp.warn("A compressed part was not the same as the original, so "
+                     "the script is stored without compression.")
+            code = exp.generate_code()
+        if exp.options["small"] and len(code) < TRY_PLAIN:
+            exp.options["small"] = False
+            plain = exp.generate_code()
+            if len(plain) <= len(code):
+                return plain
+            exp.options["small"] = True
+            code = exp.generate_code()
+        return code
+
     if _limit_bytes and not any(_opts.get(k) for k in (
-            "small", "compact", "reconstruct")) and \
+            "small", "reconstruct")) and \
             _opts.get("embed_geometry", True):
         # at least 50 characters per point: do not even try without packing
         _points = {(m["totvert"], m["totpoly"]) for m in exp.meshes.values()
                    if m["verts"] is not None}
         if 50 * sum(p[0] for p in _points) > 1.2 * _limit_bytes:
             _opts["small"] = exp.options["small"] = _compressed = True
-    code = exp.generate_code()
+    code = _write()
     _nbytes = len(code.encode("utf-8", "surrogatepass"))
     _dropped = []
     _target = 0
@@ -23737,11 +23878,11 @@ def _export_blend_to_code(data, filename, options, progress):
     while _limit_bytes and _nbytes > _limit_bytes and _attempts[0] < 8:
         # Everything is in memory: reduce the meshes or leave something out,
         # then only write the code again.
-        if not (_opts.get("small") or _opts.get("compact")):
+        if not _opts.get("small"):
             # first without a loss: stored compressed
             _opts["small"] = exp.options["small"] = _compressed = True
             _attempts[0] += 1
-            code = exp.generate_code()
+            code = _write()
             _nbytes = len(code.encode("utf-8", "surrogatepass"))
             continue
         _mesh, _verts = exp.mesh_code_size, exp.total_verts
@@ -23762,7 +23903,7 @@ def _export_blend_to_code(data, filename, options, progress):
             else:
                 break
         _attempts[0] += 1
-        code = exp.generate_code()
+        code = _write()
         _nbytes = len(code.encode("utf-8", "surrogatepass"))
     st = exp.stats()
     if _opts.get("preview") and (st["reduced"] or st["truncated"]):
@@ -23780,6 +23921,8 @@ def _export_blend_to_code(data, filename, options, progress):
     st["output_attempts"] = _attempts[0]
     st["output_dropped"] = list(_dropped)
     st["output_compressed"] = _compressed
+    st["small"] = bool(exp.options["small"])
+    st["proof"] = exp.proof if st["small"] and exp.proof["blocks"] else None
     st["parts"] = exp.parts
     st["sizes"] = {**exp.sizes, "rest": len(code) - sum(exp.sizes.values())}
     if st["output_capped"]:
@@ -23793,7 +23936,7 @@ def _export_blend_to_code(data, filename, options, progress):
             _wtxt += f"; dropped to fit: {', '.join(_dropped)}"
         _wtxt += f" (final size {_nbytes} bytes)."
         if _limit_bytes and _nbytes > _limit_bytes:
-            _wtxt += " NOTE: the output is still above the limit. Try the scope 'Compact'."
+            _wtxt += " NOTE: the output is still above the limit. Try the scope 'As small as possible' (--compact)."
         st["warnings"] = [_wtxt] + st["warnings"]
     _emit(100, "Done")
     return code, st
@@ -23826,10 +23969,10 @@ def _arguments():
     g.add_argument("--info", action="store_true",
                    help="print an analysis of the file as JSON, no code")
     g.add_argument("--compact", action="store_true",
-                   help="about 6,000 vertices, geometry packed: shortest code")
-    g.add_argument("--small", action="store_true",
-                   help="smaller file, nothing is left out: numbers and "
-                        "pictures as compressed text")
+                   help="about 6,000 vertices, no comments: shortest code")
+    g.add_argument("--readable", action="store_true",
+                   help="numbers that can be read, about 3 times as long; "
+                        "without it they are compressed, nothing is lost")
     g.add_argument("--reconstruct", action="store_true",
                    help="write cubes, spheres ... as primitives")
     g.add_argument("--target-verts", type=count, default=0, metavar="N",
@@ -23853,19 +23996,8 @@ def _arguments():
     g.add_argument("--jobs", type=count, metavar="N",
                    help="worker processes (0 = none, default: all cores)")
     g = p.add_argument_group("web interface")
-    g.add_argument("--host", default="127.0.0.1",
-                   help="address to listen on (default: 127.0.0.1, this "
-                        "computer only; 0.0.0.0 = reachable from the network)")
-    g.add_argument("--no-browser", "--no-open", action="store_true",
+    g.add_argument("--no-browser", action="store_true",
                    help="do not open the browser")
-    g.add_argument("--browser", "--open", action="store_true",
-                   help=argparse.SUPPRESS)  # the default
-    g.add_argument("--install-zstandard", action="store_true",
-                   help="install the optional package 'zstandard' with pip "
-                        "(reads compressed files faster)")
-    g = p.add_argument_group("system check")
-    g.add_argument("--benchmark", nargs="?", const="", metavar="REPORT.txt",
-                   help="measure the speed of this computer")
     return p
 
 
@@ -23915,7 +24047,8 @@ def _convert_file(args, path, out_path, data):
             print(_txt)
         return 0
     opts = {"max_verts": 6000, "compact": True} if args.compact else {}
-    opts.update(reconstruct=args.reconstruct, small=args.small, include_uvs=not args.no_uvs,
+    opts.update(reconstruct=args.reconstruct, small=not args.readable,
+                include_uvs=not args.no_uvs,
                 embed_images=not args.no_images,
                 comments=not args.no_comments,
                 auto_reduce=not args.no_auto_reduce,
@@ -24182,6 +24315,8 @@ INDEX_HTML = r'''<!DOCTYPE html>
   .report-name { font-weight:700; margin-bottom:8px; word-break:break-word; }
   .report .card-title:not(:first-child) { margin-top:20px; }
   .verdict { margin:-4px 0 12px; }
+  .hint.short { margin:0 0 14px; }
+  .always { margin:0 0 10px; padding:9px 12px; border:1px solid #2d5a3c; border-radius:10px; background:#14251a; color:#9fe8b4; font-size:13px; line-height:1.45; }
   .verdict.good { color:#9fe8b4; } .verdict.less { color:var(--less); } .verdict.bad { color:var(--bad); font-weight:600; }
   .parts { display:grid; grid-template-columns:repeat(auto-fill, minmax(172px, 1fr)); gap:7px; }
   @media (max-width:640px){ .parts { grid-template-columns:repeat(2, minmax(0, 1fr)); } .part { padding:7px 9px; font-size:13.5px; } .part.good { flex-wrap:nowrap; line-height:1.3; } }
@@ -24345,8 +24480,8 @@ INDEX_HTML = r'''<!DOCTYPE html>
       <label class="pick"><input type="checkbox" id="optTexts" checked> Texts</label>
     </div>
     <div class="group">Size</div>
-    <label class="switch"><span>Smaller file<small>Stored compressed, nothing is lost</small></span><input type="checkbox" id="optSmall"></label>
-    <label class="switch"><span>Limit to 25 MB<small>Compresses first, then leaves things out and says so</small></span><input type="checkbox" id="optMaxOut" checked></label>
+    <p class="always">Always compressed without loss. Every number and every picture is unpacked again and compared.</p>
+    <label class="switch"><span>Limit to 25 MB<small>If the script is larger, things are left out, and you are told which</small></span><input type="checkbox" id="optMaxOut" checked></label>
     <details class="more"><summary>More options</summary>
       <div class="field"><label for="preset">Preset</label>
         <select id="preset">
@@ -24357,6 +24492,7 @@ INDEX_HTML = r'''<!DOCTYPE html>
       <div class="field"><label for="optTarget">Largest number of points</label><input type="number" id="optTarget" min="1000" step="1000" placeholder="auto"></div>
       <label class="switch"><span>Reduce evenly<small>If there are too many points: every shape loses some, none is cut off</small></span><input type="checkbox" id="optReduce" checked></label>
       <label class="switch"><span>Merge double points</span><input type="checkbox" id="optWeld"></label>
+      <label class="switch"><span>Readable numbers<small>For an AI chat or to edit them. The script gets about 3 times as large</small></span><input type="checkbox" id="optReadable"></label>
       <label class="switch"><span>Comments in the script</span><input type="checkbox" id="optComments"></label>
       <label class="switch"><span>The script also saves a .blend</span><input type="checkbox" id="optSaveBlend"></label>
     </details>
@@ -24389,7 +24525,6 @@ INDEX_HTML = r'''<!DOCTYPE html>
     <div class="card">
       <div class="code-head"><h2 class="card-title">The script</h2><span class="hint" id="codeNote"></span></div>
       <pre tabindex="0" aria-label="Start of the script"><code id="code"></code></pre>
-      <div class="field"><span id="status" role="status"></span><button id="checkBtn" class="secondary" type="button">Check for syntax errors</button></div>
     </div>
   </section>
   </main>
@@ -24398,7 +24533,7 @@ INDEX_HTML = r'''<!DOCTYPE html>
 <script>
 (function(){
   var drop = document.getElementById('drop'), fileInp = document.getElementById('file');
-  var fnameEl = document.getElementById('fname'), statusEl = document.getElementById('status');
+  var fnameEl = document.getElementById('fname');
   var errEl = document.getElementById('err'), warnEl = document.getElementById('warn');
   var resultEl = document.getElementById('result'), codeEl = document.getElementById('code');
   var statsEl = document.getElementById('stats');
@@ -24415,7 +24550,7 @@ INDEX_HTML = r'''<!DOCTYPE html>
     p.set('texts', document.getElementById('optTexts').checked ? '1' : '0');
     p.set('uvs', document.getElementById('optUVs').checked ? '1' : '0');
     p.set('images', document.getElementById('optImages').checked ? '1' : '0');
-    p.set('small', document.getElementById('optSmall').checked ? '1' : '0');
+    p.set('small', document.getElementById('optReadable').checked ? '0' : '1');
     p.set('comments', document.getElementById('optComments').checked ? '1' : '0');
     p.set('maxoutputmb', document.getElementById('optMaxOut').checked ? '25' : '0');
     p.set('reduce', document.getElementById('optReduce').checked ? '1' : '0');
@@ -24482,7 +24617,7 @@ INDEX_HTML = r'''<!DOCTYPE html>
     if (a.vertices > 100000) notes.push('This is a large model. “Short enough for an AI chat” or “As small as possible” make the script much smaller.');
     document.getElementById('optHint').textContent = notes.join(' ');
   }
-  var MODES = { everything: 'Every point is kept.', chat: 'At most 25,000 points.', compact: 'At most 6,000 points, stored compressed.',
+  var MODES = { everything: 'Every point is kept.', chat: 'At most 25,000 points. Should the AI read the numbers? Then switch on “Readable numbers” in “More options”.', compact: 'At most 6,000 points, the shortest script.',
                 reconstruct: 'Cubes, spheres and cylinders become single commands. Good for simple models.' };
   function showMode(){ document.getElementById('modeHint').textContent = MODES[document.getElementById('mode').value]; }
   // ---- Panel in the viewer ----
@@ -24786,7 +24921,6 @@ INDEX_HTML = r'''<!DOCTYPE html>
         document.getElementById('dlBtn').textContent =
           several ? 'Save all as .zip' : 'Save .py';
       }
-      statusEl.textContent = '';
       hideConvProgress();
       convertBtn.textContent = 'Convert now';
       convertBtn.disabled = !pendingFiles.length;
@@ -24862,6 +24996,15 @@ INDEX_HTML = r'''<!DOCTYPE html>
       });
       card.appendChild(list);
     }
+    if (stats.proof){
+      var what = [];
+      if (stats.proof.numbers) what.push(many(stats.proof.numbers, 'number'));
+      if (stats.proof.files) what.push(many(stats.proof.files, 'packed file'));
+      card.appendChild(el('div', 'Was anything lost by compressing?', 'card-title'));
+      card.appendChild(el('div', 'No. ' + (what.length ? what.join(' and ') + ' were' : 'Every compressed part was') + ' unpacked again and compared with the original: all the same.', 'verdict good'));
+    }
+    else if (!stats.small && !document.getElementById('optReadable').checked && length < 200000)
+      card.appendChild(el('p', 'This script is so short that compressing would make it longer. It is stored as it is, so nothing can get lost.', 'hint short'));
     if (stats.sizes){
       card.appendChild(el('div', 'What makes the script large? ' + fmtSize(length), 'card-title'));
       var bar = el('div', '', 'sizes'), legend = el('div', '', 'legend');
@@ -24876,11 +25019,11 @@ INDEX_HTML = r'''<!DOCTYPE html>
         legend.appendChild(line);
       });
       card.appendChild(bar); card.appendChild(legend);
-      if (length > 500000 && !stats.output_compressed && !document.getElementById('optSmall').checked && document.getElementById('mode').value !== 'compact'){
+      if (length > 500000 && !stats.small){
         var tip = el('div', '', 'tip'), again = el('button', 'Make it smaller', 'secondary');
-        tip.appendChild(el('span', 'Too large? The option “Smaller file” stores the same model compressed. Nothing is lost.'));
+        tip.appendChild(el('span', 'Too large? Without “Readable numbers” the same model is stored compressed. Nothing is lost.'));
         again.type = 'button';
-        again.addEventListener('click', function(){ if (running) return; document.getElementById('optSmall').checked = true; saveSettings(); runBatch(pendingFiles); });
+        again.addEventListener('click', function(){ if (running) return; document.getElementById('optReadable').checked = false; saveSettings(); runBatch(pendingFiles); });
         tip.appendChild(again); card.appendChild(tip);
       }
     }
@@ -25059,10 +25202,10 @@ INDEX_HTML = r'''<!DOCTYPE html>
         }, size: [800, 400] },
       { title: 'Convert and save the script', where: 'On this website',
         text: ['Click “Convert now” at the right.', 'Look at “Is everything in it?”. A red line shows what is missing.', 'Click “Save .py”.'],
-        tip: 'Is the script too large? Switch on “Smaller file” above the button. The script is much smaller then, and nothing gets lost.', alt: 'The website: buttons Convert now and Save .py',
+        tip: 'The script is always compressed, and nothing gets lost: everything is unpacked again and compared.', alt: 'The website: buttons Convert now and Save .py',
         marks: [[640, 116, 104, 24, 420, 84, 1], [150, 290, 88, 18, 330, 262, 2], [543, 211, 56, 22, 430, 160, 3]],
         draw: function(){
-          var out = viewport(60, 44, 440, 112) + figure(280, 62, .56, true) + card(516, 44, 244, 112, '') + text(532, 70, 'Smaller file', '#e6e6e6', 13) + box(706, 57, 34, 18, '#3a3a46', 9) + '<circle cx="716" cy="66" r="6" fill="#fff"/>'
+          var out = viewport(60, 44, 440, 112) + figure(280, 62, .56, true) + card(516, 44, 244, 112, '') + text(532, 74, '✓ Always compressed', '#9fe8b4', 13)
             + box(540, 98, 200, 36, '#f5792a', 9) + text(640, 121, 'Convert now', '#1a0d04', 14, ' text-anchor="middle" font-weight="700"')
             + box(60, 176, 700, 68, '#14251a', 12, '#2d5a3c') + '<circle cx="90" cy="210" r="13" fill="none" stroke="#6fdc8f" stroke-width="2"/>' + path('M84 211l4 4 8-9', '#6fdc8f', 2) + text(116, 215, 'Your script is ready', '#fff', 16, ' font-weight="700"')
             + button(500, 197, 86, 'Save .py', '#f5792a', 28, '#1a0d04') + button(594, 197, 100, 'Copy code', '#1b1b21', 28)
@@ -26991,6 +27134,8 @@ INDEX_HTML = r'''<!DOCTYPE html>
     return {
       load: function(scene){
         // false if the browser cannot show the scene
+        if (gl) Object.keys(programs).forEach(function(k){ if (programs[k]) gl.deleteProgram(programs[k].prog); });
+        programs = {};  // made of the node trees of the old file
         if (gl) trash.forEach(function(t){
           if (t instanceof WebGLTexture) gl.deleteTexture(t); else gl.deleteBuffer(t);
         });
@@ -27152,7 +27297,7 @@ INDEX_HTML = r'''<!DOCTYPE html>
     try {
       var s = JSON.parse(localStorage.getItem('btc-settings') || '{}');
       ['mode','preset'].forEach(function(id){ var el = document.getElementById(id); if (el && s[id]) el.value = s[id]; if (el && el.selectedIndex < 0) el.selectedIndex = 0; });
-      ['optGeometry','optReduce','optSaveBlend','optWeld','optAnimation','optNodes','optTexts','optUVs','optImages','optSmall','optComments','optMaxOut'].forEach(function(id){ var el = document.getElementById(id); if (el && typeof s[id] === 'boolean') el.checked = s[id]; });
+      ['optGeometry','optReduce','optSaveBlend','optWeld','optAnimation','optNodes','optTexts','optUVs','optImages','optReadable','optComments','optMaxOut'].forEach(function(id){ var el = document.getElementById(id); if (el && typeof s[id] === 'boolean') el.checked = s[id]; });
       var tv = document.getElementById('optTarget'); if (tv && s.optTarget) tv.value = s.optTarget;
     } catch (e) {}
   }
@@ -27160,14 +27305,14 @@ INDEX_HTML = r'''<!DOCTYPE html>
     try {
       var s = {};
       ['mode','preset'].forEach(function(id){ s[id] = document.getElementById(id).value; });
-      ['optGeometry','optReduce','optSaveBlend','optWeld','optAnimation','optNodes','optTexts','optUVs','optImages','optSmall','optComments','optMaxOut'].forEach(function(id){ s[id] = document.getElementById(id).checked; });
+      ['optGeometry','optReduce','optSaveBlend','optWeld','optAnimation','optNodes','optTexts','optUVs','optImages','optReadable','optComments','optMaxOut'].forEach(function(id){ s[id] = document.getElementById(id).checked; });
       s.optTarget = document.getElementById('optTarget').value;
       localStorage.setItem('btc-settings', JSON.stringify(s));
     } catch (e) {}
   }
   loadSettings(); showMode();
   document.getElementById('mode').addEventListener('change', showMode);
-  ['mode','preset','optGeometry','optReduce','optSaveBlend','optWeld','optAnimation','optNodes','optTexts','optUVs','optImages','optSmall','optComments','optMaxOut','optTarget'].forEach(function(id){
+  ['mode','preset','optGeometry','optReduce','optSaveBlend','optWeld','optAnimation','optNodes','optTexts','optUVs','optImages','optReadable','optComments','optMaxOut','optTarget'].forEach(function(id){
     var el = document.getElementById(id);
     if (el) el.addEventListener('change', saveSettings);
   });
@@ -27189,18 +27334,6 @@ INDEX_HTML = r'''<!DOCTYPE html>
     }
     saveSettings();
   });
-  document.getElementById('checkBtn').addEventListener('click', function(){
-    if (!currentCode) return;
-    statusEl.textContent = 'Checking code …';
-    fetch('/api/check', {method: 'POST', headers: {'Content-Type': 'text/plain'}, body: currentCode})
-      .then(function(r){ return r.json(); })
-      .then(function(j){
-        if (j.ok){ statusEl.textContent = 'No syntax errors ✓'; }
-        else { statusEl.textContent = ''; setError('Code check: ' + (j.error || 'Error')); }
-      })
-      .catch(function(e){ statusEl.textContent = ''; setError('Check failed: ' + e.message); });
-  });
-
   drop.addEventListener('click', function(){ fileInp.click(); });
   drop.addEventListener('keydown', function(e){ if (e.key === 'Enter' || e.key === ' '){ e.preventDefault(); fileInp.click(); } });
   fileInp.addEventListener('change', function(){ var fs = [].slice.call(fileInp.files); fileInp.value = ''; selectFiles(fs); });
@@ -27335,186 +27468,6 @@ INDEX_HTML = r'''<!DOCTYPE html>
 
 
 # ======================================================================
-def _sys_ram_mb():
-    try:
-        with open("/proc/meminfo") as fh:
-            for line in fh:
-                if line.startswith("MemTotal:"):
-                    return int(line.split()[1]) // 1024
-    except Exception:
-        pass
-    try:
-        import ctypes as _ct
-
-        class _MS(_ct.Structure):
-            _fields_ = [("dwLength", _ct.c_ulong), ("dwMemoryLoad", _ct.c_ulong),
-                        ("ullTotalPhys", _ct.c_ulonglong), ("ullAvailPhys", _ct.c_ulonglong),
-                        ("ullTotalPageFile", _ct.c_ulonglong), ("ullAvailPageFile", _ct.c_ulonglong),
-                        ("ullTotalVirtual", _ct.c_ulonglong), ("ullAvailVirtual", _ct.c_ulonglong),
-                        ("ullAvailExtendedVirtual", _ct.c_ulonglong)]
-
-        _m = _MS()
-        _m.dwLength = _ct.sizeof(_m)
-        if _ct.windll.kernel32.GlobalMemoryStatusEx(_ct.byref(_m)):
-            return int(_m.ullTotalPhys) // (1024 * 1024)
-    except Exception:
-        pass
-    try:
-        import subprocess as _sp
-        return int(_sp.check_output(["sysctl", "-n", "hw.memsize"],
-                                     timeout=5).decode().strip()) // (1024 * 1024)
-    except Exception:
-        return None
-
-
-def _sys_cpu_name():
-    try:
-        with open("/proc/cpuinfo") as fh:
-            for line in fh:
-                if line.startswith("model name"):
-                    return line.split(":", 1)[1].strip()
-    except Exception:
-        pass
-    try:
-        import platform as _pf
-        return _pf.processor() or _pf.machine() or "unknown"
-    except Exception:
-        return "unknown"
-
-
-def _sys_gpu():
-    try:
-        import subprocess as _sp
-        _o = _sp.check_output(
-            ["nvidia-smi", "--query-gpu=name,driver_version,memory.total",
-             "--format=csv,noheader"], timeout=8).decode("utf-8", "ignore").strip()
-        return _o.splitlines()[0] if _o else None
-    except Exception:
-        return None
-
-
-def _run_benchmark():
-    """System check: hardware and timings of the converter (mostly CPU).
-
-    Returns (text report, timings dict). The converter does not use the
-    GPU; it is only reported.
-    """
-    import platform as _pf
-    import time as _time
-
-    _L = []
-    _data = {}
-
-    def _sec(title):
-        _L.append("")
-        _L.append("== " + title + " ==")
-
-    def _timed(label, fn):
-        _t0 = _time.perf_counter()
-        try:
-            _r = fn()
-        except Exception as _e:
-            _L.append("%s: FAILED (%s)" % (label, _e))
-            _data[label] = None
-            return None
-        _dt = _time.perf_counter() - _t0
-        _data[label] = round(_dt, 3)
-        _L.append("%s: %.2f s" % (label, _dt))
-        return _r
-
-    _L.append("Blend -> Code System Check")
-    _L.append("Date: " + _time.strftime("%Y-%m-%d %H:%M:%S"))
-    _sec("System")
-    _ram = _sys_ram_mb()
-    _gpu = _sys_gpu()
-    _L.append("OS:            " + _pf.platform())
-    _L.append("Python:        " + sys.version.split()[0])
-    _L.append("CPU:           " + _sys_cpu_name())
-    _L.append("CPU threads:   " + str(os.cpu_count() or "?"))
-    _L.append("RAM total:     " + (("%d MB" % _ram) if _ram else "unknown"))
-    _L.append("GPU:           " + (_gpu if _gpu else "not detected (not used by the converter)"))
-    try:
-        import zstandard as _zs
-        _L.append("zstandard:     installed (%s)" % getattr(_zs, "__version__", "?"))
-    except Exception:
-        _L.append("zstandard:     not installed (built-in pure-Python decoder active)")
-    _L.append("Max upload:    %d MB (env BLEND2CODE_MAX_INPUT_MB)" % (_SINGLE_MAX_UPLOAD // (1024 * 1024)))
-    _L.append("3D preview:    up to %d faces (env BLEND2CODE_PREVIEW_MAX_FACES)"
-              % _env_int("BLEND2CODE_PREVIEW_MAX_FACES", ScenePreview.MAX_FACES))
-
-    _sec("Converter benchmark (demo file)")
-    _demo = None
-    try:
-        _here = os.path.dirname(os.path.abspath(__file__))
-    except Exception:
-        _here = "."
-    for _cand in (os.path.join(_here, "demo.blend"),):
-        try:
-            with open(_cand, "rb") as _fh:
-                _demo = _fh.read()
-            break
-        except Exception:
-            continue
-    if _demo:
-        _a = _timed("Analyze demo (incl. preview)", lambda: analyze_blend(_demo, filename="demo.blend"))
-        if _a:
-            _L.append("  demo: %s objects, %s vertices (file declares %s)"
-                      % (_a.get("objects"), (_a.get("scene_preview") or {}).get("vertices"), _a.get("vertices")))
-        _c1 = _timed("Export demo - Everything", lambda: export_blend_to_code(
-            _demo, filename="demo.blend", options={"comments": False, "max_output_mb": 0}))
-        if _c1:
-            _L.append("  output: %d chars" % len(_c1[0]))
-        _c2 = _timed("Export demo - Compact", lambda: export_blend_to_code(
-            _demo, filename="demo.blend", options={"compact": True, "max_output_mb": 0}))
-        if _c2:
-            _L.append("  output: %d chars" % len(_c2[0]))
-    else:
-        _L.append("  demo timings skipped (no demo.blend found next to main.py)")
-
-    _sec("Synthetic stress (201x201 grid, 40,401 verts / 40,000 faces)")
-    _gv = [(x * 0.1, y * 0.1, 0.0) for y in range(201) for x in range(201)]
-    _gp = []
-    for _y in range(200):
-        for _x in range(200):
-            _a0 = _y * 201 + _x
-            _gp.append([_a0, _a0 + 1, _a0 + 202, _a0 + 201])
-    _gm = [0] * len(_gp)
-    _exp = BlendExporter.__new__(BlendExporter)
-    _timed("Preview downsample -> 2,000 verts",
-           lambda: _exp._preview_downsample(_gv, _gp, _gm, 2000))
-    _timed("Decimate -> 4,000 verts",
-           lambda: _decimate_geometry(_gv, _gp, _gm, None, [], 4000))
-    try:
-        import zstandard as _z2
-        _blob = (b"blend-benchmark" * 600000)
-        _comp = _z2.compress(_blob)
-
-        def _zz():
-            return _z2.decompress(_comp)
-
-        _timed("zstandard decompress (9 MB, module)", _zz)
-    except Exception:
-        _L.append("zstandard decompress: skipped (module not installed)")
-
-    try:
-        import resource as _res
-        _rss = _res.getrusage(_res.RUSAGE_SELF).ru_maxrss
-        _L.append("")
-        _L.append("Peak RSS so far: %s" % (("%d MB" % (_rss // 1024)) if _rss else "unknown"))
-    except Exception:
-        pass
-
-    _sec("Interpretation")
-    _L.append("- Conversion is CPU-bound (pure Python parsing/geometry).")
-    _L.append("- The GPU is NOT used by the converter; Blender itself uses")
-    _L.append("  your GPU when you render the rebuilt scene.")
-    _L.append("- More CPU threads/RAM help mainly on very large files")
-    _L.append("  (the pure-Python zstd fallback is the slowest part there).")
-    _L.append("")
-    _L.append("Report generated by Blend -> Code (main.py).")
-    return "\n".join(_L) + "\n", _data
-
-
 # Web server (part of the all-in-one file)
 # ======================================================================
 import webbrowser as _webbrowser
@@ -27526,6 +27479,7 @@ _SINGLE_MAX_UPLOAD = max(1024 * 1024, _env_int("BLEND2CODE_MAX_INPUT_MB", 1024) 
 _SINGLE_LOCK = threading.Lock()
 _JOBS = {}
 _JOBS_LOCK = threading.Lock()
+_MAX_WAITING = 8
 _LOCAL_NAMES = ("127.0.0.1", "localhost", "::1")
 
 
@@ -27600,6 +27554,25 @@ def _add_edits(data):
     return key
 
 
+# The page consists of one script and its own files. The browser refuses
+# everything else, also code that came in with a name from a .blend.
+_PAGE = INDEX_HTML.replace("@VERSION@", __version__)
+_SAFE_HEADERS = {
+    "Content-Security-Policy": "; ".join([
+        "default-src 'none'", "script-src 'sha256-" + base64.b64encode(
+            hashlib.sha256(_PAGE.partition("<script>")[2].partition(
+                "</script>")[0].encode("utf-8")).digest()).decode() + "'",
+        "style-src 'unsafe-inline'", "img-src 'self' data: blob:",
+        "connect-src 'self'", "base-uri 'none'", "form-action 'none'",
+        "frame-ancestors 'none'"]),
+    "X-Frame-Options": "DENY",
+    "X-Content-Type-Options": "nosniff",
+    "Referrer-Policy": "no-referrer",
+    "Cross-Origin-Opener-Policy": "same-origin",
+    "Cross-Origin-Resource-Policy": "same-origin",
+}
+
+
 class _ThreadingHTTPServer(ThreadingHTTPServer):
     # On Windows this option lets two servers share a port, and requests
     # reach only one of them
@@ -27607,17 +27580,22 @@ class _ThreadingHTTPServer(ThreadingHTTPServer):
 
 
 class _SingleHandler(_BaseHTTPRequestHandler):
-    server_version = "BlendToCode"
+    server_version = "BlendToCode/" + __version__
     protocol_version = "HTTP/1.1"
     timeout = 60  # seconds without any data
+
+    def version_string(self):
+        return self.server_version  # without the version of Python
 
     def _allowed(self):
         """Refuse requests that other web sites make through the browser."""
         host = self.headers.get("Host") or ""
         name = (_urlparse.urlsplit("//" + host).hostname or "").lower()
         origin = self.headers.get("Origin")
-        if (getattr(self.server, "local_only", True)
-                and name not in _LOCAL_NAMES) or (
+        # A link to the page may be anywhere, its data are only for the page
+        site = "none" if self.command == "GET" and self.path == "/" \
+            else self.headers.get("Sec-Fetch-Site") or "none"
+        if name not in _LOCAL_NAMES or site not in ("same-origin", "none") or (
                 origin and _urlparse.urlsplit(origin).netloc != host):
             self._refuse(403, "Not allowed from this address.")
             return False
@@ -27706,7 +27684,8 @@ class _SingleHandler(_BaseHTTPRequestHandler):
         if _enc:
             self.send_header("Content-Encoding", _enc)
         self.send_header("Cache-Control", "no-store")
-        self.send_header("X-Content-Type-Options", "nosniff")
+        for name, value in _SAFE_HEADERS.items():
+            self.send_header(name, value)
         if self.close_connection:
             self.send_header("Connection", "close")
         self.end_headers()
@@ -27728,8 +27707,7 @@ class _SingleHandler(_BaseHTTPRequestHandler):
         parsed = _urlparse.urlparse(self.path)
         path = parsed.path.rstrip("/") or "/"
         if path in ("/", "/index.html"):
-            self._send(200, INDEX_HTML.replace("@VERSION@", __version__),
-                       "text/html; charset=utf-8")
+            self._send(200, _PAGE, "text/html; charset=utf-8")
             return
         if path.startswith("/tutorial/") and path.endswith(".webp") and \
                 path[10:-5] in TUTORIAL_PHOTOS:
@@ -27746,14 +27724,6 @@ class _SingleHandler(_BaseHTTPRequestHandler):
                 self._send_json(404, {"error": "Unknown job."})
             else:
                 self._send_json(200, _res)
-            return
-        if path == "/api/benchmark" and self.command == "GET":
-            try:
-                with _SINGLE_LOCK:
-                    _txt, _data = _run_benchmark()
-                self._send_json(200, {"text": _txt, "timings": _data})
-            except Exception as _e:
-                self._send_json(500, {"error": "Benchmark failed: %s" % _e})
             return
         if path == "/api/preview/image":
             _qs = _urlparse.parse_qs(parsed.query)
@@ -27782,9 +27752,6 @@ class _SingleHandler(_BaseHTTPRequestHandler):
                 self._send_json(200, {"i": _packed(_index),
                                       "d": _packed(_moved)})
             return
-        if path == "/api/health":
-            self._send_json(200, {"ok": True})
-            return
         if path == "/favicon.ico":
             self._send(204, b"")
             return
@@ -27797,28 +27764,14 @@ class _SingleHandler(_BaseHTTPRequestHandler):
             return
         parsed = _urlparse.urlparse(self.path)
         path = parsed.path.rstrip("/")
-        if path not in ("/api/check", "/api/analyze", "/api/convert",
-                        "/api/parse", "/api/texture", "/api/edits",
-                        "/api/preview/state"):
+        if path not in ("/api/analyze", "/api/convert", "/api/texture",
+                        "/api/edits", "/api/preview/state"):
             try:
                 unread = int(self.headers.get("Content-Length") or 0)
             except ValueError:
                 unread = 0
             self._refuse(404, "Unknown endpoint.",
                          unread)
-            return
-        if path == "/api/check":
-            data = self._body("No code received.")
-            if data is None:
-                return
-            try:
-                compile(data.decode("utf-8"), "<code>", "exec")
-                self._send_json(200, {"ok": True})
-            except SyntaxError as e:
-                self._send_json(200, {"ok": False, "error":
-                                      f"Syntax error in line {e.lineno}: {e.msg}"})
-            except Exception as e:
-                self._send_json(200, {"ok": False, "error": str(e)})
             return
         data = self._body("No file received. Please select a .blend file.")
         if data is None:
@@ -27852,18 +27805,22 @@ class _SingleHandler(_BaseHTTPRequestHandler):
             v = qs.get(name, [default])
             return v[0] if v else default
 
+        def number(name, default):
+            v = q(name, "")
+            return int(v) if v.isdecimal() and len(v) < 13 else default
+
         mode = q("mode", "everything")
         if mode not in _SINGLE_MODES:
             mode = "everything"
         options = {
             "max_verts": _SINGLE_MODES[mode],
-            "preview": path == "/api/convert",
+            "preview": True,
             "keep_preview": True,
             "textures": _textures(q("textures", "").split(",")),
             "edits": _EDITS.get(q("edits", "")),
             "reconstruct": mode == "reconstruct",
             "compact": mode == "compact",
-            "small": q("small", "0") == "1",
+            "small": q("small", "1") == "1",
             "comments": q("comments", "0") == "1",
             "embed_geometry": q("geometry", "1") == "1",
             "include_texts": q("texts", "1") == "1",
@@ -27873,57 +27830,58 @@ class _SingleHandler(_BaseHTTPRequestHandler):
             "embed_images": q("images", "1") == "1",
             "auto_reduce": q("reduce", "1") == "1",
             "save_blend": q("saveblend", "0") == "1",
-            "target_verts": int(q("targetverts", "0")) if str(q("targetverts", "0")).isdigit() else 0,
-            "max_output_mb": int(q("maxoutputmb", "25")) if str(q("maxoutputmb", "25")).isdigit() else 25,
+            "target_verts": number("targetverts", 0),
+            "max_output_mb": number("maxoutputmb", 25),
             "weld": q("weld", "0") == "1",
-            "jobs": int(q("jobs", "0")) if str(q("jobs", "0")).isdigit() and int(q("jobs", "0")) > 0 else 0,
         }
-        if path == "/api/convert":
-            _jid = secrets.token_urlsafe(16)
-            with _JOBS_LOCK:
-                # Results stay in memory: keep the latest ones only
-                _finished = [k for k, v in _JOBS.items()
-                             if v.get("state") != "running"]
-                for _k in _finished[:-7]:
-                    del _JOBS[_k]
+        _jid = secrets.token_urlsafe(16)
+        with _JOBS_LOCK:
+            # Results stay in memory: keep the latest ones only
+            _finished = [k for k, v in _JOBS.items()
+                         if v.get("state") != "running"]
+            for _k in _finished[:-7]:
+                del _JOBS[_k]
+            # Files that wait stay in memory too
+            _full = len(_JOBS) - len(_finished[-7:]) >= _MAX_WAITING
+            if not _full:
                 _JOBS[_jid] = {"state": "running", "progress": 1,
                                "stage": "Waiting"}
-            _t = threading.Thread(target=_convert_worker,
-                                  args=(_jid, data, filename, options),
-                                  daemon=True)
-            _t.start()
-            self._send_json(200, {"job": _jid})
+        if _full:
+            self._send_json(503, {"error": "Too many files are waiting. "
+                                  "Try again when they are finished."})
             return
-        try:
-            with _SINGLE_LOCK:
-                code, stats = export_blend_to_code(data, filename=filename, options=options)
-            self._send_json(200, {"code": code, "stats": stats,
-                                   "warnings": stats.pop("warnings", [])})
-        except BlendExportError as e:
-            self._send_json(400, {"error": str(e)})
-        except Exception as e:
-            import traceback
-            traceback.print_exc()
-            self._send_json(500, {"error": f"Unexpected error while reading the file: {e}"})
+        _t = threading.Thread(target=_convert_worker,
+                              args=(_jid, data, filename, options),
+                              daemon=True)
+        _t.start()
+        self._send_json(200, {"job": _jid})
 
 
-def _install_zstandard():
-    """Install the optional package 'zstandard' into this Python."""
-    import subprocess
-    result = subprocess.run(
-        [sys.executable, "-m", "pip", "install", "--quiet", "zstandard"],
-        capture_output=True, text=True)
-    if result.returncode:
-        reason = (result.stderr.strip().splitlines() or ["unknown error"])[-1]
-        print(f"zstandard could not be installed: {reason}\n"
-              "Continuing with the built-in decoder.", file=sys.stderr)
+def _is_running(port):
+    """Does this version already run at this port?"""
+    import http.client
+    connection = http.client.HTTPConnection("127.0.0.1", port, timeout=2)
+    try:
+        connection.request("HEAD", "/")
+        server = connection.getresponse().getheader("Server") or ""
+        return server == _SingleHandler.server_version
+    except (OSError, http.client.HTTPException):
+        return False
+    finally:
+        connection.close()
 
 
-def _single_serve(host="127.0.0.1", port=8000, open_browser=True):
+def _single_serve(port=8000, open_browser=True):
+    """The page, only for this computer: other ones cannot reach it."""
+    if open_browser and _is_running(port):
+        url = f"http://127.0.0.1:{port}/"
+        print(f"Blend -> Code is already running: {url}", flush=True)
+        _webbrowser.open(url)
+        return 0
     srv = None
     for cand in range(port, min(port + 21, 65536)):
         try:
-            srv = _ThreadingHTTPServer((host, cand), _SingleHandler)
+            srv = _ThreadingHTTPServer(("127.0.0.1", cand), _SingleHandler)
             break
         except OSError as e:
             error = e
@@ -27933,17 +27891,12 @@ def _single_serve(host="127.0.0.1", port=8000, open_browser=True):
             if e.errno not in busy:
                 break
     if srv is None:
-        print(f"ERROR: cannot listen on {host}:{port}: "
+        print(f"ERROR: cannot listen on port {port}: "
               f"{error.strerror or error}", file=sys.stderr)
         return 1
-    srv.local_only = host in _LOCAL_NAMES
-    shown = "127.0.0.1" if host == "0.0.0.0" else host
-    url = f"http://{shown}:{srv.server_port}/"
+    url = f"http://127.0.0.1:{srv.server_port}/"
     print(f"Blend -> Code {__version__} is running: {url}", flush=True)
-    if not srv.local_only:
-        print("Everyone who can reach this computer can use it (--host).")
-    print("Upload a .blend in the browser, copy the code, paste it into a chat.")
-    print("(Press Ctrl+C to stop)", flush=True)
+    print("(To stop: close this window or press Ctrl+C)", flush=True)
     if open_browser:
         timer = threading.Timer(1.0, _webbrowser.open, (url,))
         timer.daemon = True
@@ -27960,20 +27913,6 @@ def _single_serve(host="127.0.0.1", port=8000, open_browser=True):
 def _standalone_main(argv):
     parser = _arguments()
     args = parser.parse_args(argv[1:])
-    if args.install_zstandard:
-        _install_zstandard()
-    if args.benchmark is not None:
-        if args.benchmark.lower().endswith((".blend", ".blend1")):
-            parser.error("--benchmark takes the name of a report file and "
-                         "would overwrite this .blend file")
-        text, _data = _run_benchmark()
-        if args.benchmark:
-            with open(args.benchmark, "w", encoding="utf-8") as fh:
-                fh.write(text)
-            print(f"Benchmark report written to {args.benchmark}")
-        else:
-            print(text.rstrip())
-        return 0
     if args.target and not args.target.isdecimal():
         return _main(args)
     if args.info or args.out:
@@ -27981,8 +27920,28 @@ def _standalone_main(argv):
     port = int(args.target) if args.target else _env_int("PORT", 8000)
     if not 0 < port < 65536:
         parser.error(f"invalid port: {port}")
-    return _single_serve(args.host, port, not args.no_browser)
+    return _single_serve(port, not args.no_browser)
+
+
+def _start(argv):
+    """After a double-click on Windows the window closes with the program:
+    keep it open if something went wrong, so that the reason can be read."""
+    try:
+        code = _standalone_main(argv)
+    except SystemExit as e:
+        code = e.code
+    except Exception:
+        import traceback
+        traceback.print_exc()
+        code = 1
+    if code and len(argv) == 1 and os.name == "nt":
+        try:
+            input("\nSomething went wrong, see the message above.\n"
+                  "Press Enter to close this window.")
+        except (EOFError, RuntimeError, KeyboardInterrupt):
+            pass
+    return code
 
 
 if __name__ == "__main__":
-    raise SystemExit(_standalone_main(sys.argv))
+    raise SystemExit(_start(sys.argv))

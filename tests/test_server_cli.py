@@ -1,15 +1,20 @@
 """Command line, web server and zstd decoder. Needs only pytest."""
 
+import base64
+import hashlib
 import http.client
 import json
 import os
 import pathlib
 import re
+import shutil
 import socket
 import struct
 import subprocess
 import sys
 import threading
+import time
+import urllib.parse
 import zlib
 
 import pytest
@@ -70,13 +75,6 @@ def test_output_must_not_replace_the_input(tmp_path):
     assert path.read_bytes() == b"data"
 
 
-def test_benchmark_must_not_replace_a_blend_file(tmp_path):
-    path = tmp_path / "scene.blend"
-    path.write_bytes(b"data")
-    assert cli("--benchmark", path).returncode == 2
-    assert path.read_bytes() == b"data"
-
-
 def test_busy_port_and_port_argument():
     with socket.socket() as busy:
         busy.bind(("127.0.0.1", 0))
@@ -95,10 +93,91 @@ def test_busy_port_and_port_argument():
     assert port < int(url.rstrip("/").rsplit(":", 1)[1]) <= port + 20
 
 
+def test_second_start_opens_the_running_page(monkeypatch, capsys):
+    server = b2c._ThreadingHTTPServer(("127.0.0.1", 0), b2c._SingleHandler)
+    threading.Thread(target=server.serve_forever, daemon=True).start()
+    opened = []
+    monkeypatch.setattr(b2c._webbrowser, "open", opened.append)
+    try:
+        assert b2c._single_serve(port=server.server_port) == 0
+    finally:
+        server.shutdown()
+        server.server_close()
+    assert opened == [f"http://127.0.0.1:{server.server_port}/"]
+    assert "already running" in capsys.readouterr().out
+    assert not b2c._is_running(server.server_port)
+
+
+@pytest.mark.parametrize("how", ["python", pytest.param(
+    "double-click", marks=pytest.mark.skipif(
+        os.name != "nt" or not shutil.which("py"),
+        reason="only for Windows"))])
+def test_opening_the_file_starts_everything(how, tmp_path, monkeypatch):
+    """main.py without arguments, from any folder: server and browser."""
+    with socket.socket() as free:
+        free.bind(("127.0.0.1", 0))
+        port = free.getsockname()[1]
+    browser, opened = tmp_path / "browser.py", tmp_path / "opened.txt"
+    browser.write_text(
+        "import sys\nopen(sys.argv[1], 'w').write(sys.argv[2])")
+    command = [pathlib.Path(p).as_posix()
+               for p in (sys.executable, browser, opened)]
+    monkeypatch.setenv("PORT", str(port))
+    monkeypatch.setenv(
+        "BROWSER", " ".join(f"'{part}'" for part in command) + " %s")
+    monkeypatch.chdir(tmp_path)
+    if how == "python":
+        process = subprocess.Popen(
+            [sys.executable, str(ROOT / "main.py")], stdin=subprocess.DEVNULL,
+            stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    else:  # the command that Windows has for Python files, in a new window
+        process = subprocess.Popen(
+            ["py", str(ROOT / "main.py")],
+            creationflags=subprocess.CREATE_NEW_CONSOLE)
+    try:
+        for _ in range(300):
+            if opened.exists() and opened.read_text():
+                break
+            time.sleep(0.1)
+        assert opened.read_text() == f"http://127.0.0.1:{port}/"
+        assert b2c._is_running(port)
+    finally:
+        if how == "double-click":  # `py` starts Python as its child
+            subprocess.run(["taskkill", "/F", "/T", "/PID", str(process.pid)],
+                           capture_output=True)
+        process.kill()
+        process.wait()
+
+
+@pytest.mark.parametrize("args, system, waits", [
+    ([], "nt", True), (["8000"], "nt", False), ([], "posix", False)])
+def test_window_stays_open_after_an_error(args, system, waits, monkeypatch):
+    def broken(argv):
+        raise ValueError("broken")
+    asked = []
+    monkeypatch.setattr(b2c, "_standalone_main", broken)
+    monkeypatch.setattr("traceback.print_exc", lambda: None)
+    monkeypatch.setattr("builtins.input", asked.append)
+    with monkeypatch.context() as patch:
+        patch.setattr(b2c.os, "name", system)
+        code = b2c._start(["main.py", *args])
+    assert code == 1 and bool(asked) is waits
+
+
+def test_old_python_is_explained(monkeypatch, capsys):
+    text = (ROOT / "main.py").read_text(encoding="utf-8")
+    monkeypatch.setattr("builtins.input", lambda _text: "")
+    with monkeypatch.context() as patch:
+        patch.setattr(sys, "version_info", (3, 8, 1))
+        with pytest.raises(SystemExit):
+            exec(text[:text.index("# SDNA parser")], {"__name__": "__main__"})
+    assert "needs Python 3.10" in capsys.readouterr().out
+
+
 def test_help_and_version():
     assert b2c.__version__ in cli("--version").stdout
     text = cli("--help").stdout
-    for option in ("--info", "--host", "--no-uvs", "--small"):
+    for option in ("--info", "--no-uvs", "--readable"):
         assert option in text
 
 
@@ -132,12 +211,64 @@ def test_packed_text(monkeypatch, have_lzma):
             assert not set(text) & set("'\"\\\n")
 
 
-def test_packed_png():
+F32 = struct.Struct("<f")
+
+
+@pytest.mark.parametrize("have_lzma", [True, False])
+@pytest.mark.parametrize("rows", [
+    [()], [(), (1,), (2, 3, 4), ()], [(1.5,)], [tuple(range(500))],
+    [(0, 1, 2, 3)], [(i, i + 1, i + 8, i + 7) for i in range(900)],
+    [(i // 7, i, F32.unpack(F32.pack(i / 9))[0]) for i in range(900)],
+    [(F32.unpack(F32.pack(i % 5 / 9))[0], float(i % 3)) for i in range(900)],
+    [(-2 ** 31, 2 ** 31 - 1), (2 ** 30, -2 ** 30), (0, -1)],
+    [(float("inf"), -1e38), (1e-45, float("-inf")), (0.0, 3e38)],
+    [(-3.0, 2.0 ** 100), (16777216.0, -2.0 ** 31)],
+    [(True, 1.0), (False, 0.5)]])
+def test_packed_rows(monkeypatch, rows, have_lzma):
+    if not have_lzma:
+        monkeypatch.setattr(b2c, "lzma", None)
+    text = b2c._packed_rows(rows)
+    assert not set(text) & set("'\"\\\n")
+    back = b2c._script_helpers()[1](text)
+    assert b2c._same_numbers(rows, back)
+    if not any(1e38 < abs(v) < float("inf") or 0 < abs(v) < 1e-40
+               for row in rows for v in row):
+        assert back == rows
+    # whole numbers stay whole: they are used as indices
+    for column, found in zip(zip(*rows), zip(*back)):
+        if float not in map(type, column):
+            assert set(map(type, found)) == {int}
+
+
+def test_packed_rows_with_too_large_numbers():
+    with pytest.raises(OverflowError):
+        b2c._packed_rows([(2 ** 40, 1), (3, 4)])
+
+
+@pytest.mark.parametrize("wrong", [
+    [(1, 0.5)], [(1, 0.5), (2, 0.25, 0)], [(1, 0.5), (3, 0.25)],
+    [(1, 0.5), (2, 0.25000003)]])
+def test_different_numbers_are_noticed(wrong):
+    rows = [(1, 0.5), (2, 0.25)]
+    assert b2c._same_numbers(rows, list(rows))
+    assert not b2c._same_numbers(rows, wrong)
+
+
+@pytest.mark.parametrize("value, text", [
+    (0.5, "0.5"), (30.0, "30"), (0.0, "0"), (1e6, "1e+06"), (-2.25, "-2.25"),
+    (0.10000000149011612, "0.1"), (0.3333333432674408, "0.33333334"),
+    (16777216.0, "16777216"), (0.1, "0.1"), (float("nan"), "0.0")])
+def test_shortest_number(value, text):
+    assert b2c.fnum(value) == text
+
+
+@pytest.mark.parametrize("high", [80, 4000])
+def test_packed_png(high):
     rows = b"".join(b"\0" + bytes((x * y) % 251 for x in range(300))
-                    for y in range(80))
+                    for y in range(80)) * (high // 80)
     data = png(rows, 100)
     text = b2c._packed_file(data)
-    assert text[0] == "3" and len(text) < len(data)
+    assert text[0] in ("34" if high == 80 else "4") and len(text) < len(data)
     found = unpack(text)
 
     def read(data):
@@ -178,7 +309,6 @@ def server(monkeypatch):
     monkeypatch.setattr(b2c, "_SINGLE_MAX_UPLOAD", 3 * 1024 * 1024)
     monkeypatch.setattr(b2c._SingleHandler, "log_message", lambda *a: None)
     srv = b2c._ThreadingHTTPServer(("127.0.0.1", 0), b2c._SingleHandler)
-    srv.local_only = True
     threading.Thread(target=srv.serve_forever, daemon=True).start()
     yield srv
     srv.shutdown()
@@ -201,7 +331,6 @@ def test_pages(server):
     assert request(server, "HEAD", "/")[0] == 200
     page = request(server, "GET", "/")[1].decode()
     assert 'id="tutorialBtn"' in page and "Pack Resources" in page
-    assert request(server, "GET", "/api/health")[0] == 200
     assert request(server, "GET", "/nothing")[0] == 404
     # every screenshot that the tutorial names is there, and none is unused
     photos = [name for step in re.findall(r"photos: \[(\[.*?\])\]", page)
@@ -214,8 +343,7 @@ def test_pages(server):
     assert request(server, "GET", "/tutorial/other.webp")[0] == 404
 
 
-@pytest.mark.parametrize("path", ["/api/check", "/api/analyze",
-                                  "/api/convert", "/api/parse"])
+@pytest.mark.parametrize("path", ["/api/analyze", "/api/convert"])
 def test_upload_limit(server, path):
     status, body = request(server, "POST", path, b"#" * (6 * 1024 * 1024))
     assert status == 413 and b"too large" in body
@@ -242,22 +370,96 @@ def test_other_sites_are_refused(server):
     for headers, status in (
             ({"Host": "evil.example"}, 403),
             ({"Origin": "https://evil.example"}, 403),
+            ({"Origin": "null"}, 403),
+            ({"Sec-Fetch-Site": "cross-site"}, 403),
+            ({"Sec-Fetch-Site": "same-site"}, 403),
+            ({"Sec-Fetch-Site": "same-origin"}, 200),
             ({"Origin": f"http://{own}"}, 200)):
-        assert request(server, "POST", "/api/check", b"a = 1",
+        assert request(server, "POST", "/api/edits", b"{}",
                        headers)[0] == status
+    # a link to the page works, its data are only for the page itself
+    link = {"Sec-Fetch-Site": "cross-site"}
+    assert request(server, "GET", "/", headers=link)[0] == 200
+    assert request(server, "GET", "/api/convert/status?id=x",
+                   headers=link)[0] == 403
+
+
+def test_page_allows_only_its_own_script(server):
+    with socket.create_connection(("127.0.0.1", server.server_port)) as con:
+        con.sendall(b"HEAD / HTTP/1.1\r\nHost: localhost\r\n"
+                    b"Connection: close\r\n\r\n")
+        head = b""
+        while part := con.recv(65536):
+            head += part
+    head = head.decode()
+    assert "default-src 'none'" in head and "unsafe-eval" not in head
+    assert "Python" not in head and "X-Frame-Options: DENY" in head
+    page = request(server, "GET", "/")[1]
+    assert page.count(b"<script") == 1 and not re.search(
+        rb"<[^>]+ on\w+=|https?://(?!www\.w3\.org)", page)
+    script = page.partition(b"<script>")[2].partition(b"</script>")[0]
+    assert base64.b64encode(hashlib.sha256(script).digest()).decode() in head
+
+
+def test_only_this_computer_can_reach_the_page(monkeypatch):
+    where = []
+
+    class Server:
+        server_port = 8123
+
+        def __init__(self, address, _handler):
+            where.append(address)
+
+        def serve_forever(self):
+            pass
+
+        server_close = serve_forever
+    monkeypatch.setattr(b2c, "_ThreadingHTTPServer", Server)
+    assert b2c._single_serve(8123, open_browser=False) == 0
+    assert where == [("127.0.0.1", 8123)]
+    assert cli("8123", "--host", "0.0.0.0").returncode == 2
+
+
+@pytest.mark.parametrize("text, found", [
+    ("__import__('os').system('x')", True), ("bpy.ops.wm.quit()", True),
+    ("var.__class__", True), ("open('x')", True), ("os.getcwd()", True),
+    ("var * 2 + sin(frame)", False), ("open + my__var", False),
+    ("bpy.context.scene.frame_current / 5", False)])
+def test_drivers_with_code_are_named(text, found):
+    assert bool(b2c.DRIVER_CODE.search(text)) is found
 
 
 def test_job_ids_cannot_be_guessed(server):
     ids = {json.loads(request(server, "POST", "/api/convert", b"x")[1])["job"]
-           for _ in range(12)}
-    assert len(ids) == 12 and all(len(i) >= 20 for i in ids)
+           for _ in range(6)}
+    assert len(ids) == 6 and all(len(i) >= 20 for i in ids)
     assert request(server, "GET", "/api/convert/status?id=job1")[0] == 404
 
 
-def test_syntax_check(server):
-    for code, ok in (("a = 1", True), ("a = (", False)):
-        _status, body = request(server, "POST", "/api/check", code.encode())
-        assert json.loads(body)["ok"] is ok
+def test_waiting_files_are_limited(server, monkeypatch):
+    monkeypatch.setattr(b2c, "_JOBS", {})
+    monkeypatch.setattr(b2c, "_MAX_WAITING", 2)
+    with b2c._SINGLE_LOCK:  # as if a large file is being converted
+        found = [request(server, "POST", "/api/convert", b"x")
+                 for _ in range(4)]
+    assert [status for status, _text in found] == [200, 200, 503, 503]
+    assert "waiting" in json.loads(found[3][1])["error"]
+
+
+@pytest.mark.parametrize("number", ["9" * 5000, "\u00b2", "-1", "x", ""])
+def test_numbers_of_a_request(server, number):
+    path = ROOT / "tests" / "files" / "rig.blend"
+    found = convert(server, path.read_bytes(), "?targetverts="
+                    + urllib.parse.quote(number) + "&maxoutputmb="
+                    + urllib.parse.quote(number))
+    assert found["state"] == "done"
+
+
+def test_picture_that_fills_the_memory(monkeypatch):
+    monkeypatch.setattr(b2c, "MAX_PIXELS", 100000)
+    data = png(b"\0" * 301 * 4000, 100)
+    assert unpack(b2c._packed_file(data)) == data
+    assert b2c._packed_file(data)[0] == "0"
 
 
 # ------------------------------------------------------ Sliders of the viewer
@@ -276,6 +478,17 @@ def test_driver_expressions_run_no_code(text):
     with pytest.raises((ValueError, KeyError, TypeError, AttributeError,
                         SyntaxError, ArithmeticError)):
         b2c._Formula.value(text, {"var": 3.0})
+
+
+def convert(server, data, query=""):
+    job = json.loads(request(server, "POST", "/api/convert" + query, data)[1])
+    for _ in range(600):
+        found = json.loads(request(
+            server, "GET", "/api/convert/status?id=" + job["job"])[1])
+        if found["state"] != "running":
+            return found
+        time.sleep(0.05)
+    raise TimeoutError
 
 
 def test_preview_of_the_server(server):
@@ -306,9 +519,8 @@ def test_preview_of_the_server(server):
     status, text = request(server, "POST", "/api/edits",
                            json.dumps(found["set"]).encode())
     edits = json.loads(text)["id"]
-    codes = [json.loads(request(
-        server, "POST", "/api/parse" + query, path.read_bytes())[1])["code"]
-        for query in ("", "?edits=" + edits, "?edits=unknown")]
+    codes = [convert(server, path.read_bytes(), query)["code"]
+             for query in ("", "?edits=" + edits, "?edits=unknown")]
     assert codes[0] == codes[2] != codes[1]
     assert request(server, "POST", "/api/edits", b"[1")[0] == 400
     unknown = json.dumps(["OBJECT", "?", "location", 0])

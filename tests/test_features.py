@@ -454,8 +454,12 @@ def build_curve_modifiers():
     mods[1].mode_before, mods[1].cycles_after = "MIRROR", 4
     mods[2].poly_order = 2
     mods[2].coefficients = (1, 2, 3)
-    point = mods[3].control_points.add(5)
-    point.min, point.max = -2, 3
+    for frame in (5, 1, 9.5):
+        mods[3].control_points.add(frame)
+    # point.min = ... can crash Blender: its update takes the point for a
+    # modifier and reads the memory behind it
+    mods[3].control_points.foreach_set("min", (-2, -4, 0.1))
+    mods[3].control_points.foreach_set("max", (3, 5, 7))
     mods[4].use_min_y, mods[4].min_y, mods[4].max_y = True, 2, 5
     mods[5].frame_step = 3
     curves[5].mute = True
@@ -1505,8 +1509,11 @@ FEATURES = {k[6:]: v for k, v in list(globals().items())
             if k.startswith("build_")}
 
 
+@pytest.mark.parametrize("packed", [False, True], ids=["short", "packed"])
 @pytest.mark.parametrize("name", list(FEATURES))
-def test_feature(name, tmp_path):
+def test_feature(name, packed, tmp_path, monkeypatch):
+    if packed:  # also what is shorter without compression
+        monkeypatch.setattr(b2c, "TRY_PLAIN", 0)
     new_scene()
     build = FEATURES[name]
     probe = build(tmp_path) if name == "speaker" else build()

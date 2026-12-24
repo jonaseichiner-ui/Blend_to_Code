@@ -2,6 +2,7 @@
 
 [![Python](https://img.shields.io/badge/python-3.10%2B-blue)](https://www.python.org/)
 [![Blender](https://img.shields.io/badge/Blender-2.80%2B-orange)](https://www.blender.org/)
+[![Tests](https://github.com/jonaseichiner-ui/Blend_to_Code/actions/workflows/tests.yml/badge.svg)](https://github.com/jonaseichiner-ui/Blend_to_Code/actions/workflows/tests.yml)
 [![License: MIT](https://img.shields.io/badge/License-MIT-green)](LICENSE)
 [![Dependencies](https://img.shields.io/badge/dependencies-none-brightgreen)](#requirements)
 
@@ -20,21 +21,30 @@ dependencies** (Python 3.10+ standard library only). Just run it:
 
 ## Quick start
 
+### With a double-click
+
+1. Install [Python](https://www.python.org/downloads/) 3.10 or newer, once.
+2. On GitHub press **Code**, then **Download ZIP**, and unpack the file.
+3. Double-click `main.py`. The page opens in the browser.
+
+Close the black window to stop. If Windows asks how to open the file, choose
+**Python** and **Always**. If an editor opens instead: right-click `main.py`,
+**Open with**, **Python**.
+
 ### Web UI
 
 ```bash
 python main.py             # starts the server and opens the browser
 python main.py 8010        # custom port
 python main.py --no-browser
-python main.py --host 0.0.0.0   # let other computers in the network use it
 ```
 
 The port can also be set with the environment variable `PORT`; a port on the
-command line wins. If the port is busy, one of the next 20 is used.
+command line wins. If the port is busy, one of the next 20 is used; if the
+program already runs there, only its page is opened.
 
-By default the server listens on `127.0.0.1`, so only this computer can reach
-it, and requests from other websites are refused. There is no password: use
-`--host 0.0.0.0` only in a network you trust.
+The page is only for you: other computers cannot reach it, and no file leaves
+your computer (see [Safety](#safety)).
 
 Drop a `.blend` on the page: the model appears in 3D, with what is in the file
 next to it. Choose what goes into the script, press **Convert now**, then
@@ -49,10 +59,9 @@ python main.py scene.blend -o out.py                         # write to file
 python main.py scene.blend -o out.py --compact               # smallest .py
 python main.py scene.blend --reconstruct --no-comments
 python main.py scene.blend --target-verts 20000 --weld
-python main.py scene.blend -o out.py --small                 # smaller .py, nothing left out
+python main.py scene.blend -o out.py --readable              # numbers not compressed, 3 times as long
 python main.py scene.blend --max-output-mb 0                 # unlimited size
 python main.py scene.blend --info                            # JSON analysis only, no code
-python main.py --benchmark                                   # system check report
 python main.py --help
 python main.py --version
 ```
@@ -60,31 +69,13 @@ python main.py --version
 `.blend1` backups work too. The exit code is `1` if the conversion failed and
 `2` for wrong arguments.
 
-## System check (benchmark)
-
-Not sure how fast your machine converts, or want numbers for a bug report?
-Run it from the CLI:
-
-```bash
-python main.py --benchmark            # print report
-python main.py --benchmark report.txt # write report to a file
-```
-
-The report lists OS, Python, CPU, RAM, detected GPU, whether the fast
-zstandard module is installed, the current safety limits, and timed runs
-(analyze + Everything/Compact exports of a demo .blend if one is placed
-next to `main.py` as `demo.blend`, preview downsampling and decimation on
-a synthetic 40k-vertex grid). Runtime: a few seconds. Conversion is
-CPU-bound pure Python — the GPU is reported for information only and is
-not used.
-
 ## Scopes
 
 | Scope | What you get |
 |---|---|
 | **Everything, in full detail** | Every point is kept. The size limit of 25 MB still applies (see [below](#output-size-limiter)); `0` switches it off. |
 | **Short enough for an AI chat** (~25k vertices) | Smart proportional reduction that preserves surface coverage and materials; sized for copying into AI chats. |
-| **As small as possible** (~6k vertices, `--compact`) | Few points, and everything stored as compressed text (see “Smaller file”) — the smallest `.py` for a given vertex budget. |
+| **As small as possible** (~6k vertices, `--compact`) | Few points and no comments: the smallest `.py`. |
 | **Rebuilt from basic shapes** (`--reconstruct`) | Primitives (cubes, cylinders, UV spheres, …) are detected and re-emitted as Blender primitive calls — by far the shortest code for primitive-based scenes. |
 
 ## Options
@@ -100,12 +91,30 @@ not used.
 | Texts | — | Blender text datablocks. |
 | UV maps | `--no-uvs` to disable | Include UV layers. |
 | Textures | `--no-images` to disable | Embed packed images as Base64. Images that are not packed are loaded from their original path. |
-| Smaller file | `--small` | Points, faces, UVs, weights, shape keys, animation curves and pictures are stored as compressed text. Nothing is left out or rounded; the script can no longer be read or edited there. A character model with 3 textures went from 7.0 to 2.5 MB. |
+| Readable numbers | `--readable` | Numbers are written out instead of compressed (see [below](#compression-without-loss)), for an AI chat or to edit them. About 3 times as long. |
 | Comments in the script | `--no-comments` to disable | Write section comments. |
 | The script also saves a .blend | `--save-blend` | The generated code also saves the scene as `NAME_rebuilt.blend` when it runs. |
 | Limit to 25 MB | `--max-output-mb N` | Largest size of the script, default **25 MB** (`0` = no limit). |
 
 Presets in the UI: **Default**, **Shapes only**, **Minimal (short)**.
+
+### Compression without loss
+
+Points, faces, UVs, weights, shape keys, animation curves and pictures are
+always stored as compressed text. Nothing is left out or rounded: a character
+model with 3 textures takes 2.3 instead of 7.0 MB, and both scripts build the
+same model. The page and `stats["proof"]` say how many numbers and files were
+checked:
+
+- Numbers are stored with the same 32 bits as in the `.blend`, sorted so that
+  similar bytes are next to each other. Rows that repeat are stored once.
+- Right after packing, every part is unpacked again with the code that the
+  script itself uses, and compared: all numbers (floats with 32 bits, as in
+  Blender), all bytes of files, all pixels of PNG pictures. The compressed
+  stream inside a PNG can differ, its content cannot.
+- If a part were not the same, the whole script would be stored without
+  compression, and a warning would say so.
+- Very short scripts stay uncompressed if that is shorter.
 
 ### After converting
 
@@ -126,20 +135,19 @@ the circles in `marks`.
 
 ### Output-size limiter
 
-The converter first tries your chosen settings at full quality. If the result
-exceeds the limit, it is stored compressed first (as with “Smaller file”), and
-nothing is lost: a mesh with 800,000 points takes 8 MB. If that is not enough,
-the meshes are reduced in proportion, and then embedded images, animation, node trees and texts are left out, in this
-order. The file is read only once; reducing large meshes takes a few seconds
-per mesh. The first warning and the stats panel say what was reduced or left
-out. If the code still does not fit, the warning says so.
+The converter first writes everything at full quality, compressed without
+loss: a mesh with 800,000 points takes 8 MB or more. If the result exceeds the
+limit, the meshes are reduced in proportion, and then embedded images,
+animation, node trees and texts are left out, in this order. The file is read
+only once; reducing large meshes takes a few seconds per mesh. The first
+warning and the stats panel say what was reduced or left out. If the code
+still does not fit, the warning says so.
 
 ## Features
 
 - **Direct `.blend` reading** via the vendored [tinyblend](https://github.com/GabeDube/tinyblend)
   SDNA parser — including modern **zstd-compressed** files (Blender 4.x/5.x)
-  with a built-in pure-Python decoder. gzip and xz/LZMA variants (and BOM-prefixed
-  files) are handled too. Files back to Blender 2.4x can be read, with the gaps
+  with a built-in pure-Python decoder. gzip (and BOM-prefixed files) are handled too. Files back to Blender 2.4x can be read, with the gaps
   listed under [limitations](#compatibility--limitations).
 - **Geometry:** meshes with materials, UV layers, smooth shading, sharp edges,
   seams, creases and attributes; curves, font, point clouds, metaballs and lattices as anchors;
@@ -192,8 +200,8 @@ out. If the code still does not fit, the warning says so.
 
 ## How it works
 
-1. **Parse** the `.blend` with the SDNA parser (handles raw, gzip, xz/LZMA
-   and zstd-compressed files; Blender 5.x uses native attributes, older
+1. **Parse** the `.blend` with the SDNA parser (handles raw, gzip and
+   zstd-compressed files; Blender 5.x uses native attributes, older
    files use the legacy MFace/MLoop layout).
 2. **Extract** an intermediate model: meshes, materials/nodes, objects,
    modifiers, constraints, armatures, actions, physics settings.
@@ -237,6 +245,23 @@ out. If the code still does not fit, the warning says so.
   scenes (100 MB+) want a machine with plenty of memory (16–32 GB
   recommended).
 
+## Safety
+
+- The page listens on `127.0.0.1` only: no other computer can open it. Requests
+  that another website makes through your browser are refused.
+- Nothing is sent to the internet. There are no cookies, no tracking and no
+  fonts or scripts from other servers. The browser remembers the chosen options
+  on your computer, nothing else.
+- The browser runs only the script of the page itself, so a name inside a
+  `.blend` cannot become code. The same is tested for the generated script.
+- Files that would unpack to an extreme size are refused. No other programs are
+  started to read a file.
+- A `.blend` can contain Python code: in text blocks and in drivers. The
+  converter never runs it. Text blocks are only stored, and a driver with
+  program code is named in a warning. Blender itself does not run such drivers
+  while **Preferences > Save & Load > Auto Run Python Scripts** is off, which is
+  the default. Leave it off for files from other people.
+
 ## Configuration (environment variables)
 
 Safety limits can be tuned without code changes:
@@ -245,7 +270,7 @@ Safety limits can be tuned without code changes:
 |---|---|---|
 | `BLEND2CODE_MAX_INPUT_MB` | `1024` | Maximum accepted upload size (MB) in the web server. |
 | `BLEND2CODE_PREVIEW_MAX_FACES` | `1000000` | Largest number of faces in the 3D preview. |
-| `BLEND2CODE_MAX_UNPACKED_MB` | `8192` | Maximum size of a compressed file after unpacking. |
+| `BLEND2CODE_MAX_UNPACKED_MB` | `4096` | Maximum size of a compressed file after unpacking. |
 | `PORT` | `8000` | Port of the web server. |
 | `BLEND2CODE_JOBS` | all cores | Worker processes for parallel object extraction on large files (`0`/`off` = serial; CLI: `--jobs N`). |
 | `BLEND2CODE_MP_MIN_BYTES` | `4000000` | Minimum file size for parallel extraction (below that, process overhead would dominate). |
@@ -260,9 +285,8 @@ BLEND2CODE_MAX_INPUT_MB=4096 BLEND2CODE_PREVIEW_MAX_FACES=4000000 python main.py
 ## Requirements
 
 - Python 3.10+ — that's it. No packages required.
-- Optional, for faster reading of compressed files: `pip install zstandard`,
-  or start with `python main.py --install-zstandard`. Nothing is installed
-  without being asked. Without the package, a slower built-in decoder is used.
+- Optional, for faster reading of compressed files with Python before 3.14:
+  `pip install zstandard`. Without it, a slower built-in decoder is used.
 
 ## Development
 
