@@ -98,7 +98,7 @@ def test_busy_port_and_port_argument():
 def test_help_and_version():
     assert b2c.__version__ in cli("--version").stdout
     text = cli("--help").stdout
-    for option in ("--info", "--host", "--no-uvs", "--small"):
+    for option in ("--info", "--host", "--no-uvs", "--readable"):
         assert option in text
 
 

@@ -3,6 +3,18 @@
 All notable changes to this project are documented here.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
+## [1.14.0] - 2026-12-24
+
+- Scripts are always compressed now, without loss: a character with textures
+  takes 2.5 MB instead of 7.0 MB. The option "Smaller file" is gone, `--small`
+  is still accepted. Very short scripts stay as they are if that is shorter.
+- Every compressed part is unpacked again right away, with the same code as in
+  the script, and compared with the original: every number, every packed file,
+  every pixel. The page shows the result. If a part were not the same, the
+  script would be stored without compression, with a warning.
+- New option "Readable numbers" (`--readable`) for scripts whose numbers should
+  be read by a person or an AI chat.
+
 ## [1.13.1] - 2026-12-24
 
 - The tutorial shows close-ups of the real Blender 5.3 for all five steps in

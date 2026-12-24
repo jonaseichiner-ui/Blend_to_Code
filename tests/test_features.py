@@ -1505,8 +1505,11 @@ FEATURES = {k[6:]: v for k, v in list(globals().items())
             if k.startswith("build_")}
 
 
+@pytest.mark.parametrize("packed", [False, True], ids=["short", "packed"])
 @pytest.mark.parametrize("name", list(FEATURES))
-def test_feature(name, tmp_path):
+def test_feature(name, packed, tmp_path, monkeypatch):
+    if packed:  # also what is shorter without compression
+        monkeypatch.setattr(b2c, "TRY_PLAIN", 0)
     new_scene()
     build = FEATURES[name]
     probe = build(tmp_path) if name == "speaker" else build()

@@ -1027,6 +1027,7 @@ import base64
 import errno
 import gzip
 import hashlib
+import itertools
 import secrets
 import struct
 import math
@@ -1045,11 +1046,20 @@ try:
 except ImportError:  # left out of some builds of Python
     lzma = None
 
-__version__ = "1.13.1"
+__version__ = "1.14.0"
 
 warnings.filterwarnings("ignore")
 
 # (tinyblend is embedded above in this all-in-one file)
+
+
+# Up to this many characters, the script is also written without compression,
+# and the shorter one is used.
+TRY_PLAIN = 200000
+
+
+class _NotTheSame(Exception):
+    """A compressed part is not what went into it."""
 
 
 class BlendExportError(Exception):
@@ -2094,6 +2104,49 @@ def _packed_file(data):
     if kind != "2" or len(text) >= len(plain):
         return plain
     return "3" + "".join(text)
+
+
+def _same_file(a, b):
+    """The same content: every byte, for a PNG every pixel and every other
+    part (its pixels are compressed again when the script runs)."""
+    if a == b:
+        return True
+
+    def parts(data):
+        rest, pixels, pos = [data[:8]], [], 8
+        while pos + 12 <= len(data):
+            size = int.from_bytes(data[pos:pos + 4], "big")
+            if data[pos + 4:pos + 8] == b"IDAT":
+                pixels.append(data[pos + 8:pos + 8 + size])
+            else:
+                rest.append(data[pos:pos + 12 + size])
+            pos += 12 + size
+        return rest, zlib.decompress(b"".join(pixels)), data[pos:]
+    try:
+        return a[:8] == b[:8] == b"\x89PNG\r\n\x1a\n" and parts(a) == parts(b)
+    except zlib.error:
+        return False
+
+
+def _same_numbers(a, b, whole):
+    """Rows of numbers: the same rows with the same values. Blender stores
+    floats with 32 bits, so that is what has to be equal."""
+    if list(map(len, a)) != list(map(len, b)):
+        return False
+    a, b = itertools.chain.from_iterable(a), itertools.chain.from_iterable(b)
+    if whole:
+        return all(map(operator.eq, a, b))
+    a, b = array("f", a), array("f", b)
+    # "not a number" is written as 0, with and without compression
+    return a == b or all(x == y or x != x and y == 0 for x, y in zip(a, b))
+
+
+def _script_helpers():
+    """The functions that unpack in the script, to check with the same code."""
+    space = {}
+    for name in ("_unpack", "_rows"):
+        exec(SCRIPT_HELPERS[name], space)
+    return space["_unpack"], space["_rows"]
 
 
 def vec_repr(seq, trim=None):
@@ -10040,7 +10093,7 @@ def _cycles(owner, group, props):
 ''',
     "_unpack": '''
 def _unpack(text):
-    """Bytes from compressed text (option "Smaller file")."""
+    """Bytes from compressed text."""
     import base64
     data = base64.b85decode(text[1:])
     if text[0] in '23':
@@ -11847,8 +11900,8 @@ class BlendExporter:
             "include_nodes": True,
             "max_verts": 100000000,
             "reconstruct": False,
-            "compact": False,  # few points, no comments, "small"
-            "small": False,    # numbers and pictures as compressed text
+            "compact": False,  # few points, no comments
+            "small": True,     # numbers and pictures as compressed text
             "comments": True,
             "include_uvs": True,
             "embed_images": True,
@@ -15550,8 +15603,9 @@ class BlendExporter:
 
     def generate_code(self):
         self._progress(53, "Generating code")
-        self._small = bool(self.options.get("small")
-                           or self.options.get("compact"))
+        self._small = bool(self.options.get("small"))
+        self.proof = {"blocks": 0, "numbers": 0, "files": 0}
+        self._unpack, self._read_rows = _script_helpers()
         _drop_comments = bool(self.options.get("compact")) or not self.options.get("comments", True)
 
         class _CodeLines(list):
@@ -15899,11 +15953,22 @@ class BlendExporter:
         """Content of a file as text."""
         if self._small:
             if "small" not in info:  # kept for the next attempt
-                info["small"] = _packed_file(data)
+                text = _packed_file(data)
+                if not _same_file(self._unpack(text), data):
+                    text = _packed_text(data, True)  # as it is
+                    self._must_be_same(self._unpack(text) == data)
+                info["small"] = text
+            self.proof["blocks"] += 1
+            self.proof["files"] += 1
             self._emit_text(ap, head + "_unpack(", info["small"], ")" + tail)
         else:
             self._emit_text(ap, head, base64.b64encode(data).decode("ascii"),
                             tail)
+
+    @staticmethod
+    def _must_be_same(same):
+        if not same:
+            raise _NotTheSame
 
     @staticmethod
     def _emit_text(ap, head, text, tail):
@@ -15921,8 +15986,13 @@ class BlendExporter:
             repr(v) if v in (math.inf, -math.inf) else fnum(v)
             for v in row) if not kind else " ".join(
                 str(int(v)) for v in row) for row in rows)
-        self._emit_text(ap, head + "_rows(", _packed_text(text.encode()),
-                        kind + ")" + tail)
+        packed = _packed_text(text.encode())
+        # read it back like the script will do, and compare every number
+        self._must_be_same(_same_numbers(
+            rows, self._read_rows(packed, *([int] if kind else ())), kind))
+        self.proof["blocks"] += 1
+        self.proof["numbers"] += sum(map(len, rows))
+        self._emit_text(ap, head + "_rows(", packed, kind + ")" + tail)
 
     def _emit_numbers(self, ap, head, values, tail):
         """`head` + a list of numbers + `tail`."""
@@ -16112,8 +16182,12 @@ class BlendExporter:
                 except (ValueError, SyntaxError, MemoryError, RecursionError):
                     pass
                 else:
-                    self._emit_text(ap, head[:-1] + "_literal(", _packed_text(
-                        text.encode("utf-8", "surrogatepass")), ")" + tail[1:])
+                    data = text.encode("utf-8", "surrogatepass")
+                    packed = _packed_text(data)
+                    self._must_be_same(self._unpack(packed) == data)
+                    self.proof["blocks"] += 1
+                    self._emit_text(ap, head[:-1] + "_literal(", packed,
+                                    ")" + tail[1:])
                     return
         lines, cur = [], ""
         for item in items:
@@ -23718,15 +23792,36 @@ def _export_blend_to_code(data, filename, options, progress):
     exp.extract_all()
     undo = apply_edits(exp, _opts["edits"]) if _opts.get("edits") else None
     _compressed = False
+    _opts.setdefault("small", True)
+
+    def _write():
+        """The script as text. For very little data the packed text is longer
+        than the numbers themselves: then these are used."""
+        try:
+            code = exp.generate_code()
+        except _NotTheSame:
+            exp.options["small"] = False
+            exp.warn("A compressed part was not the same as the original, so "
+                     "the script is stored without compression.")
+            code = exp.generate_code()
+        if exp.options["small"] and len(code) < TRY_PLAIN:
+            exp.options["small"] = False
+            plain = exp.generate_code()
+            if len(plain) <= len(code):
+                return plain
+            exp.options["small"] = True
+            code = exp.generate_code()
+        return code
+
     if _limit_bytes and not any(_opts.get(k) for k in (
-            "small", "compact", "reconstruct")) and \
+            "small", "reconstruct")) and \
             _opts.get("embed_geometry", True):
         # at least 50 characters per point: do not even try without packing
         _points = {(m["totvert"], m["totpoly"]) for m in exp.meshes.values()
                    if m["verts"] is not None}
         if 50 * sum(p[0] for p in _points) > 1.2 * _limit_bytes:
             _opts["small"] = exp.options["small"] = _compressed = True
-    code = exp.generate_code()
+    code = _write()
     _nbytes = len(code.encode("utf-8", "surrogatepass"))
     _dropped = []
     _target = 0
@@ -23737,11 +23832,11 @@ def _export_blend_to_code(data, filename, options, progress):
     while _limit_bytes and _nbytes > _limit_bytes and _attempts[0] < 8:
         # Everything is in memory: reduce the meshes or leave something out,
         # then only write the code again.
-        if not (_opts.get("small") or _opts.get("compact")):
+        if not _opts.get("small"):
             # first without a loss: stored compressed
             _opts["small"] = exp.options["small"] = _compressed = True
             _attempts[0] += 1
-            code = exp.generate_code()
+            code = _write()
             _nbytes = len(code.encode("utf-8", "surrogatepass"))
             continue
         _mesh, _verts = exp.mesh_code_size, exp.total_verts
@@ -23762,7 +23857,7 @@ def _export_blend_to_code(data, filename, options, progress):
             else:
                 break
         _attempts[0] += 1
-        code = exp.generate_code()
+        code = _write()
         _nbytes = len(code.encode("utf-8", "surrogatepass"))
     st = exp.stats()
     if _opts.get("preview") and (st["reduced"] or st["truncated"]):
@@ -23780,6 +23875,8 @@ def _export_blend_to_code(data, filename, options, progress):
     st["output_attempts"] = _attempts[0]
     st["output_dropped"] = list(_dropped)
     st["output_compressed"] = _compressed
+    st["small"] = bool(exp.options["small"])
+    st["proof"] = exp.proof if st["small"] and exp.proof["blocks"] else None
     st["parts"] = exp.parts
     st["sizes"] = {**exp.sizes, "rest": len(code) - sum(exp.sizes.values())}
     if st["output_capped"]:
@@ -23826,10 +23923,12 @@ def _arguments():
     g.add_argument("--info", action="store_true",
                    help="print an analysis of the file as JSON, no code")
     g.add_argument("--compact", action="store_true",
-                   help="about 6,000 vertices, geometry packed: shortest code")
+                   help="about 6,000 vertices, no comments: shortest code")
+    g.add_argument("--readable", action="store_true",
+                   help="numbers that can be read, about 3 times as long; "
+                        "without it they are compressed, nothing is lost")
     g.add_argument("--small", action="store_true",
-                   help="smaller file, nothing is left out: numbers and "
-                        "pictures as compressed text")
+                   help=argparse.SUPPRESS)  # the default since 1.14
     g.add_argument("--reconstruct", action="store_true",
                    help="write cubes, spheres ... as primitives")
     g.add_argument("--target-verts", type=count, default=0, metavar="N",
@@ -23915,7 +24014,8 @@ def _convert_file(args, path, out_path, data):
             print(_txt)
         return 0
     opts = {"max_verts": 6000, "compact": True} if args.compact else {}
-    opts.update(reconstruct=args.reconstruct, small=args.small, include_uvs=not args.no_uvs,
+    opts.update(reconstruct=args.reconstruct, small=not args.readable,
+                include_uvs=not args.no_uvs,
                 embed_images=not args.no_images,
                 comments=not args.no_comments,
                 auto_reduce=not args.no_auto_reduce,
@@ -24182,6 +24282,8 @@ INDEX_HTML = r'''<!DOCTYPE html>
   .report-name { font-weight:700; margin-bottom:8px; word-break:break-word; }
   .report .card-title:not(:first-child) { margin-top:20px; }
   .verdict { margin:-4px 0 12px; }
+  .hint.short { margin:0 0 14px; }
+  .always { margin:0 0 10px; padding:9px 12px; border:1px solid #2d5a3c; border-radius:10px; background:#14251a; color:#9fe8b4; font-size:13px; line-height:1.45; }
   .verdict.good { color:#9fe8b4; } .verdict.less { color:var(--less); } .verdict.bad { color:var(--bad); font-weight:600; }
   .parts { display:grid; grid-template-columns:repeat(auto-fill, minmax(172px, 1fr)); gap:7px; }
   @media (max-width:640px){ .parts { grid-template-columns:repeat(2, minmax(0, 1fr)); } .part { padding:7px 9px; font-size:13.5px; } .part.good { flex-wrap:nowrap; line-height:1.3; } }
@@ -24345,8 +24447,8 @@ INDEX_HTML = r'''<!DOCTYPE html>
       <label class="pick"><input type="checkbox" id="optTexts" checked> Texts</label>
     </div>
     <div class="group">Size</div>
-    <label class="switch"><span>Smaller file<small>Stored compressed, nothing is lost</small></span><input type="checkbox" id="optSmall"></label>
-    <label class="switch"><span>Limit to 25 MB<small>Compresses first, then leaves things out and says so</small></span><input type="checkbox" id="optMaxOut" checked></label>
+    <p class="always">Always compressed without loss. Every number and every picture is unpacked again and compared.</p>
+    <label class="switch"><span>Limit to 25 MB<small>If the script is larger, things are left out, and you are told which</small></span><input type="checkbox" id="optMaxOut" checked></label>
     <details class="more"><summary>More options</summary>
       <div class="field"><label for="preset">Preset</label>
         <select id="preset">
@@ -24357,6 +24459,7 @@ INDEX_HTML = r'''<!DOCTYPE html>
       <div class="field"><label for="optTarget">Largest number of points</label><input type="number" id="optTarget" min="1000" step="1000" placeholder="auto"></div>
       <label class="switch"><span>Reduce evenly<small>If there are too many points: every shape loses some, none is cut off</small></span><input type="checkbox" id="optReduce" checked></label>
       <label class="switch"><span>Merge double points</span><input type="checkbox" id="optWeld"></label>
+      <label class="switch"><span>Readable numbers<small>For an AI chat or to edit them. The script gets about 3 times as large</small></span><input type="checkbox" id="optReadable"></label>
       <label class="switch"><span>Comments in the script</span><input type="checkbox" id="optComments"></label>
       <label class="switch"><span>The script also saves a .blend</span><input type="checkbox" id="optSaveBlend"></label>
     </details>
@@ -24415,7 +24518,7 @@ INDEX_HTML = r'''<!DOCTYPE html>
     p.set('texts', document.getElementById('optTexts').checked ? '1' : '0');
     p.set('uvs', document.getElementById('optUVs').checked ? '1' : '0');
     p.set('images', document.getElementById('optImages').checked ? '1' : '0');
-    p.set('small', document.getElementById('optSmall').checked ? '1' : '0');
+    p.set('small', document.getElementById('optReadable').checked ? '0' : '1');
     p.set('comments', document.getElementById('optComments').checked ? '1' : '0');
     p.set('maxoutputmb', document.getElementById('optMaxOut').checked ? '25' : '0');
     p.set('reduce', document.getElementById('optReduce').checked ? '1' : '0');
@@ -24482,7 +24585,7 @@ INDEX_HTML = r'''<!DOCTYPE html>
     if (a.vertices > 100000) notes.push('This is a large model. “Short enough for an AI chat” or “As small as possible” make the script much smaller.');
     document.getElementById('optHint').textContent = notes.join(' ');
   }
-  var MODES = { everything: 'Every point is kept.', chat: 'At most 25,000 points.', compact: 'At most 6,000 points, stored compressed.',
+  var MODES = { everything: 'Every point is kept.', chat: 'At most 25,000 points. Should the AI read the numbers? Then switch on “Readable numbers” in “More options”.', compact: 'At most 6,000 points, the shortest script.',
                 reconstruct: 'Cubes, spheres and cylinders become single commands. Good for simple models.' };
   function showMode(){ document.getElementById('modeHint').textContent = MODES[document.getElementById('mode').value]; }
   // ---- Panel in the viewer ----
@@ -24862,6 +24965,15 @@ INDEX_HTML = r'''<!DOCTYPE html>
       });
       card.appendChild(list);
     }
+    if (stats.proof){
+      var what = [];
+      if (stats.proof.numbers) what.push(many(stats.proof.numbers, 'number'));
+      if (stats.proof.files) what.push(many(stats.proof.files, 'packed file'));
+      card.appendChild(el('div', 'Was anything lost by compressing?', 'card-title'));
+      card.appendChild(el('div', 'No. ' + (what.length ? what.join(' and ') + ' were' : 'Every compressed part was') + ' unpacked again and compared with the original: all the same.', 'verdict good'));
+    }
+    else if (!stats.small && !document.getElementById('optReadable').checked && length < 200000)
+      card.appendChild(el('p', 'This script is so short that compressing would make it longer. It is stored as it is, so nothing can get lost.', 'hint short'));
     if (stats.sizes){
       card.appendChild(el('div', 'What makes the script large? ' + fmtSize(length), 'card-title'));
       var bar = el('div', '', 'sizes'), legend = el('div', '', 'legend');
@@ -24876,11 +24988,11 @@ INDEX_HTML = r'''<!DOCTYPE html>
         legend.appendChild(line);
       });
       card.appendChild(bar); card.appendChild(legend);
-      if (length > 500000 && !stats.output_compressed && !document.getElementById('optSmall').checked && document.getElementById('mode').value !== 'compact'){
+      if (length > 500000 && !stats.small){
         var tip = el('div', '', 'tip'), again = el('button', 'Make it smaller', 'secondary');
-        tip.appendChild(el('span', 'Too large? The option “Smaller file” stores the same model compressed. Nothing is lost.'));
+        tip.appendChild(el('span', 'Too large? Without “Readable numbers” the same model is stored compressed. Nothing is lost.'));
         again.type = 'button';
-        again.addEventListener('click', function(){ if (running) return; document.getElementById('optSmall').checked = true; saveSettings(); runBatch(pendingFiles); });
+        again.addEventListener('click', function(){ if (running) return; document.getElementById('optReadable').checked = false; saveSettings(); runBatch(pendingFiles); });
         tip.appendChild(again); card.appendChild(tip);
       }
     }
@@ -25059,10 +25171,10 @@ INDEX_HTML = r'''<!DOCTYPE html>
         }, size: [800, 400] },
       { title: 'Convert and save the script', where: 'On this website',
         text: ['Click “Convert now” at the right.', 'Look at “Is everything in it?”. A red line shows what is missing.', 'Click “Save .py”.'],
-        tip: 'Is the script too large? Switch on “Smaller file” above the button. The script is much smaller then, and nothing gets lost.', alt: 'The website: buttons Convert now and Save .py',
+        tip: 'The script is always compressed, and nothing gets lost: everything is unpacked again and compared.', alt: 'The website: buttons Convert now and Save .py',
         marks: [[640, 116, 104, 24, 420, 84, 1], [150, 290, 88, 18, 330, 262, 2], [543, 211, 56, 22, 430, 160, 3]],
         draw: function(){
-          var out = viewport(60, 44, 440, 112) + figure(280, 62, .56, true) + card(516, 44, 244, 112, '') + text(532, 70, 'Smaller file', '#e6e6e6', 13) + box(706, 57, 34, 18, '#3a3a46', 9) + '<circle cx="716" cy="66" r="6" fill="#fff"/>'
+          var out = viewport(60, 44, 440, 112) + figure(280, 62, .56, true) + card(516, 44, 244, 112, '') + text(532, 74, '✓ Always compressed', '#9fe8b4', 13)
             + box(540, 98, 200, 36, '#f5792a', 9) + text(640, 121, 'Convert now', '#1a0d04', 14, ' text-anchor="middle" font-weight="700"')
             + box(60, 176, 700, 68, '#14251a', 12, '#2d5a3c') + '<circle cx="90" cy="210" r="13" fill="none" stroke="#6fdc8f" stroke-width="2"/>' + path('M84 211l4 4 8-9', '#6fdc8f', 2) + text(116, 215, 'Your script is ready', '#fff', 16, ' font-weight="700"')
             + button(500, 197, 86, 'Save .py', '#f5792a', 28, '#1a0d04') + button(594, 197, 100, 'Copy code', '#1b1b21', 28)
@@ -27152,7 +27264,7 @@ INDEX_HTML = r'''<!DOCTYPE html>
     try {
       var s = JSON.parse(localStorage.getItem('btc-settings') || '{}');
       ['mode','preset'].forEach(function(id){ var el = document.getElementById(id); if (el && s[id]) el.value = s[id]; if (el && el.selectedIndex < 0) el.selectedIndex = 0; });
-      ['optGeometry','optReduce','optSaveBlend','optWeld','optAnimation','optNodes','optTexts','optUVs','optImages','optSmall','optComments','optMaxOut'].forEach(function(id){ var el = document.getElementById(id); if (el && typeof s[id] === 'boolean') el.checked = s[id]; });
+      ['optGeometry','optReduce','optSaveBlend','optWeld','optAnimation','optNodes','optTexts','optUVs','optImages','optReadable','optComments','optMaxOut'].forEach(function(id){ var el = document.getElementById(id); if (el && typeof s[id] === 'boolean') el.checked = s[id]; });
       var tv = document.getElementById('optTarget'); if (tv && s.optTarget) tv.value = s.optTarget;
     } catch (e) {}
   }
@@ -27160,14 +27272,14 @@ INDEX_HTML = r'''<!DOCTYPE html>
     try {
       var s = {};
       ['mode','preset'].forEach(function(id){ s[id] = document.getElementById(id).value; });
-      ['optGeometry','optReduce','optSaveBlend','optWeld','optAnimation','optNodes','optTexts','optUVs','optImages','optSmall','optComments','optMaxOut'].forEach(function(id){ s[id] = document.getElementById(id).checked; });
+      ['optGeometry','optReduce','optSaveBlend','optWeld','optAnimation','optNodes','optTexts','optUVs','optImages','optReadable','optComments','optMaxOut'].forEach(function(id){ s[id] = document.getElementById(id).checked; });
       s.optTarget = document.getElementById('optTarget').value;
       localStorage.setItem('btc-settings', JSON.stringify(s));
     } catch (e) {}
   }
   loadSettings(); showMode();
   document.getElementById('mode').addEventListener('change', showMode);
-  ['mode','preset','optGeometry','optReduce','optSaveBlend','optWeld','optAnimation','optNodes','optTexts','optUVs','optImages','optSmall','optComments','optMaxOut','optTarget'].forEach(function(id){
+  ['mode','preset','optGeometry','optReduce','optSaveBlend','optWeld','optAnimation','optNodes','optTexts','optUVs','optImages','optReadable','optComments','optMaxOut','optTarget'].forEach(function(id){
     var el = document.getElementById(id);
     if (el) el.addEventListener('change', saveSettings);
   });
@@ -27863,7 +27975,7 @@ class _SingleHandler(_BaseHTTPRequestHandler):
             "edits": _EDITS.get(q("edits", "")),
             "reconstruct": mode == "reconstruct",
             "compact": mode == "compact",
-            "small": q("small", "0") == "1",
+            "small": q("small", "1") == "1",
             "comments": q("comments", "0") == "1",
             "embed_geometry": q("geometry", "1") == "1",
             "include_texts": q("texts", "1") == "1",

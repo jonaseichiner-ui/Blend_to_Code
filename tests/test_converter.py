@@ -104,7 +104,7 @@ def test_size_limit(big, monkeypatch):
     extract = b2c.BlendExporter.extract_all
     monkeypatch.setattr(b2c.BlendExporter, "extract_all",
                         lambda self: reads.append(1) or extract(self))
-    code, stats = convert(big, max_output_mb=1)
+    code, stats = convert(big, max_output_mb=1, small=False)
     assert len(code.encode()) <= 1000000
     assert stats["output_capped"] and "1 MB" in stats["warnings"][0]
     assert len(reads) == 1
@@ -114,8 +114,10 @@ def test_size_limit(big, monkeypatch):
 
 
 def test_size_limit_packs_before_it_reduces(big):
-    size = len(convert(big, max_output_mb=0)[0])
+    size = len(convert(big, max_output_mb=0, small=False)[0])
     code, stats = convert(big, max_output_mb=size // 1000000)
+    assert stats["small"] and not stats["output_capped"]  # the default
+    code, stats = convert(big, max_output_mb=size // 1000000, small=False)
     assert stats["output_compressed"] and not stats["reduced"]
     assert "nothing is lost" in stats["warnings"][0]
     run(code)

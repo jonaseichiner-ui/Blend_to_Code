@@ -49,7 +49,7 @@ python main.py scene.blend -o out.py                         # write to file
 python main.py scene.blend -o out.py --compact               # smallest .py
 python main.py scene.blend --reconstruct --no-comments
 python main.py scene.blend --target-verts 20000 --weld
-python main.py scene.blend -o out.py --small                 # smaller .py, nothing left out
+python main.py scene.blend -o out.py --readable              # numbers not compressed, 3 times as long
 python main.py scene.blend --max-output-mb 0                 # unlimited size
 python main.py scene.blend --info                            # JSON analysis only, no code
 python main.py --benchmark                                   # system check report
@@ -84,7 +84,7 @@ not used.
 |---|---|
 | **Everything, in full detail** | Every point is kept. The size limit of 25 MB still applies (see [below](#output-size-limiter)); `0` switches it off. |
 | **Short enough for an AI chat** (~25k vertices) | Smart proportional reduction that preserves surface coverage and materials; sized for copying into AI chats. |
-| **As small as possible** (~6k vertices, `--compact`) | Few points, and everything stored as compressed text (see “Smaller file”) — the smallest `.py` for a given vertex budget. |
+| **As small as possible** (~6k vertices, `--compact`) | Few points and no comments: the smallest `.py`. |
 | **Rebuilt from basic shapes** (`--reconstruct`) | Primitives (cubes, cylinders, UV spheres, …) are detected and re-emitted as Blender primitive calls — by far the shortest code for primitive-based scenes. |
 
 ## Options
@@ -100,12 +100,28 @@ not used.
 | Texts | — | Blender text datablocks. |
 | UV maps | `--no-uvs` to disable | Include UV layers. |
 | Textures | `--no-images` to disable | Embed packed images as Base64. Images that are not packed are loaded from their original path. |
-| Smaller file | `--small` | Points, faces, UVs, weights, shape keys, animation curves and pictures are stored as compressed text. Nothing is left out or rounded; the script can no longer be read or edited there. A character model with 3 textures went from 7.0 to 2.5 MB. |
+| Readable numbers | `--readable` | Numbers are written out instead of compressed (see [below](#compression-without-loss)), for an AI chat or to edit them. About 3 times as long. |
 | Comments in the script | `--no-comments` to disable | Write section comments. |
 | The script also saves a .blend | `--save-blend` | The generated code also saves the scene as `NAME_rebuilt.blend` when it runs. |
 | Limit to 25 MB | `--max-output-mb N` | Largest size of the script, default **25 MB** (`0` = no limit). |
 
 Presets in the UI: **Default**, **Shapes only**, **Minimal (short)**.
+
+### Compression without loss
+
+Points, faces, UVs, weights, shape keys, animation curves and pictures are
+always stored as compressed text. Nothing is left out or rounded: a character
+model with 3 textures takes 2.5 instead of 7.0 MB, and both scripts build the
+same model. The page and `stats["proof"]` say how many numbers and files were
+checked:
+
+- Right after packing, every part is unpacked again with the code that the
+  script itself uses, and compared: all numbers (floats with 32 bits, as in
+  Blender), all bytes of files, all pixels of PNG pictures. The compressed
+  stream inside a PNG can differ, its content cannot.
+- If a part were not the same, the whole script would be stored without
+  compression, and a warning would say so.
+- Very short scripts stay uncompressed if that is shorter.
 
 ### After converting
 
@@ -126,11 +142,10 @@ the circles in `marks`.
 
 ### Output-size limiter
 
-The converter first tries your chosen settings at full quality. If the result
-exceeds the limit, it is stored compressed first (as with “Smaller file”), and
-nothing is lost: a mesh with 800,000 points takes 8 MB. If that is not enough,
-the meshes are reduced in proportion, and then embedded images, animation, node trees and texts are left out, in this
-order. The file is read only once; reducing large meshes takes a few seconds
+The converter first writes everything at full quality, compressed without loss:
+a mesh with 800,000 points takes 8 MB. If the result exceeds the limit, the
+meshes are reduced in proportion, and then embedded images, animation, node
+trees and texts are left out, in this order. The file is read only once; reducing large meshes takes a few seconds
 per mesh. The first warning and the stats panel say what was reduced or left
 out. If the code still does not fit, the warning says so.
 
