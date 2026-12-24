@@ -1,50 +1,35 @@
-name: tests
-
-on:
-  push:
-    branches: [main]
-  pull_request:
-
+name: Tests
+on: [pull_request]
 permissions:
   contents: read
-
 jobs:
-  python:
-    # without Blender: command line, server, decoder
-    runs-on: ${{ matrix.os }}
-    strategy:
-      fail-fast: false
-      matrix:
-        os: [ubuntu-latest, windows-latest]
-        python: ["3.10", "3.12", "3.14"]
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7
-        with:
-          persist-credentials: false
-      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0  # v7
-        with:
-          python-version: ${{ matrix.python }}
-      - run: pip install pytest pytest-github-actions-annotate-failures
-      - run: python -m pytest tests
-
-  blender:
-    # convert, run the generated code in Blender, compare
+  crash:
     runs-on: ubuntu-latest
     strategy:
       fail-fast: false
       matrix:
-        bpy: ["4.2.*", "4.5.*", "5.0.*"]
-        python: ["3.11"]
-        include:
-          - {bpy: "5.2.*", python: "3.13"}
-          - {bpy: "5.3.*", python: "3.13"}
+        n: [1, 2, 3, 4, 5, 6, 7, 8]
     steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with:
           persist-credentials: false
-      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0  # v7
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0
         with:
-          python-version: ${{ matrix.python }}
-      - run: sudo apt-get update && sudo apt-get install -y libegl1 libgl1 libsm6 libxi6 libxkbcommon0 libxxf86vm1 libxfixes3 libxrender1
-      - run: pip install pytest pytest-github-actions-annotate-failures "bpy==${{ matrix.bpy }}"
-      - run: python -m pytest tests
+          python-version: "3.13"
+      - run: sudo apt-get update && sudo apt-get install -y libegl1 libgl1 libsm6 libxi6 libxkbcommon0 libxxf86vm1 libxfixes3 libxrender1 gdb
+      - run: pip install pytest "bpy==5.2.*"
+      - run: |
+          ulimit -c unlimited; sudo sysctl -w kernel.core_pattern=/tmp/core.%p
+          python -m pytest -v tests > /tmp/log 2>&1 && exit 0
+          python - <<'P'
+          import subprocess, glob
+          t = open('/tmp/log', errors='replace').read()[-6000:]
+          def out(name, t):
+              print(f"::error title={name}::" + t.replace('%', '%25').replace('\r', '').replace('\n', '%0A'))
+          out('log', t)
+          for c in glob.glob('/tmp/core.*')[:1]:
+              g = subprocess.run(['sudo', 'gdb', '-batch', '-ex', 'bt 45', '-ex', 'info threads', subprocess.check_output(['which', 'python'], text=True).strip(), c], capture_output=True, text=True).stdout
+              i = g.find('#0 ')
+              out('bt', '\n'.join(l[:220] for l in g[i:].split('\n'))[:9000])
+          P
+          exit 1
