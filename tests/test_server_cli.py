@@ -4,6 +4,7 @@ import http.client
 import json
 import os
 import pathlib
+import re
 import socket
 import struct
 import subprocess
@@ -202,6 +203,14 @@ def test_pages(server):
     assert 'id="tutorialBtn"' in page and "Pack Resources" in page
     assert request(server, "GET", "/api/health")[0] == 200
     assert request(server, "GET", "/nothing")[0] == 404
+    # every screenshot that the tutorial names is there, and none is unused
+    photos = re.findall(r"photo: '(\w+)'", page)
+    assert sorted(photos) == sorted(b2c.TUTORIAL_PHOTOS)
+    for name in photos:
+        status, data = request(server, "GET", f"/tutorial/{name}.webp")
+        assert status == 200
+        assert data[:4] == b"RIFF" and data[8:12] == b"WEBP"
+    assert request(server, "GET", "/tutorial/other.webp")[0] == 404
 
 
 @pytest.mark.parametrize("path", ["/api/check", "/api/analyze",
