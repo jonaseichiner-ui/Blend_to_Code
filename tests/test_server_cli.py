@@ -135,6 +135,15 @@ def test_opening_the_file_starts_everything(how, tmp_path, monkeypatch):
             if opened.exists() and opened.read_text():
                 break
             time.sleep(0.1)
+        if not opened.exists():  # DIAG
+            out = [subprocess.run(c, shell=True, capture_output=True, text=True).stdout for c in (
+                "assoc .py", "ftype", "tasklist", "netstat -ano", "where py python",
+                r"reg query HKCU\Software\Microsoft\Windows\CurrentVersion\Explorer\FileExts\.py /s",
+                r"reg query HKCR\.py /s", r"reg query HKCR\Python.File /s")]
+            out[1] = "\n".join(x for x in out[1].split("\n") if "ython" in x or "py" in x)
+            out[2] = "\n".join(x for x in out[2].split("\n") if "py" in x.lower() or "code" in x.lower() or "openwith" in x.lower())
+            out[3] = "\n".join(x for x in out[3].split("\n") if str(port) in x)
+            pytest.fail("\n----\n".join(out))
         assert opened.read_text() == f"http://127.0.0.1:{port}/"
         assert b2c._is_running(port)
     finally:
