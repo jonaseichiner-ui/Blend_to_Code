@@ -118,10 +118,11 @@ Presets in the UI: **Default**, **Shapes only**, **Minimal (short)**.
 ### Tutorial
 
 The button **Tutorial** at the top of the page shows the whole way in nine
-steps, from packing the textures in Blender to running the script. The
-pictures are screenshots of Blender 5.3 or drawn, both in `main.py` (search for
-`STEPS`). To use another screenshot, add it to `TUTORIAL_PHOTOS`, give the step
-`photos` and `size` instead of `draw`, and set the circles in `marks`.
+steps, from packing the textures in Blender to running the script. The steps in
+Blender are screenshots of version 5.3, those on the page are drawn, both in
+`main.py` (search for `STEPS`). To use another screenshot, add it to
+`TUTORIAL_PHOTOS`, give the step `photos` and `size` instead of `draw`, and set
+the circles in `marks`.
 
 ### Output-size limiter
 
