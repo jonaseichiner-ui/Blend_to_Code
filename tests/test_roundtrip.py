@@ -3,6 +3,7 @@
 Needs the `bpy` package (pip install bpy), skipped without it.
 """
 
+import ast
 import contextlib
 import io
 import pathlib
@@ -216,6 +217,51 @@ def test_mesh_named_like_an_armature(tmp_path):
     assert body.data.shape_keys.key_blocks["Smile"].data[0].co.z == 5
     assert [(v.index, v.groups[0].weight) for v in body.data.vertices
             if v.groups] == [(1, 0.25), (2, 0.25)]
+
+
+def test_infinite_numbers(tmp_path):
+    scenes.new_scene()
+    obj = scenes.add("Cube", scenes.cube_mesh("Cube"))
+    obj["many"], obj["one"] = [float("inf"), 1.5], float("-inf")
+    colors = obj.data.color_attributes.new("Col", "FLOAT_COLOR", "POINT")
+    colors.data[0].color = (float("inf"), 0.5, 0, 1)
+    code, _stats = convert(tmp_path)
+    assert "Not " not in run(code)
+    obj = bpy.data.objects["Cube"]
+    assert list(obj["many"]) == [float("inf"), 1.5]
+    assert obj["one"] == float("-inf")
+    # Blender itself makes the largest number of an infinite color
+    assert obj.data.color_attributes["Col"].data[0].color[0] > 3e38
+
+
+NASTY = "a'\"\n\rCANARY()\\\n#{CANARY}" + "'" * 3
+
+
+@pytest.mark.parametrize("options", [{"comments": True}, {"small": False}],
+                         ids=str)
+def test_names_never_become_code(options, tmp_path):
+    scenes.new_scene()
+    obj = scenes.add(NASTY, scenes.cube_mesh(NASTY))
+    obj.data.materials.append(bpy.data.materials.new(NASTY))
+    obj.vertex_groups.new(name=NASTY).add([0], 1, "REPLACE")
+    obj.shape_key_add(name=NASTY)
+    obj.shape_key_add(name=NASTY)
+    obj.modifiers.new(NASTY, "SUBSURF")
+    obj.constraints.new("COPY_LOCATION").name = NASTY
+    obj[NASTY] = NASTY
+    obj.keyframe_insert("location", frame=1)
+    obj.animation_data.action.name = NASTY
+    text = bpy.data.texts.new(NASTY)
+    text.write(NASTY)
+    text.use_fake_user = True
+    names = [obj.name, obj.data.name, obj.modifiers[0].name]
+    code, _stats = convert(tmp_path, **options)
+    assert not [n for n in ast.walk(ast.parse(code))
+                if isinstance(n, ast.Name) and n.id == "CANARY"]
+    run(code)
+    obj = bpy.data.objects[0]
+    assert [obj.name, obj.data.name, obj.modifiers[0].name] == names
+    assert obj[NASTY] == NASTY
 
 
 def test_never_longer_than_readable(tmp_path):
