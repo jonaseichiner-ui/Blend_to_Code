@@ -15,7 +15,10 @@ Needs the ``bpy`` module (``pip install bpy``), one run per Blender version:
     python tools/generate_field_maps.py write maps-5.0.json maps-4.5.json
 
 ``write`` merges the probes (first file wins on conflicts) and replaces the
-block between the BEGIN/END GENERATED FIELD MAPS markers in main.py.
+block between the BEGIN/END GENERATED FIELD MAPS markers in main.py. For a new
+version of Blender it is enough to add what is new, from old to new:
+
+    python tools/generate_field_maps.py add maps-5.0.json maps-5.2.json
 
 Entry format, see read_mapped() in main.py:
     (rna_attr, dna_path, kind, arg, default)
@@ -1429,7 +1432,7 @@ def node_settings(bpy):
                     before = [value(i) for i in node.inputs]
                     try:
                         setattr(node, attr, test)
-                    except TypeError:
+                    except (TypeError, ValueError):
                         continue
                     now = getattr(node, attr)
                     after = [value(i) for i in node.inputs]
@@ -1438,7 +1441,7 @@ def node_settings(bpy):
                             int, float, str)) else list(now), before, after))
                 try:
                     setattr(node, attr, old)
-                except TypeError:
+                except (TypeError, ValueError):
                     pass
                 rec["links"] = rule(done, table)
             tree.nodes.remove(node)
@@ -1759,28 +1762,34 @@ def cmd_write(files):
     merged = merge(probes)
     rules = setting_inputs(probes)
     always_write(merged, probes, rules)
-    lines = [BEGIN,
-             "# Measured with tools/generate_field_maps.py on Blender "
-             + ", ".join(p["blender"] for p in probes) + ". Do not edit by hand.",
-             "DNA_CLASS_TYPES = {"]
     classes = {}
     for pr in reversed(probes):
         classes.update({v: k for k, v in pr["classes"].items()
                         if k.startswith(("MOD/", "CON/", "GPMOD/", "FX/")) and v != "NoneType"})
-    lines += ["    %r: %r," % kv for kv in sorted(classes.items())]
     nodes = sorted({k[5:] for pr in probes for k in pr["classes"]
                     if k.startswith("NODE/")})
-    lines += ["}", "KNOWN_NODE_TYPES = set(\"\"\""]
-    lines += textwrap.wrap(" ".join(nodes), 78)
-    lines += ["\"\"\".split())",
-              "# Menu inputs of nodes: {node: {input: {stored: entry}}}",
-              "MENU_INPUTS = {"]
     menus = {}
     for pr in reversed(probes):
         for idname, inputs in pr["menus"].items():
             for ident, table in inputs.items():
                 menus.setdefault(idname, {}).setdefault(ident, {}).update(
                     {int(k): v for k, v in table.items()})
+    render([p["blender"] for p in probes], classes, nodes, menus, rules,
+           b2c.SETTINGS_UNTIL, merged)
+
+
+def render(versions, classes, nodes, menus, rules, until, merged):
+    """Replace the generated block in main.py."""
+    lines = [BEGIN,
+             "# Measured with tools/generate_field_maps.py on Blender "
+             + ", ".join(versions) + ". Do not edit by hand.",
+             "DNA_CLASS_TYPES = {"]
+    lines += ["    %r: %r," % kv for kv in sorted(classes.items())]
+    lines += ["}", "KNOWN_NODE_TYPES = set(\"\"\""]
+    lines += textwrap.wrap(" ".join(sorted(nodes)), 78)
+    lines += ["\"\"\".split())",
+              "# Menu inputs of nodes: {node: {input: {stored: entry}}}",
+              "MENU_INPUTS = {"]
     for idname in sorted(menus):
         lines.append("    %r: {" % idname)
         lines += ["        %r: %r," % kv for kv in menus[idname].items()]
@@ -1793,6 +1802,9 @@ def cmd_write(files):
         lines.append("    %r: {" % idname)
         lines += ["        %r: %r," % kv for kv in attrs.items()]
         lines.append("    },")
+    lines += ["}", "# Those of them that became inputs later",
+              "SETTINGS_UNTIL = {"]
+    lines += ["    %r: %r," % kv for kv in sorted(until.items())]
     lines += ["}", "FIELD_MAPS = {"]
     for key in sorted(merged):
         lines.append("    %r: (" % key)
@@ -1812,11 +1824,114 @@ def cmd_write(files):
         len(merged), sum(map(len, merged.values())), path))
 
 
+def number(version):
+    major, minor = version.split(".")[:2]
+    return int(major) * 100 + int(minor)
+
+
+# "new name|old name", see _set in main.py
+RENAMED = {("NODE/GeometryNodeListGetItem", "data_type"):
+           "socket_type|data_type"}
+
+
+def cmd_add(files):
+    """Add what newer versions can do to the tables that are there. The
+    probes go from old to new; the first one must be a version that the
+    tables know, it shows which settings became inputs since then."""
+    probes = []
+    for f in files:
+        with open(f, encoding="utf-8") as fh:
+            probes.append(json.load(fh))
+    maps = {k: [list(e) for e in v] for k, v in b2c.FIELD_MAPS.items()}
+    menus = {k: {i: dict(t) for i, t in v.items()}
+             for k, v in b2c.MENU_INPUTS.items()}
+    rules, until = dict(b2c.SETTING_INPUTS), dict(b2c.SETTINGS_UNTIL)
+    classes = dict(b2c.DNA_CLASS_TYPES)
+    nodes = {n for n in b2c.KNOWN_NODE_TYPES if not n.startswith("Node")}
+    for old, pr in zip(probes, probes[1:]):
+        version = number(pr["blender"])
+        for k, cls in pr["classes"].items():
+            if k.startswith("NODE/"):
+                nodes.add(k[5:])
+            elif k.startswith(("MOD/", "CON/", "GPMOD/", "FX/")) \
+                    and cls != "NoneType":
+                classes.setdefault(cls, k)
+        for idname, inputs in pr["menus"].items():
+            for ident, table in inputs.items():
+                menus.setdefault(idname, {}).setdefault(ident, {}).update(
+                    {int(k): v for k, v in table.items()})
+        for idname, attrs in setting_inputs([pr, old]).items():
+            gone = {a: v for a, v in attrs.items()
+                    if v and ("NODE/" + idname, a) not in RENAMED}
+            if not gone:
+                continue
+            if idname in rules:
+                if until.get(idname, 500) != version:
+                    print("by hand: more settings became inputs", idname)
+                continue
+            rules[idname], until[idname] = gone, version
+            for e in maps.get("NODE/" + idname, ()):
+                if e[0] in gone:
+                    e[4] = None  # the inputs have other defaults
+        for key, entries in pr["maps"].items():
+            shared = maps.get(key.split("/")[0] + "/*", []) \
+                if "/" in key else []
+            for e in entries:
+                attr = e[0]
+                if (key, attr) in DROP_ENTRIES or key == "FLUID/DOMAIN" \
+                        and attr.split(".")[-1] in FLUID_CACHE:
+                    continue
+                have = [h for k, v in maps.items() for h in v
+                        if h[0].split("|")[0] == attr
+                        and (k, h[0].split("|")[-1]) not in RENAMED and (
+                            k == key or k.startswith(key + "@")
+                            and key == "SCENE")]
+                have += [h for h in shared if h[0] == attr]
+                if not have:
+                    # the bits of a scene have no meaning in older files
+                    place = f"SCENE@{version}" if key == "SCENE" else key
+                    maps.setdefault(place, []).append(list(e))
+                    print("new", place, attr)
+                    continue
+                h = next((h for h in have if h[1] == e[1]), None)
+                if h is None or h[2] != e[2]:
+                    print("other field", key, e, have)
+                    continue
+                if h[4] is not None and not near(plain(h[4]), plain(e[4])):
+                    print("default", key, attr, h[4], "->", e[4])
+                    h[4] = None
+                if h[2] != "e" or h[3][0] != e[3][0] \
+                        or key in FALLBACK_ENTRIES:
+                    continue
+                table = h[3] = [h[3][0], dict(h[3][1])]
+                for value, name in e[3][1].items():
+                    names = table[1].get(int(value), ())
+                    names = [names] if isinstance(names, str) else list(names)
+                    if name not in names:
+                        names.insert(0, name)
+                        table[1][int(value)] = names[0] \
+                            if len(names) == 1 else names
+                        print("value", key, attr, value, names)
+    for (key, attr), names in RENAMED.items():
+        for e in maps[key]:
+            if e[0] == attr:
+                e[0] = names
+    with open(os.path.join(ROOT, "main.py"), encoding="utf-8") as fh:
+        found = re.search(re.escape(BEGIN) + r"\n# Measured with \S+ on "
+                          r"Blender (.*)\. Do not", fh.read())
+    known = found.group(1).split(", ")
+    render([p["blender"] for p in reversed(probes)
+            if p["blender"] not in known] + known,
+           classes, nodes, menus, rules, until, maps)
+
+
 if __name__ == "__main__":
     if len(sys.argv) >= 3 and sys.argv[1] == "probe":
         cmd_probe(sys.argv[2])
     elif len(sys.argv) >= 3 and sys.argv[1] == "write":
         cmd_write(sys.argv[2:])
+    elif len(sys.argv) >= 4 and sys.argv[1] == "add":
+        cmd_add(sys.argv[2:])
     else:
         print(__doc__)
         raise SystemExit(2)

@@ -9,6 +9,8 @@
 result into any AI chat, or run it directly in Blender to rebuild your scene.
 No Blender installation is needed on the machine that runs the converter.
 
+![The web page with a model, its sliders and the options](docs/page.png)
+
 Everything lives in a single file, `main.py`, with **zero required
 dependencies** (Python 3.10+ standard library only). Just run it:
 
@@ -34,10 +36,10 @@ By default the server listens on `127.0.0.1`, so only this computer can reach
 it, and requests from other websites are refused. There is no password: use
 `--host 0.0.0.0` only in a network you trust.
 
-Upload a `.blend` file → the analysis appears (version, objects, vertices,
-images, animation) together with an interactive 3D preview → pick a scope
-and options → **Convert now** → copy or download the generated Python code
-and run it in Blender's Scripting workspace.
+Drop a `.blend` on the page: the model appears in 3D, with what is in the file
+next to it. Choose what goes into the script, press **Convert now**, then
+**Save .py**, and run the script in Blender's Scripting workspace. Several
+files at once give one `.zip`. The button **Tutorial** shows every step.
 
 ### CLI
 
@@ -47,6 +49,7 @@ python main.py scene.blend -o out.py                         # write to file
 python main.py scene.blend -o out.py --compact               # smallest .py
 python main.py scene.blend --reconstruct --no-comments
 python main.py scene.blend --target-verts 20000 --weld
+python main.py scene.blend -o out.py --small                 # smaller .py, nothing left out
 python main.py scene.blend --max-output-mb 0                 # unlimited size
 python main.py scene.blend --info                            # JSON analysis only, no code
 python main.py --benchmark                                   # system check report
@@ -54,9 +57,8 @@ python main.py --help
 python main.py --version
 ```
 
-`.blend1` backups work too. The earlier German option names (`--kompakt`,
-`--rekonstruktiv`, `--ohne-uvs`, …) are still accepted. The exit code is `1`
-if the conversion failed and `2` for wrong arguments.
+`.blend1` backups work too. The exit code is `1` if the conversion failed and
+`2` for wrong arguments.
 
 ## System check (benchmark)
 
@@ -80,35 +82,52 @@ not used.
 
 | Scope | What you get |
 |---|---|
-| **Everything** (max. detail) | Full geometry, no vertex cap. The output-size limit of 25 MB still applies: larger scenes are reduced unless you set it to `0` (see below). |
-| **Chat-friendly** (~25k vertices) | Smart proportional reduction that preserves surface coverage and materials; sized for copying into AI chats. |
-| **Compact** (~6k vertices) | Geometry rows packed as zlib + Base64 — the smallest `.py` for a given vertex budget. |
-| **Reconstructive** | Primitives (cubes, cylinders, UV spheres, …) are detected and re-emitted as Blender primitive calls — by far the shortest code for primitive-based scenes. |
+| **Everything, in full detail** | Every point is kept. The size limit of 25 MB still applies (see [below](#output-size-limiter)); `0` switches it off. |
+| **Short enough for an AI chat** (~25k vertices) | Smart proportional reduction that preserves surface coverage and materials; sized for copying into AI chats. |
+| **As small as possible** (~6k vertices, `--compact`) | Few points, and everything stored as compressed text (see “Smaller file”) — the smallest `.py` for a given vertex budget. |
+| **Rebuilt from basic shapes** (`--reconstruct`) | Primitives (cubes, cylinders, UV spheres, …) are detected and re-emitted as Blender primitive calls — by far the shortest code for primitive-based scenes. |
 
 ## Options
 
 | Web UI | CLI flag | Effect |
 |---|---|---|
-| Geometry | *(always on in CLI scopes)* | Include object geometry. |
-| Auto-reduce (smart) | `--no-auto-reduce` to disable | Proportional per-mesh vertex budget instead of cutting meshes off. |
-| Target vertices | `--target-verts N` | Hard vertex budget for the whole file. |
-| Weld duplicate vertices | `--weld` | Merge duplicate/near-duplicate vertices (material- and UV-aware). |
-| Animation & drivers | — | Actions, f-curves, drivers, shape-key animation. |
+| Shapes | *(always on)* | Include object geometry. |
+| Reduce evenly | `--no-auto-reduce` to disable | Proportional per-mesh vertex budget instead of cutting meshes off. |
+| Largest number of points | `--target-verts N` | Hard vertex budget for the whole file. |
+| Merge double points | `--weld` | Merge duplicate/near-duplicate vertices (material- and UV-aware). |
+| Animation | — | Actions, f-curves, drivers, shape-key animation. |
 | Material nodes | — | Rebuild material node trees (unknown/legacy node types are skipped with a comment). |
-| Script texts | — | Blender text datablocks. |
-| UV data | `--no-uvs` to disable | Include UV layers. |
-| Embed images | `--no-images` to disable | Embed packed images as Base64. Images that are not packed are loaded from their original path. |
-| Comments | `--no-comments` to disable | Write section comments. |
-| Also save `.blend` when running | `--save-blend` | The generated code also saves the scene as `NAME_rebuilt.blend` when it runs. |
-| Limit output to N MB | `--max-output-mb N` | Output-size limiter, default **25 MB** (`0` = unlimited). |
+| Texts | — | Blender text datablocks. |
+| UV maps | `--no-uvs` to disable | Include UV layers. |
+| Textures | `--no-images` to disable | Embed packed images as Base64. Images that are not packed are loaded from their original path. |
+| Smaller file | `--small` | Points, faces, UVs, weights, shape keys, animation curves and pictures are stored as compressed text. Nothing is left out or rounded; the script can no longer be read or edited there. A character model with 3 textures went from 7.0 to 2.5 MB. |
+| Comments in the script | `--no-comments` to disable | Write section comments. |
+| The script also saves a .blend | `--save-blend` | The generated code also saves the scene as `NAME_rebuilt.blend` when it runs. |
+| Limit to 25 MB | `--max-output-mb N` | Largest size of the script, default **25 MB** (`0` = no limit). |
 
-Presets in the UI: **Default**, **Geometry only**, **Minimal (short)**.
+Presets in the UI: **Default**, **Shapes only**, **Minimal (short)**.
+
+### After converting
+
+- **Is everything in it?** The parts of the `.blend` (objects, points,
+  textures, bones, drivers, …) are counted and looked up in the script. Red:
+  missing. Yellow: left out by an option or the size limit. The check counts
+  parts; it does not compare every single setting.
+- **What makes the script large?** Shares of pictures, shapes, weights and so on.
+
+### Tutorial
+
+The button **Tutorial** at the top of the page shows the whole way in eight
+steps, from packing the textures in Blender to running the script. The
+pictures are drawn in `main.py` (search for `STEPS`). To use a screenshot, give
+a step `photo` (a `data:` URL) and `size`, and set the circles in `marks`.
 
 ### Output-size limiter
 
 The converter first tries your chosen settings at full quality. If the result
-exceeds the limit, the meshes are reduced in proportion. If that is not
-enough, embedded images, animation, node trees and texts are left out, in this
+exceeds the limit, it is stored compressed first (as with “Smaller file”), and
+nothing is lost: a mesh with 800,000 points takes 8 MB. If that is not enough,
+the meshes are reduced in proportion, and then embedded images, animation, node trees and texts are left out, in this
 order. The file is read only once; reducing large meshes takes a few seconds
 per mesh. The first warning and the stats panel say what was reduced or left
 out. If the code still does not fit, the warning says so.
@@ -133,7 +152,7 @@ out. If the code still does not fit, the warning says so.
   (interface sockets, node defaults, material assignments, nested groups)
   and attached to the corresponding `NODES` modifiers.
 - **Compositor:** node trees with groups, curves, animation and File Output
-  slots, for Blender 4.x and 5.0.
+  slots, for Blender 4.x and 5.x.
 - **Grease Pencil:** both kinds (up to Blender 4.2 and since 4.3) with layers,
   masks, frames, strokes, materials, modifiers and effects.
 - **Materials:** node trees rebuilt node by node; packed images embedded.
@@ -161,7 +180,8 @@ out. If the code still does not fit, the warning says so.
   listed below the picture.
 - **Move and reset** in the viewer: click an object, light or bone and drag it
   or its arrows, or press G (X, Y, Z for one axis, Esc to cancel). The script
-  contains what you moved.
+  contains what you moved. Ctrl+Z and Ctrl+Shift+Z undo and redo, and **Save
+  picture** saves the view as PNG.
 - **Sliders of the model** in a panel inside the viewer: custom properties,
   shape keys and slider bones, plus every other bone. Drivers, constraints and
   inverse kinematics follow, as in Blender.
@@ -182,10 +202,12 @@ out. If the code still does not fit, the warning says so.
 
 ## Compatibility & limitations
 
-- The generated code is tested with Blender 4.2, 4.5 and 5.0 (see
-  [Development](#development)). A setting that your version does not have is
-  skipped and printed as `Not set: …`.
-- A script from a 4.x file also works in 5.0. Compositor settings that became
+- The generated code is tested with Blender 4.2, 4.5, 5.0, 5.2 and 5.3 (see
+  [Development](#development)). It also runs in an older version than the one
+  that saved the file: one line in the console (`Not in Blender …, skipped`)
+  names the settings which that version does not have. `Not set: …` names a
+  value that was refused.
+- A script from a 4.x file also works in 5.x. Compositor settings that became
   inputs there are converted as Blender does it. A few have no successor and
   are printed: relative sizes of the Blur node, the nodes Sun Beams, Texture
   and Map Value, and the shader node Point Density.
@@ -246,7 +268,7 @@ BLEND2CODE_MAX_INPUT_MB=4096 BLEND2CODE_PREVIEW_MAX_FACES=4000000 python main.py
 pip install pytest
 pytest                      # command line, server and decoder
 
-pip install bpy==4.5.*      # needs the matching Python, 3.11 for 4.2 to 5.0
+pip install bpy==5.3.*      # needs the matching Python: 3.13, or 3.11 for 4.2 to 5.0
 pytest                      # also builds scenes, converts them and compares
 ```
 
@@ -256,12 +278,16 @@ code and compare the settings of both scenes.
 The tables between `BEGIN GENERATED FIELD MAPS` and `END GENERATED FIELD MAPS`
 in `main.py` say which field of the file holds which property. Do not edit
 them by hand; `tools/generate_field_maps.py` finds them by changing one
-property at a time in Blender. To add a new Blender version:
+property at a time in Blender. To add a new Blender version, probe it and the
+newest one that is known, each with its own `bpy`, and add the differences:
 
 ```bash
-python tools/generate_field_maps.py probe 50.json     # once per bpy version
-python tools/generate_field_maps.py write 50.json 45.json 42.json   # newest first
+python tools/generate_field_maps.py probe 53.json     # with bpy 5.3 (known)
+python tools/generate_field_maps.py probe 54.json     # with bpy 5.4 (new)
+python tools/generate_field_maps.py add 53.json 54.json     # from old to new
 ```
+
+`write` makes the tables from scratch, see the top of the tool.
 
 ## Credits
 

@@ -6,6 +6,7 @@ Needs the `bpy` package (pip install bpy), skipped without it.
 import contextlib
 import io
 import pathlib
+import random
 import sys
 
 import pytest
@@ -40,14 +41,15 @@ def differences(before, after):
 
 
 @pytest.mark.parametrize("name", list(scenes.SCENES))
-@pytest.mark.parametrize("comments", [True, False])
-def test_roundtrip(name, comments, tmp_path):
+@pytest.mark.parametrize("options", [
+    {"comments": True}, {"comments": False}, {"small": True}], ids=str)
+def test_roundtrip(name, options, tmp_path):
     scenes.SCENES[name]()
     # unused data-blocks are not saved
     for blocks in (bpy.data.materials, bpy.data.worlds, bpy.data.texts):
         for block in blocks:
             block.use_fake_user = True
-    code, _stats = convert(tmp_path, comments=comments)
+    code, stats = convert(tmp_path, **options)
     bpy.ops.wm.open_mainfile(filepath=str(tmp_path / "scene.blend"))
     before = scenes.describe()
     printed = run(code)
@@ -56,3 +58,95 @@ def test_roundtrip(name, comments, tmp_path):
     assert not diff, "\n".join(f"{k}: {a!r} -> {b!r}" for k, (a, b) in
                                sorted(diff.items())) + "\n" + printed
     assert "Not " not in printed
+    # everything that was counted in the file is in the script
+    lost = {part["name"]: part["missing"] for part in stats["parts"]
+            if part["found"] != part["total"]}
+    assert lost == ({"Textures": ["On disk"]} if name == "images" else {})
+    assert sum(stats["sizes"].values()) == len(code)
+
+
+def test_smaller_file(tmp_path):
+    """The same model from much less text."""
+    scenes.new_scene()
+    count, rand = 40, random.Random(1)
+    mesh = bpy.data.meshes.new("Grid")
+    mesh.from_pydata(
+        [(x + rand.random(), y - rand.random(), rand.random() * 1e-3)
+         for y in range(count) for x in range(count)], [],
+        [(i, i + 1, i + count + 1, i + count)
+         for y in range(count - 1)
+         for i in range(y * count, y * count + count - 1)])
+    obj = scenes.add("Grid", mesh)
+    uvs = mesh.uv_layers.new(name="UVMap").data
+    for i, uv in enumerate(uvs):
+        uv.uv = rand.random(), i / len(uvs)
+    for poly in mesh.polygons:
+        poly.use_smooth = poly.index % 3 == 0
+        poly.material_index = poly.index % 2
+    for name in "AB":
+        mesh.materials.append(bpy.data.materials.new(name))
+        group = obj.vertex_groups.new(name=name)
+        for vertex in mesh.vertices:
+            group.add([vertex.index], rand.random(), "REPLACE")
+    for edge in mesh.edges:
+        edge.use_seam = edge.index % 4 == 0
+        edge.use_edge_sharp = edge.index % 5 == 0
+    values = mesh.attributes.new("speed", "FLOAT", "POINT").data
+    for value in values:
+        value.value = rand.random()
+    colors = mesh.color_attributes.new("Col", "FLOAT_COLOR", "POINT").data
+    for color in colors:
+        color.color = [rand.random() for _ in range(4)]
+    obj.shape_key_add(name="Basis")
+    for point in obj.shape_key_add(name="Key").data:
+        point.co.z += rand.random()
+    for frame in range(1, 200):
+        obj.location.x = rand.random()
+        obj.keyframe_insert("location", index=0, frame=frame)
+    image = bpy.data.images.new("Noise", 64, 64, alpha=True)
+    image.pixels[:] = [rand.random() for _ in range(64 * 64 * 4)]
+    image.pack()
+    image.use_fake_user = True
+
+    def state():
+        mesh = bpy.data.meshes["Grid"]
+        obj = bpy.data.objects["Grid"]
+        return {
+            "points": [tuple(v.co) for v in mesh.vertices],
+            "faces": [(tuple(p.vertices), p.use_smooth, p.material_index)
+                      for p in mesh.polygons],
+            "uvs": [tuple(d.uv) for d in mesh.uv_layers["UVMap"].data],
+            "weights": [[(g.group, g.weight) for g in v.groups]
+                        for v in mesh.vertices],
+            "edges": {(*sorted(e.vertices),): (e.use_seam, e.use_edge_sharp)
+                      for e in mesh.edges},
+            "speed": [d.value for d in mesh.attributes["speed"].data],
+            "colors": [tuple(d.color) for d
+                       in mesh.color_attributes["Col"].data],
+            "keys": [tuple(d.co) for d
+                     in mesh.shape_keys.key_blocks["Key"].data],
+            "curve": [tuple(k.co) for c in scenes.fcurves(obj.animation_data)
+                      for k in c.keyframe_points],
+            "pixels": bpy.data.images["Noise"].pixels[:]}
+    large = convert(tmp_path)[0]
+    small, stats = convert(tmp_path, small=True)
+    bpy.ops.wm.open_mainfile(filepath=str(tmp_path / "scene.blend"))
+    before = state()
+    assert len(small) < 0.65 * len(large)
+    for code in (large, small):
+        assert "Not " not in run(code)
+        after = state()
+        assert [k for k in before if before[k] != after[k]] == []
+    assert all(p["found"] == p["total"] for p in stats["parts"])
+
+
+def test_parts_that_are_left_out(tmp_path):
+    scenes.build_animation()
+    parts = {p["name"]: p for p in convert(
+        tmp_path, include_animation=False)[1]["parts"]}
+    assert parts["Actions"]["found"] == 0 and parts["Actions"]["chosen"]
+    assert parts["Drivers"]["missing"] and parts["Objects"]["found"] == 3
+    scenes.build_images()
+    parts = {p["name"]: p for p in convert(tmp_path)[1]["parts"]}
+    assert parts["Textures"]["missing"] == ["On disk"]
+    assert not parts["Textures"]["chosen"]

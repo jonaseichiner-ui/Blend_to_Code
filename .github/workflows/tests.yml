@@ -32,11 +32,15 @@ jobs:
       fail-fast: false
       matrix:
         bpy: ["4.2.*", "4.5.*", "5.0.*"]
+        python: ["3.11"]
+        include:
+          - {bpy: "5.2.*", python: "3.13"}
+          - {bpy: "5.3.*", python: "3.13"}
     steps:
       - uses: actions/checkout@v7
       - uses: actions/setup-python@v7
         with:
-          python-version: "3.11"
+          python-version: ${{ matrix.python }}
       - run: sudo apt-get update && sudo apt-get install -y libegl1 libgl1 libsm6 libxi6 libxkbcommon0 libxxf86vm1 libxfixes3 libxrender1
       - run: pip install pytest pytest-github-actions-annotate-failures "bpy==${{ matrix.bpy }}"
       - run: python -m pytest tests

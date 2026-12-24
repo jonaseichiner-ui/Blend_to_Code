@@ -12,7 +12,7 @@ import pytest
 pytest.importorskip("bpy")
 import bpy  # noqa: E402
 
-from scenes import add, cube_mesh, new_scene  # noqa: E402
+from scenes import add, cube_mesh, new_scene, node_input  # noqa: E402
 from test_roundtrip import b2c, convert, run  # noqa: E402
 
 D = bpy.data
@@ -826,9 +826,12 @@ def build_node_menus():
         m.node_group = group
         socket = next(i for i in group.interface.items_tree
                       if i.in_out == "INPUT")
-        m[socket.identifier] = value
+        if hasattr(m, "properties"):  # Blender 5.2+: by name
+            value = getattr(m.properties.inputs, socket.identifier) \
+                .bl_rna.properties["value"].enum_items[value - 2].identifier
+        node_input(m, socket.identifier, value)
         if group is tree:
-            m[group.interface.items_tree["Number"].identifier] = 2
+            node_input(m, group.interface.items_tree["Number"].identifier, 2)
     return lambda: (
         tree_of(D.node_groups["Menus"]), tree_of(D.node_groups["Outer"]),
         [(i.name, i.description) for i in menu_items(next(
@@ -1335,6 +1338,150 @@ def build_scene_render():
     return probe
 
 
+def build_node_inputs():
+    """Inputs of a modifier: moved, driven, from an attribute; an output
+    that is stored as an attribute. A removed input leaves a gap."""
+    tree = D.node_groups.new("Inputs", "GeometryNodeTree")
+    face = tree.interface
+    face.new_socket("Geo", in_out="OUTPUT", socket_type="NodeSocketGeometry")
+    face.new_socket("Height", in_out="OUTPUT", socket_type="NodeSocketFloat")
+    face.new_socket("Geo", in_out="INPUT", socket_type="NodeSocketGeometry")
+    gone = face.new_socket("Gone", in_out="INPUT",
+                           socket_type="NodeSocketFloat")
+    for name in ("Moved", "Driven", "Read"):
+        face.new_socket(name, in_out="INPUT", socket_type="NodeSocketFloat")
+    face.remove(gone)
+    gin, gout = (tree.nodes.new(n) for n in (
+        "NodeGroupInput", "NodeGroupOutput"))
+    tree.links.new(gin.outputs[0], gout.inputs[0])
+    tree.links.new(gin.outputs[3], gout.inputs[1])
+    m = cube().modifiers.new('No"des', "NODES")
+    m.node_group = tree
+    ids = {i.name: i.identifier for i in face.items_tree}
+    new = hasattr(m, "properties")
+    path = 'modifiers["No\\"des"]' + (
+        ".properties.inputs.%s.value" if new else '["%s"]')
+    if new:
+        m.properties.outputs.path_resolve(ids["Height"]) \
+            .attribute_name = "height"
+        read = getattr(m.properties.inputs, ids["Read"])
+        read.type, read.attribute_name = "ATTRIBUTE", "position"
+    else:
+        m[ids["Height"] + "_attribute_name"] = "height"
+        m[ids["Read"] + "_use_attribute"] = True
+        m[ids["Read"] + "_attribute_name"] = "position"
+    for frame, value in ((1, 1.0), (11, 5.0)):
+        node_input(m, ids["Moved"], value)
+        ob().keyframe_insert(path % ids["Moved"], frame=frame)
+    driver = ob().driver_add(path % ids["Driven"]).driver
+    var = driver.variables.new()
+    var.targets[0].id = ob()
+    var.targets[0].data_path = path % ids["Moved"]
+    driver.expression = "var * 2"
+
+    def probe():
+        m = ob().modifiers[0]
+        ids = {i.name: i.identifier
+               for i in m.node_group.interface.items_tree}
+        out = []
+        for frame in (1, 6, 11):
+            bpy.context.scene.frame_set(frame)
+            bpy.context.view_layer.update()
+            out.append([round(node_input(m, ids[n]), 4)
+                        for n in ("Moved", "Driven")])
+        mesh = ob().evaluated_get(
+            bpy.context.evaluated_depsgraph_get()).data
+        layer = mesh.attributes.get("height")
+        return out, layer and [round(d.value, 4) for d in layer.data]
+    assert probe()[0][2] == [5, 10] and probe()[1]
+    return probe
+
+
+def build_node_items():
+    """Every node that holds a list of items, in all Blender versions."""
+    tree = D.node_groups.new("Items", "GeometryNodeTree")
+    shader = D.materials.new("Items")
+    shader.use_fake_user = tree.use_fake_user = True
+    if shader.node_tree is None:
+        shader.use_nodes = True
+    kinds = {}
+    for idname, rows in b2c.NODE_ITEMS.items():
+        if idname.startswith("Compositor") or not hasattr(bpy.types, idname):
+            continue
+        nodes = (shader.node_tree if idname.startswith("Shader")
+                 else tree).nodes
+        node = nodes.new(idname)
+        node.name = idname
+        for row in rows:
+            attr = next((a for a in row[0].split("|") if hasattr(node, a)),
+                        None)
+            if attr is None:  # up to Blender 4.2: node.enum_definition
+                continue
+            items = getattr(node, attr)
+            items.clear()
+            names = [p.identifier for p in
+                     items.bl_rna.functions["new"].parameters
+                     if not p.is_output]
+            for i, kind in enumerate(("FLOAT", "VECTOR", "INT")):
+                values = {"socket_type": kind, "name": f"Item {i}",
+                          "type": ("SCALAR", "VECTOR")[i % 2],
+                          "data_type": {"VECTOR": "FLOAT_VECTOR"}.get(
+                              kind, kind)}
+                try:
+                    items.new(*(values[n] for n in names))
+                except RuntimeError:  # some take not every kind
+                    assert kind != "FLOAT"
+            kinds[idname, attr] = items
+    assert len(kinds) >= 6
+    for node in tree.nodes:  # links find the new sockets
+        for sock in list(node.inputs)[-3:-1]:
+            if sock.bl_idname == "NodeSocketFloat":
+                value = tree.nodes.new("ShaderNodeValue")
+                value.name = "Value " + node.name
+                tree.links.new(value.outputs[0], sock)
+                break
+
+    def probe():
+        out = []
+        for nodes in (D.node_groups["Items"].nodes,
+                      D.materials["Items"].node_tree.nodes):
+            for node in nodes:
+                for row in b2c.NODE_ITEMS.get(node.bl_idname, ()):
+                    attr = next((a for a in row[0].split("|")
+                                 if hasattr(node, a)), "")
+                    out.append((node.name, attr, [
+                        [(p.identifier, str(getattr(item, p.identifier)))
+                         for p in item.bl_rna.properties
+                         if p.type in ("STRING", "ENUM", "BOOLEAN", "INT")
+                         and p.identifier not in ("identifier",)]
+                        for item in getattr(node, attr, None) or ()]))
+                out.append((node.name, [
+                    (s.name, s.bl_idname, [n.from_node.name for n in s.links])
+                    for s in node.inputs]))
+        return out
+    return probe
+
+
+def build_light_without_nodes():
+    """A light whose nodes are switched off keeps its plain look."""
+    for name, use in (("Off", False), ("On", True)):
+        light = D.lights.new(name, "SPOT")
+        light.use_nodes = True
+        light.node_tree.nodes["Emission"].inputs["Strength"] \
+            .default_value = 5
+        light.use_nodes = use
+        add(name, light)
+
+    def strength(name):
+        light = D.lights[name]
+        if bpy.app.version < (5, 2) and not light.use_nodes:
+            return 1
+        node = light.node_tree.get_output_node("ALL")
+        return node.inputs[0].links[0].from_node.inputs[
+            "Strength"].default_value
+    return lambda: (strength("Off"), strength("On"))
+
+
 def image_format(kind, depth):
     def build():
         settings = bpy.context.scene.render.image_settings
@@ -1398,3 +1545,60 @@ def test_freestyle_warning(tmp_path):
     bpy.context.scene.render.use_freestyle = True
     _code, stats = convert(tmp_path)
     assert any("Freestyle" in w for w in stats["warnings"])
+
+
+def test_missing_settings_in_one_line(tmp_path):
+    """What an older version does not have is named once, in one line."""
+    new_scene()
+    cube()
+    code, _stats = convert(tmp_path)
+    assert code.count("\n_missing()") == 1
+    printed = run(code.replace("\n_missing()", """
+_set(bpy.context.scene, {'of_the_future': 1, 'render.of_the_future': 2})
+_set(bpy.context.scene, {'of_the_future': 1})
+_missing()"""))
+    lines = [x for x in printed.splitlines() if "skipped" in x]
+    assert len(lines) == 1, printed
+    assert lines[0].endswith("skipped: of_the_future, render.of_the_future")
+
+
+def test_empty_mesh_is_not_cut_off(tmp_path):
+    new_scene()
+    add("Empty", D.meshes.new("Empty"))
+    code, stats = convert(tmp_path)
+    assert "TRUNCATED" not in code
+    assert not stats["warnings"]
+    run(code)
+    assert len(ob("Empty").data.vertices) == 0
+
+
+def test_smooth_faces_and_material_slots(tmp_path):
+    new_scene()
+    obj = cube()
+    for name in ("A", "B"):
+        obj.data.materials.append(D.materials.new(name))
+    obj.data.materials.append(None)
+    for i, face in enumerate(obj.data.polygons):
+        face.use_smooth = bool(i % 2)
+        face.material_index = i % 3
+    code, _stats = convert(tmp_path)
+    run(code)
+    assert [f.use_smooth for f in ob().data.polygons] == [
+        bool(i % 2) for i in range(6)]
+    assert [f.material_index for f in ob().data.polygons] == [
+        i % 3 for i in range(6)]
+    assert [name_of(m) for m in ob().data.materials] == ["A", "B", None]
+
+
+def test_generated_image_is_not_missing(tmp_path):
+    """Blender makes such a picture itself, there is no file to pack."""
+    new_scene()
+    cube()
+    image = D.images.new("Grid", 8, 8)
+    image.generated_type = "UV_GRID"
+    image.use_fake_user = True
+    path = tmp_path / "scene.blend"
+    bpy.ops.wm.save_as_mainfile(filepath=str(path))
+    info = b2c.analyze_blend(path.read_bytes(), path.name)
+    assert info["images_count"] == 1
+    assert info["images_outside"] == 0
