@@ -18,7 +18,7 @@
 
  Requirements: Python 3.10+ (standard library only).
  Compressed .blend files are read with a built-in decoder, or faster
- with the optional package 'zstandard' (--install-zstandard).
+ with the optional package 'zstandard' (pip install zstandard).
 
  This file contains: the tinyblend SDNA parser (MIT license, see the
  comment before the parser code), the exporter and the web UI.
@@ -46,10 +46,6 @@ scenes = blend_file.list('Scene')
 
 for scene in scenes:
     print(scene.id.name)
-
-# Dont know the fields names of a certain blender struct, no problem:
-print(blend_file.tree('World'))
-
 ```
 
 Author: Gabriel Dube
@@ -298,9 +294,6 @@ class BlenderObject(object):
         
         return file
 
-    def tree(self, recursive=True, max_level=999):
-        return self.file.tree(type(self).__name__, recursive, max_level)
-
 class BlenderObjectFactory(object):
     """
         Object that reads blender structures from datablocks. A BlenderObjectFactory
@@ -485,24 +478,6 @@ class BlenderObjectFactory(object):
             raise RuntimeError('Parent blend file was freed')
         
         return file
-
-    def find_by_name(self, name):
-        """
-            Find and build an object by name. If the object does not have a name,
-            raise a BlenderFileReadException.
-
-            author: Gabriel Dube
-        """
-        if not self.has_name:
-            raise BlenderFileReadException('Object type do not have a name')
-
-        name_bytes = name.encode()
-        for obj in self:
-            _name = obj.id.name
-            if _name[2:_name.index(0)] == name_bytes:
-                return obj
-
-        raise KeyError('File do not have {} objects named \'{}\''.format(self.object_name, name))
 
 
 class BlenderFile(object):
@@ -969,45 +944,6 @@ class BlenderFile(object):
         except ValueError:
             raise BlenderFileReadException('Data type {} could not be found in the blend file'.format(factory_name))
 
-    def tree(self, type_name, recursive=True, max_level=999):
-        """
-            Return a representation of the struct. Useful when looking for attributes in a struct
-
-            author: Gabriel Dube
-        """
-        def field_lookup(struct, indent_level=0):
-            indent = '    '*indent_level
-            fields = ''
-            for ftype, fname in struct.fields:
-                type_name, field_name = type_names[ftype], field_names[fname]
-                fields += indent+'|-- {} {}'.format(type_name, field_name)+'\n'
-                if recursive and indent_level < max_level:
-                    if ftype in struct_indexes and not '*' in field_name:
-                        fields += field_lookup(self._struct_lookup(ftype), indent_level+1)
-
-            return fields
-
-
-        field_names = self.index.field_names
-        type_names = self.index.type_names
-        struct_indexes = [s.index for s in self.index.structures]
-        
-        type_index = type_names.index(type_name)
-        dna = self._struct_lookup(type_index)
-
-        repr = '{} ({})\n'.format(type_name, self.header.version)
-        repr += field_lookup(dna)
-
-        return repr
-
-    def list_structures(self):
-        names = []
-        types = self.index.type_names
-        for s in self.index.structures:
-            names.append(types[s.index])
-
-        return sorted(names)
-
     def close(self):
         self.handle.close()
 
@@ -1057,6 +993,10 @@ warnings.filterwarnings("ignore")
 # Up to this many characters, the script is also written without compression,
 # and the shorter one is used.
 TRY_PLAIN = 200000
+
+
+# A PNG with more bytes of pixels than this is stored as it is (16K, 8 bits)
+MAX_PIXELS = 1 << 30
 
 
 class _NotTheSame(Exception):
@@ -2097,11 +2037,12 @@ def _packed_file(data):
         pos += 12 + size
     plain = _packed_text(data, True)
     try:
-        rows = zlib.decompress(b"".join(pixels))
+        reader = zlib.decompressobj()
+        rows = reader.decompress(b"".join(pixels), MAX_PIXELS)
     except zlib.error:
         return plain
-    if first is None or pos != len(data):
-        return plain
+    if first is None or pos != len(data) or not reader.eof:
+        return plain  # damaged, or made to fill the memory
     head, tail = b"".join(parts[:first]), b"".join(parts[first:])
     frame = struct.pack("<II", len(head), len(tail)) + head + tail
     ways = [("3", frame + rows)]
@@ -2949,45 +2890,7 @@ def _zstd_decompress_any(data):
         return rdr.read()
     except Exception:
         pass
-    # 3) external zstd program
-    try:
-        import shutil as _shutil
-        import subprocess as _subprocess
-        exe = (_shutil.which("zstd") or _shutil.which("unzstd")
-               or _shutil.which("pzstd"))
-        if exe:
-            p = _subprocess.run([exe, "-d", "-c", "-q"], input=data,
-                                stdout=_subprocess.PIPE,
-                                stderr=_subprocess.DEVNULL, timeout=600)
-            if p.returncode == 0 and p.stdout:
-                return p.stdout
-    except Exception:
-        pass
-    # 4) system library libzstd through ctypes (single frame only)
-    try:
-        import ctypes
-        import ctypes.util
-        libname = ctypes.util.find_library("zstd")
-        if libname:
-            lib = ctypes.CDLL(libname)
-            lib.ZSTD_getFrameContentSize.restype = ctypes.c_ulonglong
-            lib.ZSTD_decompress.restype = ctypes.c_size_t
-            lib.ZSTD_isError.restype = ctypes.c_uint
-            lib.ZSTD_findFrameCompressedSize.restype = ctypes.c_size_t
-            frame_size = lib.ZSTD_findFrameCompressedSize(
-                ctypes.c_char_p(data), len(data))
-            if frame_size == len(data):
-                size = lib.ZSTD_getFrameContentSize(
-                    ctypes.c_char_p(data), len(data))
-                if 0 < size < (1 << 31):
-                    dst = ctypes.create_string_buffer(size)
-                    got = lib.ZSTD_decompress(
-                        dst, size, ctypes.c_char_p(data), len(data))
-                    if not lib.ZSTD_isError(got) and got == size:
-                        return dst.raw
-    except Exception:
-        pass
-    # 5) built-in pure Python decoder (slow, but always available)
+    # 3) built-in pure Python decoder (slow, but always available)
     return _pzstd_decompress(data)
 
 
@@ -3033,8 +2936,8 @@ def decompress_blend(data):
     return _out
 
 
-# Refuse files that unpack to more than this (default 8 GB)
-_MAX_UNPACKED = max(1, _env_int("BLEND2CODE_MAX_UNPACKED_MB", 8192)) * 1024 * 1024
+# Refuse files that unpack to more than this (default 4 GB)
+_MAX_UNPACKED = max(1, _env_int("BLEND2CODE_MAX_UNPACKED_MB", 4096)) * 1024 * 1024
 
 
 def _check_unpacked(size):
@@ -3072,20 +2975,6 @@ def _decompress_blend_uncached(data):
                 f"The zstd data could not be decompressed: {e}. If the file "
                 "opens in Blender, save it there without compression "
                 "(File > Save As > Compress off).")
-    _is_xz = data[:6] == b"\xfd7zXZ\x00"
-    _is_lzma = _is_xz or (len(data) > 13 and data[0] <= 224
-                          and 4096 <= int.from_bytes(data[1:5], "little") < 2 ** 31)
-    if _is_lzma:
-        # xz/LZMA: not written by Blender, but accepted
-        try:
-            import lzma
-            out = lzma.decompress(data)
-            if out[:7] == b"BLENDER":
-                return out
-        except Exception as e:
-            if _is_xz:
-                raise BlendExportError(
-                    f"The LZMA data could not be decompressed: {e}")
     kind = _magic_hint(data)
     raise BlendExportError(
         "This is not a .blend file" + (f", it looks like {kind}" if kind else "")
@@ -3146,10 +3035,6 @@ MODIFIER_SKIP_TYPES = {"SMOKE", "FLUIDSIM", "NURBS_PATH"}
 
 RB_SHAPE_MAP = {0: "BOX", 1: "SPHERE", 2: "CAPSULE", 3: "CYLINDER", 4: "CONE",
                 5: "CONVEX_HULL", 6: "MESH", 7: "COMPOUND"}
-PARTICLE_RENDER_MAP = {0: "NONE", 1: "HALO", 5: "LINE", 6: "PATH",
-                       7: "OBJECT", 8: "COLLECTION"}
-SOFT_COLLISION_MAP = {0: "MANUAL", 1: "AVERAGE", 2: "MINIMAL",
-                      3: "MAXIMAL", 4: "MINMAX"}
 
 CONSTRAINT_TYPE_MAP = {
     "bLocLimitConstraint": "LIMIT_LOCATION",
@@ -11189,6 +11074,10 @@ def _driver(owner, path, index, kind, expression, use_self, variables, curve_dat
     curve.mute = mute
 ''',
 }
+# Names in the expression of a driver that can do more than calculate
+DRIVER_CODE = re.compile(
+    r"\b__\w|\bbpy\s*\.\s*(ops|app|utils)\b|\b(os|sys|subprocess)\s*\.|"
+    r"\b(exec|eval|compile|open|[gs]etattr|globals|locals|vars|input)\s*\(")
 # What each helper needs besides itself
 SCRIPT_HELPER_NEEDS = {
     "_rows": ("_unpack",), "_literal": ("_unpack",),
@@ -15355,7 +15244,6 @@ class BlendExporter:
                     mn = self.reader.name_from_ptr(mp)
                     if mn:
                         masters.add(mn)
-        self._master_collections = masters
         for col in self.list_struct("Collection"):
             name = obj_name(col) or "Collection"
             if name in self.collections or name in masters:
@@ -17720,7 +17608,8 @@ class BlendExporter:
             # from the first user of the mesh, this object gets a copy of the
             # mesh, so that it does not inherit foreign groups.
             _minfo0 = self.meshes.get(info.get("data_name") or "")
-            _dname0 = info.get("data_name") or ""
+            # A mesh and an armature may have the same name
+            _dname0 = info.get("data_class"), info.get("data_name") or ""
             _desired0 = info.get("vgroup_names")
             if _desired0 is None and _minfo0:
                 _desired0 = _minfo0.get("vertex_groups") or []
@@ -17734,7 +17623,7 @@ class BlendExporter:
                     and _mesh_vgroup_sig[_dname0] != _sig0 and _dvar != "None"):
                 _clone_var = f"{ov}_mesh"
                 ap(f"{_clone_var} = {_dvar}.copy()")
-            if _dname0 and _dname0 not in _mesh_vgroup_sig:
+            if _dname0[1] and _dname0 not in _mesh_vgroup_sig:
                 _mesh_vgroup_sig[_dname0] = _sig0
             # An empty for unknown data types, so that the rest works
             ap(f"{ov} = bpy.data.objects.new(name={info['name']!r}, "
@@ -17789,8 +17678,8 @@ class BlendExporter:
             _start = len(L)
             _minfo = self.meshes.get(info.get("data_name") or "")
             _dname = info.get("data_name") or ""
-            _first_mesh_use = _dname not in _mesh_extras_done
-            _mesh_extras_done.add(_dname)
+            _first_mesh_use = _dname0 not in _mesh_extras_done
+            _mesh_extras_done.add(_dname0)
             if _can_groups and (_first_mesh_use or _clone_var is not None):
                 if _clone_var is not None:
                     ap(f"{ov}.vertex_groups.clear()")
@@ -18432,6 +18321,11 @@ class BlendExporter:
                 targets.append("{" + ", ".join(
                     f"{k!r}: {v}" for k, v in props) + "}")
             variables.append(f"({var['name']!r}, {kind!r}, [{', '.join(targets)}])")
+        if DRIVER_CODE.search(drv.get("expression") or ""):
+            self.warn(f"The driver of {owner}.{path} contains program code: "
+                      f"{one_line(drv['expression'])} - Blender does not run "
+                      "it while 'Auto Run Python Scripts' in its settings is "
+                      "off. Keep it off unless you know who made the file.")
         ap(f"_driver({owner}, {self._path_code(path, owner)}, "
            f"{drv['array_index']}, "
            f"{DRIVER_TYPE_MAP.get(drv['type_int'], 'SCRIPTED')!r}, "
@@ -24062,8 +23956,6 @@ def _arguments():
     g.add_argument("--readable", action="store_true",
                    help="numbers that can be read, about 3 times as long; "
                         "without it they are compressed, nothing is lost")
-    g.add_argument("--small", action="store_true",
-                   help=argparse.SUPPRESS)  # the default since 1.14
     g.add_argument("--reconstruct", action="store_true",
                    help="write cubes, spheres ... as primitives")
     g.add_argument("--target-verts", type=count, default=0, metavar="N",
@@ -24087,19 +23979,8 @@ def _arguments():
     g.add_argument("--jobs", type=count, metavar="N",
                    help="worker processes (0 = none, default: all cores)")
     g = p.add_argument_group("web interface")
-    g.add_argument("--host", default="127.0.0.1",
-                   help="address to listen on (default: 127.0.0.1, this "
-                        "computer only; 0.0.0.0 = reachable from the network)")
-    g.add_argument("--no-browser", "--no-open", action="store_true",
+    g.add_argument("--no-browser", action="store_true",
                    help="do not open the browser")
-    g.add_argument("--browser", "--open", action="store_true",
-                   help=argparse.SUPPRESS)  # the default
-    g.add_argument("--install-zstandard", action="store_true",
-                   help="install the optional package 'zstandard' with pip "
-                        "(reads compressed files faster)")
-    g = p.add_argument_group("system check")
-    g.add_argument("--benchmark", nargs="?", const="", metavar="REPORT.txt",
-                   help="measure the speed of this computer")
     return p
 
 
@@ -24627,7 +24508,6 @@ INDEX_HTML = r'''<!DOCTYPE html>
     <div class="card">
       <div class="code-head"><h2 class="card-title">The script</h2><span class="hint" id="codeNote"></span></div>
       <pre tabindex="0" aria-label="Start of the script"><code id="code"></code></pre>
-      <div class="field"><span id="status" role="status"></span><button id="checkBtn" class="secondary" type="button">Check for syntax errors</button></div>
     </div>
   </section>
   </main>
@@ -24636,7 +24516,7 @@ INDEX_HTML = r'''<!DOCTYPE html>
 <script>
 (function(){
   var drop = document.getElementById('drop'), fileInp = document.getElementById('file');
-  var fnameEl = document.getElementById('fname'), statusEl = document.getElementById('status');
+  var fnameEl = document.getElementById('fname');
   var errEl = document.getElementById('err'), warnEl = document.getElementById('warn');
   var resultEl = document.getElementById('result'), codeEl = document.getElementById('code');
   var statsEl = document.getElementById('stats');
@@ -25024,7 +24904,6 @@ INDEX_HTML = r'''<!DOCTYPE html>
         document.getElementById('dlBtn').textContent =
           several ? 'Save all as .zip' : 'Save .py';
       }
-      statusEl.textContent = '';
       hideConvProgress();
       convertBtn.textContent = 'Convert now';
       convertBtn.disabled = !pendingFiles.length;
@@ -27238,6 +27117,8 @@ INDEX_HTML = r'''<!DOCTYPE html>
     return {
       load: function(scene){
         // false if the browser cannot show the scene
+        if (gl) Object.keys(programs).forEach(function(k){ if (programs[k]) gl.deleteProgram(programs[k].prog); });
+        programs = {};  // made of the node trees of the old file
         if (gl) trash.forEach(function(t){
           if (t instanceof WebGLTexture) gl.deleteTexture(t); else gl.deleteBuffer(t);
         });
@@ -27436,18 +27317,6 @@ INDEX_HTML = r'''<!DOCTYPE html>
     }
     saveSettings();
   });
-  document.getElementById('checkBtn').addEventListener('click', function(){
-    if (!currentCode) return;
-    statusEl.textContent = 'Checking code …';
-    fetch('/api/check', {method: 'POST', headers: {'Content-Type': 'text/plain'}, body: currentCode})
-      .then(function(r){ return r.json(); })
-      .then(function(j){
-        if (j.ok){ statusEl.textContent = 'No syntax errors ✓'; }
-        else { statusEl.textContent = ''; setError('Code check: ' + (j.error || 'Error')); }
-      })
-      .catch(function(e){ statusEl.textContent = ''; setError('Check failed: ' + e.message); });
-  });
-
   drop.addEventListener('click', function(){ fileInp.click(); });
   drop.addEventListener('keydown', function(e){ if (e.key === 'Enter' || e.key === ' '){ e.preventDefault(); fileInp.click(); } });
   fileInp.addEventListener('change', function(){ var fs = [].slice.call(fileInp.files); fileInp.value = ''; selectFiles(fs); });
@@ -27582,186 +27451,6 @@ INDEX_HTML = r'''<!DOCTYPE html>
 
 
 # ======================================================================
-def _sys_ram_mb():
-    try:
-        with open("/proc/meminfo") as fh:
-            for line in fh:
-                if line.startswith("MemTotal:"):
-                    return int(line.split()[1]) // 1024
-    except Exception:
-        pass
-    try:
-        import ctypes as _ct
-
-        class _MS(_ct.Structure):
-            _fields_ = [("dwLength", _ct.c_ulong), ("dwMemoryLoad", _ct.c_ulong),
-                        ("ullTotalPhys", _ct.c_ulonglong), ("ullAvailPhys", _ct.c_ulonglong),
-                        ("ullTotalPageFile", _ct.c_ulonglong), ("ullAvailPageFile", _ct.c_ulonglong),
-                        ("ullTotalVirtual", _ct.c_ulonglong), ("ullAvailVirtual", _ct.c_ulonglong),
-                        ("ullAvailExtendedVirtual", _ct.c_ulonglong)]
-
-        _m = _MS()
-        _m.dwLength = _ct.sizeof(_m)
-        if _ct.windll.kernel32.GlobalMemoryStatusEx(_ct.byref(_m)):
-            return int(_m.ullTotalPhys) // (1024 * 1024)
-    except Exception:
-        pass
-    try:
-        import subprocess as _sp
-        return int(_sp.check_output(["sysctl", "-n", "hw.memsize"],
-                                     timeout=5).decode().strip()) // (1024 * 1024)
-    except Exception:
-        return None
-
-
-def _sys_cpu_name():
-    try:
-        with open("/proc/cpuinfo") as fh:
-            for line in fh:
-                if line.startswith("model name"):
-                    return line.split(":", 1)[1].strip()
-    except Exception:
-        pass
-    try:
-        import platform as _pf
-        return _pf.processor() or _pf.machine() or "unknown"
-    except Exception:
-        return "unknown"
-
-
-def _sys_gpu():
-    try:
-        import subprocess as _sp
-        _o = _sp.check_output(
-            ["nvidia-smi", "--query-gpu=name,driver_version,memory.total",
-             "--format=csv,noheader"], timeout=8).decode("utf-8", "ignore").strip()
-        return _o.splitlines()[0] if _o else None
-    except Exception:
-        return None
-
-
-def _run_benchmark():
-    """System check: hardware and timings of the converter (mostly CPU).
-
-    Returns (text report, timings dict). The converter does not use the
-    GPU; it is only reported.
-    """
-    import platform as _pf
-    import time as _time
-
-    _L = []
-    _data = {}
-
-    def _sec(title):
-        _L.append("")
-        _L.append("== " + title + " ==")
-
-    def _timed(label, fn):
-        _t0 = _time.perf_counter()
-        try:
-            _r = fn()
-        except Exception as _e:
-            _L.append("%s: FAILED (%s)" % (label, _e))
-            _data[label] = None
-            return None
-        _dt = _time.perf_counter() - _t0
-        _data[label] = round(_dt, 3)
-        _L.append("%s: %.2f s" % (label, _dt))
-        return _r
-
-    _L.append("Blend -> Code System Check")
-    _L.append("Date: " + _time.strftime("%Y-%m-%d %H:%M:%S"))
-    _sec("System")
-    _ram = _sys_ram_mb()
-    _gpu = _sys_gpu()
-    _L.append("OS:            " + _pf.platform())
-    _L.append("Python:        " + sys.version.split()[0])
-    _L.append("CPU:           " + _sys_cpu_name())
-    _L.append("CPU threads:   " + str(os.cpu_count() or "?"))
-    _L.append("RAM total:     " + (("%d MB" % _ram) if _ram else "unknown"))
-    _L.append("GPU:           " + (_gpu if _gpu else "not detected (not used by the converter)"))
-    try:
-        import zstandard as _zs
-        _L.append("zstandard:     installed (%s)" % getattr(_zs, "__version__", "?"))
-    except Exception:
-        _L.append("zstandard:     not installed (built-in pure-Python decoder active)")
-    _L.append("Max upload:    %d MB (env BLEND2CODE_MAX_INPUT_MB)" % (_SINGLE_MAX_UPLOAD // (1024 * 1024)))
-    _L.append("3D preview:    up to %d faces (env BLEND2CODE_PREVIEW_MAX_FACES)"
-              % _env_int("BLEND2CODE_PREVIEW_MAX_FACES", ScenePreview.MAX_FACES))
-
-    _sec("Converter benchmark (demo file)")
-    _demo = None
-    try:
-        _here = os.path.dirname(os.path.abspath(__file__))
-    except Exception:
-        _here = "."
-    for _cand in (os.path.join(_here, "demo.blend"),):
-        try:
-            with open(_cand, "rb") as _fh:
-                _demo = _fh.read()
-            break
-        except Exception:
-            continue
-    if _demo:
-        _a = _timed("Analyze demo (incl. preview)", lambda: analyze_blend(_demo, filename="demo.blend"))
-        if _a:
-            _L.append("  demo: %s objects, %s vertices (file declares %s)"
-                      % (_a.get("objects"), (_a.get("scene_preview") or {}).get("vertices"), _a.get("vertices")))
-        _c1 = _timed("Export demo - Everything", lambda: export_blend_to_code(
-            _demo, filename="demo.blend", options={"comments": False, "max_output_mb": 0}))
-        if _c1:
-            _L.append("  output: %d chars" % len(_c1[0]))
-        _c2 = _timed("Export demo - Compact", lambda: export_blend_to_code(
-            _demo, filename="demo.blend", options={"compact": True, "max_output_mb": 0}))
-        if _c2:
-            _L.append("  output: %d chars" % len(_c2[0]))
-    else:
-        _L.append("  demo timings skipped (no demo.blend found next to main.py)")
-
-    _sec("Synthetic stress (201x201 grid, 40,401 verts / 40,000 faces)")
-    _gv = [(x * 0.1, y * 0.1, 0.0) for y in range(201) for x in range(201)]
-    _gp = []
-    for _y in range(200):
-        for _x in range(200):
-            _a0 = _y * 201 + _x
-            _gp.append([_a0, _a0 + 1, _a0 + 202, _a0 + 201])
-    _gm = [0] * len(_gp)
-    _exp = BlendExporter.__new__(BlendExporter)
-    _timed("Preview downsample -> 2,000 verts",
-           lambda: _exp._preview_downsample(_gv, _gp, _gm, 2000))
-    _timed("Decimate -> 4,000 verts",
-           lambda: _decimate_geometry(_gv, _gp, _gm, None, [], 4000))
-    try:
-        import zstandard as _z2
-        _blob = (b"blend-benchmark" * 600000)
-        _comp = _z2.compress(_blob)
-
-        def _zz():
-            return _z2.decompress(_comp)
-
-        _timed("zstandard decompress (9 MB, module)", _zz)
-    except Exception:
-        _L.append("zstandard decompress: skipped (module not installed)")
-
-    try:
-        import resource as _res
-        _rss = _res.getrusage(_res.RUSAGE_SELF).ru_maxrss
-        _L.append("")
-        _L.append("Peak RSS so far: %s" % (("%d MB" % (_rss // 1024)) if _rss else "unknown"))
-    except Exception:
-        pass
-
-    _sec("Interpretation")
-    _L.append("- Conversion is CPU-bound (pure Python parsing/geometry).")
-    _L.append("- The GPU is NOT used by the converter; Blender itself uses")
-    _L.append("  your GPU when you render the rebuilt scene.")
-    _L.append("- More CPU threads/RAM help mainly on very large files")
-    _L.append("  (the pure-Python zstd fallback is the slowest part there).")
-    _L.append("")
-    _L.append("Report generated by Blend -> Code (main.py).")
-    return "\n".join(_L) + "\n", _data
-
-
 # Web server (part of the all-in-one file)
 # ======================================================================
 import webbrowser as _webbrowser
@@ -27773,6 +27462,7 @@ _SINGLE_MAX_UPLOAD = max(1024 * 1024, _env_int("BLEND2CODE_MAX_INPUT_MB", 1024) 
 _SINGLE_LOCK = threading.Lock()
 _JOBS = {}
 _JOBS_LOCK = threading.Lock()
+_MAX_WAITING = 8
 _LOCAL_NAMES = ("127.0.0.1", "localhost", "::1")
 
 
@@ -27847,6 +27537,25 @@ def _add_edits(data):
     return key
 
 
+# The page consists of one script and its own files. The browser refuses
+# everything else, also code that came in with a name from a .blend.
+_PAGE = INDEX_HTML.replace("@VERSION@", __version__)
+_SAFE_HEADERS = {
+    "Content-Security-Policy": "; ".join([
+        "default-src 'none'", "script-src 'sha256-" + base64.b64encode(
+            hashlib.sha256(_PAGE.partition("<script>")[2].partition(
+                "</script>")[0].encode("utf-8")).digest()).decode() + "'",
+        "style-src 'unsafe-inline'", "img-src 'self' data: blob:",
+        "connect-src 'self'", "base-uri 'none'", "form-action 'none'",
+        "frame-ancestors 'none'"]),
+    "X-Frame-Options": "DENY",
+    "X-Content-Type-Options": "nosniff",
+    "Referrer-Policy": "no-referrer",
+    "Cross-Origin-Opener-Policy": "same-origin",
+    "Cross-Origin-Resource-Policy": "same-origin",
+}
+
+
 class _ThreadingHTTPServer(ThreadingHTTPServer):
     # On Windows this option lets two servers share a port, and requests
     # reach only one of them
@@ -27858,13 +27567,18 @@ class _SingleHandler(_BaseHTTPRequestHandler):
     protocol_version = "HTTP/1.1"
     timeout = 60  # seconds without any data
 
+    def version_string(self):
+        return self.server_version  # without the version of Python
+
     def _allowed(self):
         """Refuse requests that other web sites make through the browser."""
         host = self.headers.get("Host") or ""
         name = (_urlparse.urlsplit("//" + host).hostname or "").lower()
         origin = self.headers.get("Origin")
-        if (getattr(self.server, "local_only", True)
-                and name not in _LOCAL_NAMES) or (
+        # A link to the page may be anywhere, its data are only for the page
+        site = "none" if self.command == "GET" and self.path == "/" \
+            else self.headers.get("Sec-Fetch-Site") or "none"
+        if name not in _LOCAL_NAMES or site not in ("same-origin", "none") or (
                 origin and _urlparse.urlsplit(origin).netloc != host):
             self._refuse(403, "Not allowed from this address.")
             return False
@@ -27953,7 +27667,8 @@ class _SingleHandler(_BaseHTTPRequestHandler):
         if _enc:
             self.send_header("Content-Encoding", _enc)
         self.send_header("Cache-Control", "no-store")
-        self.send_header("X-Content-Type-Options", "nosniff")
+        for name, value in _SAFE_HEADERS.items():
+            self.send_header(name, value)
         if self.close_connection:
             self.send_header("Connection", "close")
         self.end_headers()
@@ -27975,8 +27690,7 @@ class _SingleHandler(_BaseHTTPRequestHandler):
         parsed = _urlparse.urlparse(self.path)
         path = parsed.path.rstrip("/") or "/"
         if path in ("/", "/index.html"):
-            self._send(200, INDEX_HTML.replace("@VERSION@", __version__),
-                       "text/html; charset=utf-8")
+            self._send(200, _PAGE, "text/html; charset=utf-8")
             return
         if path.startswith("/tutorial/") and path.endswith(".webp") and \
                 path[10:-5] in TUTORIAL_PHOTOS:
@@ -27993,14 +27707,6 @@ class _SingleHandler(_BaseHTTPRequestHandler):
                 self._send_json(404, {"error": "Unknown job."})
             else:
                 self._send_json(200, _res)
-            return
-        if path == "/api/benchmark" and self.command == "GET":
-            try:
-                with _SINGLE_LOCK:
-                    _txt, _data = _run_benchmark()
-                self._send_json(200, {"text": _txt, "timings": _data})
-            except Exception as _e:
-                self._send_json(500, {"error": "Benchmark failed: %s" % _e})
             return
         if path == "/api/preview/image":
             _qs = _urlparse.parse_qs(parsed.query)
@@ -28029,9 +27735,6 @@ class _SingleHandler(_BaseHTTPRequestHandler):
                 self._send_json(200, {"i": _packed(_index),
                                       "d": _packed(_moved)})
             return
-        if path == "/api/health":
-            self._send_json(200, {"ok": True})
-            return
         if path == "/favicon.ico":
             self._send(204, b"")
             return
@@ -28044,28 +27747,14 @@ class _SingleHandler(_BaseHTTPRequestHandler):
             return
         parsed = _urlparse.urlparse(self.path)
         path = parsed.path.rstrip("/")
-        if path not in ("/api/check", "/api/analyze", "/api/convert",
-                        "/api/parse", "/api/texture", "/api/edits",
-                        "/api/preview/state"):
+        if path not in ("/api/analyze", "/api/convert", "/api/texture",
+                        "/api/edits", "/api/preview/state"):
             try:
                 unread = int(self.headers.get("Content-Length") or 0)
             except ValueError:
                 unread = 0
             self._refuse(404, "Unknown endpoint.",
                          unread)
-            return
-        if path == "/api/check":
-            data = self._body("No code received.")
-            if data is None:
-                return
-            try:
-                compile(data.decode("utf-8"), "<code>", "exec")
-                self._send_json(200, {"ok": True})
-            except SyntaxError as e:
-                self._send_json(200, {"ok": False, "error":
-                                      f"Syntax error in line {e.lineno}: {e.msg}"})
-            except Exception as e:
-                self._send_json(200, {"ok": False, "error": str(e)})
             return
         data = self._body("No file received. Please select a .blend file.")
         if data is None:
@@ -28099,12 +27788,16 @@ class _SingleHandler(_BaseHTTPRequestHandler):
             v = qs.get(name, [default])
             return v[0] if v else default
 
+        def number(name, default):
+            v = q(name, "")
+            return int(v) if v.isdecimal() and len(v) < 13 else default
+
         mode = q("mode", "everything")
         if mode not in _SINGLE_MODES:
             mode = "everything"
         options = {
             "max_verts": _SINGLE_MODES[mode],
-            "preview": path == "/api/convert",
+            "preview": True,
             "keep_preview": True,
             "textures": _textures(q("textures", "").split(",")),
             "edits": _EDITS.get(q("edits", "")),
@@ -28120,76 +27813,58 @@ class _SingleHandler(_BaseHTTPRequestHandler):
             "embed_images": q("images", "1") == "1",
             "auto_reduce": q("reduce", "1") == "1",
             "save_blend": q("saveblend", "0") == "1",
-            "target_verts": int(q("targetverts", "0")) if str(q("targetverts", "0")).isdigit() else 0,
-            "max_output_mb": int(q("maxoutputmb", "25")) if str(q("maxoutputmb", "25")).isdigit() else 25,
+            "target_verts": number("targetverts", 0),
+            "max_output_mb": number("maxoutputmb", 25),
             "weld": q("weld", "0") == "1",
-            "jobs": int(q("jobs", "0")) if str(q("jobs", "0")).isdigit() and int(q("jobs", "0")) > 0 else 0,
         }
-        if path == "/api/convert":
-            _jid = secrets.token_urlsafe(16)
-            with _JOBS_LOCK:
-                # Results stay in memory: keep the latest ones only
-                _finished = [k for k, v in _JOBS.items()
-                             if v.get("state") != "running"]
-                for _k in _finished[:-7]:
-                    del _JOBS[_k]
+        _jid = secrets.token_urlsafe(16)
+        with _JOBS_LOCK:
+            # Results stay in memory: keep the latest ones only
+            _finished = [k for k, v in _JOBS.items()
+                         if v.get("state") != "running"]
+            for _k in _finished[:-7]:
+                del _JOBS[_k]
+            # Files that wait stay in memory too
+            _full = len(_JOBS) - len(_finished[-7:]) >= _MAX_WAITING
+            if not _full:
                 _JOBS[_jid] = {"state": "running", "progress": 1,
                                "stage": "Waiting"}
-            _t = threading.Thread(target=_convert_worker,
-                                  args=(_jid, data, filename, options),
-                                  daemon=True)
-            _t.start()
-            self._send_json(200, {"job": _jid})
+        if _full:
+            self._send_json(503, {"error": "Too many files are waiting. "
+                                  "Try again when they are finished."})
             return
-        try:
-            with _SINGLE_LOCK:
-                code, stats = export_blend_to_code(data, filename=filename, options=options)
-            self._send_json(200, {"code": code, "stats": stats,
-                                   "warnings": stats.pop("warnings", [])})
-        except BlendExportError as e:
-            self._send_json(400, {"error": str(e)})
-        except Exception as e:
-            import traceback
-            traceback.print_exc()
-            self._send_json(500, {"error": f"Unexpected error while reading the file: {e}"})
+        _t = threading.Thread(target=_convert_worker,
+                              args=(_jid, data, filename, options),
+                              daemon=True)
+        _t.start()
+        self._send_json(200, {"job": _jid})
 
 
-def _install_zstandard():
-    """Install the optional package 'zstandard' into this Python."""
-    import subprocess
-    result = subprocess.run(
-        [sys.executable, "-m", "pip", "install", "--quiet", "zstandard"],
-        capture_output=True, text=True)
-    if result.returncode:
-        reason = (result.stderr.strip().splitlines() or ["unknown error"])[-1]
-        print(f"zstandard could not be installed: {reason}\n"
-              "Continuing with the built-in decoder.", file=sys.stderr)
-
-
-def _is_running(host, port):
-    """Does this version already run at this address?"""
+def _is_running(port):
+    """Does this version already run at this port?"""
     import http.client
-    connection = http.client.HTTPConnection(host, port, timeout=2)
+    connection = http.client.HTTPConnection("127.0.0.1", port, timeout=2)
     try:
         connection.request("HEAD", "/")
         server = connection.getresponse().getheader("Server") or ""
-        return server.split(" ")[0] == _SingleHandler.server_version
+        return server == _SingleHandler.server_version
     except (OSError, http.client.HTTPException):
         return False
     finally:
         connection.close()
 
 
-def _single_serve(host="127.0.0.1", port=8000, open_browser=True):
-    if open_browser and host in _LOCAL_NAMES and _is_running(host, port):
-        url = f"http://{host}:{port}/"
+def _single_serve(port=8000, open_browser=True):
+    """The page, only for this computer: other ones cannot reach it."""
+    if open_browser and _is_running(port):
+        url = f"http://127.0.0.1:{port}/"
         print(f"Blend -> Code is already running: {url}", flush=True)
         _webbrowser.open(url)
         return 0
     srv = None
     for cand in range(port, min(port + 21, 65536)):
         try:
-            srv = _ThreadingHTTPServer((host, cand), _SingleHandler)
+            srv = _ThreadingHTTPServer(("127.0.0.1", cand), _SingleHandler)
             break
         except OSError as e:
             error = e
@@ -28199,16 +27874,11 @@ def _single_serve(host="127.0.0.1", port=8000, open_browser=True):
             if e.errno not in busy:
                 break
     if srv is None:
-        print(f"ERROR: cannot listen on {host}:{port}: "
+        print(f"ERROR: cannot listen on port {port}: "
               f"{error.strerror or error}", file=sys.stderr)
         return 1
-    srv.local_only = host in _LOCAL_NAMES
-    shown = "127.0.0.1" if host == "0.0.0.0" else host
-    url = f"http://{shown}:{srv.server_port}/"
+    url = f"http://127.0.0.1:{srv.server_port}/"
     print(f"Blend -> Code {__version__} is running: {url}", flush=True)
-    if not srv.local_only:
-        print("Everyone who can reach this computer can use it (--host).")
-    print("Upload a .blend in the browser, copy the code, paste it into a chat.")
     print("(To stop: close this window or press Ctrl+C)", flush=True)
     if open_browser:
         timer = threading.Timer(1.0, _webbrowser.open, (url,))
@@ -28226,20 +27896,6 @@ def _single_serve(host="127.0.0.1", port=8000, open_browser=True):
 def _standalone_main(argv):
     parser = _arguments()
     args = parser.parse_args(argv[1:])
-    if args.install_zstandard:
-        _install_zstandard()
-    if args.benchmark is not None:
-        if args.benchmark.lower().endswith((".blend", ".blend1")):
-            parser.error("--benchmark takes the name of a report file and "
-                         "would overwrite this .blend file")
-        text, _data = _run_benchmark()
-        if args.benchmark:
-            with open(args.benchmark, "w", encoding="utf-8") as fh:
-                fh.write(text)
-            print(f"Benchmark report written to {args.benchmark}")
-        else:
-            print(text.rstrip())
-        return 0
     if args.target and not args.target.isdecimal():
         return _main(args)
     if args.info or args.out:
@@ -28247,7 +27903,7 @@ def _standalone_main(argv):
     port = int(args.target) if args.target else _env_int("PORT", 8000)
     if not 0 < port < 65536:
         parser.error(f"invalid port: {port}")
-    return _single_serve(args.host, port, not args.no_browser)
+    return _single_serve(port, not args.no_browser)
 
 
 if __name__ == "__main__":

@@ -1,5 +1,7 @@
 """Command line, web server and zstd decoder. Needs only pytest."""
 
+import base64
+import hashlib
 import http.client
 import json
 import os
@@ -10,6 +12,8 @@ import struct
 import subprocess
 import sys
 import threading
+import time
+import urllib.parse
 import zlib
 
 import pytest
@@ -70,13 +74,6 @@ def test_output_must_not_replace_the_input(tmp_path):
     assert path.read_bytes() == b"data"
 
 
-def test_benchmark_must_not_replace_a_blend_file(tmp_path):
-    path = tmp_path / "scene.blend"
-    path.write_bytes(b"data")
-    assert cli("--benchmark", path).returncode == 2
-    assert path.read_bytes() == b"data"
-
-
 def test_busy_port_and_port_argument():
     with socket.socket() as busy:
         busy.bind(("127.0.0.1", 0))
@@ -97,7 +94,6 @@ def test_busy_port_and_port_argument():
 
 def test_second_start_opens_the_running_page(monkeypatch, capsys):
     server = b2c._ThreadingHTTPServer(("127.0.0.1", 0), b2c._SingleHandler)
-    server.local_only = True
     threading.Thread(target=server.serve_forever, daemon=True).start()
     opened = []
     monkeypatch.setattr(b2c._webbrowser, "open", opened.append)
@@ -108,7 +104,7 @@ def test_second_start_opens_the_running_page(monkeypatch, capsys):
         server.server_close()
     assert opened == [f"http://127.0.0.1:{server.server_port}/"]
     assert "already running" in capsys.readouterr().out
-    assert not b2c._is_running("127.0.0.1", server.server_port)
+    assert not b2c._is_running(server.server_port)
 
 
 @pytest.mark.skipif(os.name != "nt", reason="only for Windows")
@@ -120,21 +116,14 @@ def test_start_bat(tmp_path):
             stdin=subprocess.DEVNULL)
     result = start("--version")
     assert result.returncode == 0 and b2c.__version__ in result.stdout
-    scene = tmp_path / "my scene.blend"
-    scene.write_bytes((ROOT / "tests/files/old_file.blend").read_bytes())
-    result = start(scene)
-    assert result.returncode == 0, result.stdout + result.stderr
-    code = (tmp_path / "my scene_code.py").read_text(encoding="utf-8")
-    compile(code, "code", "exec")
-    scene.write_bytes(b"damaged")
-    result = start(scene)
+    result = start("--unknown")
     assert result.returncode == 1 and "went wrong" in result.stdout
 
 
 def test_help_and_version():
     assert b2c.__version__ in cli("--version").stdout
     text = cli("--help").stdout
-    for option in ("--info", "--host", "--no-uvs", "--readable"):
+    for option in ("--info", "--no-uvs", "--readable"):
         assert option in text
 
 
@@ -266,7 +255,6 @@ def server(monkeypatch):
     monkeypatch.setattr(b2c, "_SINGLE_MAX_UPLOAD", 3 * 1024 * 1024)
     monkeypatch.setattr(b2c._SingleHandler, "log_message", lambda *a: None)
     srv = b2c._ThreadingHTTPServer(("127.0.0.1", 0), b2c._SingleHandler)
-    srv.local_only = True
     threading.Thread(target=srv.serve_forever, daemon=True).start()
     yield srv
     srv.shutdown()
@@ -289,7 +277,6 @@ def test_pages(server):
     assert request(server, "HEAD", "/")[0] == 200
     page = request(server, "GET", "/")[1].decode()
     assert 'id="tutorialBtn"' in page and "Pack Resources" in page
-    assert request(server, "GET", "/api/health")[0] == 200
     assert request(server, "GET", "/nothing")[0] == 404
     # every screenshot that the tutorial names is there, and none is unused
     photos = [name for step in re.findall(r"photos: \[(\[.*?\])\]", page)
@@ -302,8 +289,7 @@ def test_pages(server):
     assert request(server, "GET", "/tutorial/other.webp")[0] == 404
 
 
-@pytest.mark.parametrize("path", ["/api/check", "/api/analyze",
-                                  "/api/convert", "/api/parse"])
+@pytest.mark.parametrize("path", ["/api/analyze", "/api/convert"])
 def test_upload_limit(server, path):
     status, body = request(server, "POST", path, b"#" * (6 * 1024 * 1024))
     assert status == 413 and b"too large" in body
@@ -330,22 +316,96 @@ def test_other_sites_are_refused(server):
     for headers, status in (
             ({"Host": "evil.example"}, 403),
             ({"Origin": "https://evil.example"}, 403),
+            ({"Origin": "null"}, 403),
+            ({"Sec-Fetch-Site": "cross-site"}, 403),
+            ({"Sec-Fetch-Site": "same-site"}, 403),
+            ({"Sec-Fetch-Site": "same-origin"}, 200),
             ({"Origin": f"http://{own}"}, 200)):
-        assert request(server, "POST", "/api/check", b"a = 1",
+        assert request(server, "POST", "/api/edits", b"{}",
                        headers)[0] == status
+    # a link to the page works, its data are only for the page itself
+    link = {"Sec-Fetch-Site": "cross-site"}
+    assert request(server, "GET", "/", headers=link)[0] == 200
+    assert request(server, "GET", "/api/convert/status?id=x",
+                   headers=link)[0] == 403
+
+
+def test_page_allows_only_its_own_script(server):
+    with socket.create_connection(("127.0.0.1", server.server_port)) as con:
+        con.sendall(b"HEAD / HTTP/1.1\r\nHost: localhost\r\n"
+                    b"Connection: close\r\n\r\n")
+        head = b""
+        while part := con.recv(65536):
+            head += part
+    head = head.decode()
+    assert "default-src 'none'" in head and "unsafe-eval" not in head
+    assert "Python" not in head and "X-Frame-Options: DENY" in head
+    page = request(server, "GET", "/")[1]
+    assert page.count(b"<script") == 1 and not re.search(
+        rb"<[^>]+ on\w+=|https?://(?!www\.w3\.org)", page)
+    script = page.partition(b"<script>")[2].partition(b"</script>")[0]
+    assert base64.b64encode(hashlib.sha256(script).digest()).decode() in head
+
+
+def test_only_this_computer_can_reach_the_page(monkeypatch):
+    where = []
+
+    class Server:
+        server_port = 8123
+
+        def __init__(self, address, _handler):
+            where.append(address)
+
+        def serve_forever(self):
+            pass
+
+        server_close = serve_forever
+    monkeypatch.setattr(b2c, "_ThreadingHTTPServer", Server)
+    assert b2c._single_serve(8123, open_browser=False) == 0
+    assert where == [("127.0.0.1", 8123)]
+    assert cli("8123", "--host", "0.0.0.0").returncode == 2
+
+
+@pytest.mark.parametrize("text, found", [
+    ("__import__('os').system('x')", True), ("bpy.ops.wm.quit()", True),
+    ("var.__class__", True), ("open('x')", True), ("os.getcwd()", True),
+    ("var * 2 + sin(frame)", False), ("open + my__var", False),
+    ("bpy.context.scene.frame_current / 5", False)])
+def test_drivers_with_code_are_named(text, found):
+    assert bool(b2c.DRIVER_CODE.search(text)) is found
 
 
 def test_job_ids_cannot_be_guessed(server):
     ids = {json.loads(request(server, "POST", "/api/convert", b"x")[1])["job"]
-           for _ in range(12)}
-    assert len(ids) == 12 and all(len(i) >= 20 for i in ids)
+           for _ in range(6)}
+    assert len(ids) == 6 and all(len(i) >= 20 for i in ids)
     assert request(server, "GET", "/api/convert/status?id=job1")[0] == 404
 
 
-def test_syntax_check(server):
-    for code, ok in (("a = 1", True), ("a = (", False)):
-        _status, body = request(server, "POST", "/api/check", code.encode())
-        assert json.loads(body)["ok"] is ok
+def test_waiting_files_are_limited(server, monkeypatch):
+    monkeypatch.setattr(b2c, "_JOBS", {})
+    monkeypatch.setattr(b2c, "_MAX_WAITING", 2)
+    with b2c._SINGLE_LOCK:  # as if a large file is being converted
+        found = [request(server, "POST", "/api/convert", b"x")
+                 for _ in range(4)]
+    assert [status for status, _text in found] == [200, 200, 503, 503]
+    assert "waiting" in json.loads(found[3][1])["error"]
+
+
+@pytest.mark.parametrize("number", ["9" * 5000, "\u00b2", "-1", "x", ""])
+def test_numbers_of_a_request(server, number):
+    path = ROOT / "tests" / "files" / "rig.blend"
+    found = convert(server, path.read_bytes(), "?targetverts="
+                    + urllib.parse.quote(number) + "&maxoutputmb="
+                    + urllib.parse.quote(number))
+    assert found["state"] == "done"
+
+
+def test_picture_that_fills_the_memory(monkeypatch):
+    monkeypatch.setattr(b2c, "MAX_PIXELS", 100000)
+    data = png(b"\0" * 301 * 4000, 100)
+    assert unpack(b2c._packed_file(data)) == data
+    assert b2c._packed_file(data)[0] == "0"
 
 
 # ------------------------------------------------------ Sliders of the viewer
@@ -364,6 +424,17 @@ def test_driver_expressions_run_no_code(text):
     with pytest.raises((ValueError, KeyError, TypeError, AttributeError,
                         SyntaxError, ArithmeticError)):
         b2c._Formula.value(text, {"var": 3.0})
+
+
+def convert(server, data, query=""):
+    job = json.loads(request(server, "POST", "/api/convert" + query, data)[1])
+    for _ in range(600):
+        found = json.loads(request(
+            server, "GET", "/api/convert/status?id=" + job["job"])[1])
+        if found["state"] != "running":
+            return found
+        time.sleep(0.05)
+    raise TimeoutError
 
 
 def test_preview_of_the_server(server):
@@ -394,9 +465,8 @@ def test_preview_of_the_server(server):
     status, text = request(server, "POST", "/api/edits",
                            json.dumps(found["set"]).encode())
     edits = json.loads(text)["id"]
-    codes = [json.loads(request(
-        server, "POST", "/api/parse" + query, path.read_bytes())[1])["code"]
-        for query in ("", "?edits=" + edits, "?edits=unknown")]
+    codes = [convert(server, path.read_bytes(), query)["code"]
+             for query in ("", "?edits=" + edits, "?edits=unknown")]
     assert codes[0] == codes[2] != codes[1]
     assert request(server, "POST", "/api/edits", b"[1")[0] == 400
     unknown = json.dumps(["OBJECT", "?", "location", 0])

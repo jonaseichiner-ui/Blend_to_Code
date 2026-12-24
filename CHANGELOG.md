@@ -6,8 +6,8 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 ## [1.14.0] - 2026-12-24
 
 - Scripts are always compressed now, without loss: a character with textures
-  takes 2.3 MB instead of 7.0 MB. The option "Smaller file" is gone, `--small`
-  is still accepted. Very short scripts stay as they are if that is shorter.
+  takes 2.3 MB instead of 7.0 MB. The option "Smaller file" and `--small`
+  are gone. Very short scripts stay as they are if that is shorter.
 - Every compressed part is unpacked again right away, with the same code as in
   the script, and compared with the original: every number, every packed file,
   every pixel. The page shows the result. If a part were not the same, the
@@ -19,9 +19,27 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
   800,000 points of random numbers takes 25 instead of 100 seconds, and its
   script is a quarter shorter.
 - Several pictures are compressed at the same time.
-- `start.bat` starts the page on Windows with a double-click. A `.blend` that is
-  dropped on it is converted right away.
-- A second start opens the page that is already running.
+- Fixed: a mesh with the same name as an armature, curve or lattice lost its
+  shape keys in the script. The check of the page did report it.
+- Fixed: after opening a second file without reloading the page, the viewer
+  could show it with the materials of the first one.
+- `start.bat` starts the page on Windows with a double-click. A second start
+  opens the page that is already running.
+
+Safety:
+
+- Only this computer can reach the page; `--host` is gone. The browser runs
+  only the script of the page, and requests from other sites are refused in one
+  more way.
+- To read a file, no other program or system library is started any more.
+- A picture that would unpack to an extreme size is stored as it is, and
+  compressed files may unpack to 4 instead of 8 GB. At most 8 files wait for
+  the conversion.
+- A driver that contains program code is named in a warning.
+
+Removed, because nobody needs it: the system check (`--benchmark`),
+`--install-zstandard`, "Check for syntax errors", files packed with xz, and the
+server functions behind them.
 
 ## [1.13.1] - 2026-12-24
 

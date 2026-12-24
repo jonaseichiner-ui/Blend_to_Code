@@ -259,7 +259,6 @@ def test_command_line(japanese):
 
 def test_convert_with_the_server(japanese):
     server = b2c._ThreadingHTTPServer(("127.0.0.1", 0), b2c._SingleHandler)
-    server.local_only = True
     threading.Thread(target=server.serve_forever, daemon=True).start()
 
     def request(method, path, body=None):

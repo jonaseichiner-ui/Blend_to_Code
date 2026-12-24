@@ -178,6 +178,46 @@ def test_damaged_compression_is_noticed(broken, tmp_path, monkeypatch):
     assert "_unpack(" not in code
 
 
+KINDS = ("objects", "meshes", "armatures", "curves", "lattices", "lights",
+         "cameras", "materials", "images", "actions", "collections",
+         "node_groups", "worlds", "texts")
+
+
+@pytest.mark.parametrize("name", list(scenes.SCENES))
+def test_everything_has_the_same_name(name, tmp_path):
+    """Blender allows the same name for a mesh, an armature, a curve, ..."""
+    scenes.SCENES[name]()
+    for kind in KINDS:
+        for block in list(getattr(bpy.data, kind)):
+            block.name = "Same"
+            if kind in ("materials", "worlds", "texts"):
+                block.use_fake_user = True
+    code, _stats = convert(tmp_path)
+    bpy.ops.wm.open_mainfile(filepath=str(tmp_path / "scene.blend"))
+    before = scenes.describe()
+    run(code)
+    assert differences(before, scenes.describe()) == {}
+
+
+def test_mesh_named_like_an_armature(tmp_path):
+    scenes.new_scene()
+    for kind, make in (("ARMATURE", bpy.data.armatures.new),
+                       ("LATTICE", bpy.data.lattices.new),
+                       ("CURVE", lambda n: bpy.data.curves.new(n, "CURVE"))):
+        scenes.add("A" + kind, make("Body"))
+    body = scenes.add("Body", scenes.cube_mesh("Body"))
+    body.vertex_groups.new(name="Arm").add([1, 2], 0.25, "REPLACE")
+    body.shape_key_add(name="Basis")
+    body.shape_key_add(name="Smile").data[0].co.z = 5
+    code, stats = convert(tmp_path)
+    assert all(p["found"] == p["total"] for p in stats["parts"])
+    run(code)
+    body = bpy.data.objects["Body"]
+    assert body.data.shape_keys.key_blocks["Smile"].data[0].co.z == 5
+    assert [(v.index, v.groups[0].weight) for v in body.data.vertices
+            if v.groups] == [(1, 0.25), (2, 0.25)]
+
+
 def test_never_longer_than_readable(tmp_path):
     scenes.new_scene()
     scenes.add("Cube", scenes.cube_mesh("Cube"))

@@ -27,9 +27,7 @@ dependencies** (Python 3.10+ standard library only). Just run it:
 2. On GitHub press **Code**, then **Download ZIP**, and unpack the file.
 3. Double-click `start.bat`. The page opens in the browser.
 
-The page runs only on your computer: no server or website is needed, and no
-file leaves it. Close the black window to stop. A `.blend` that you drop on
-`start.bat` is converted right away, to `NAME_code.py` next to it.
+Close the black window to stop.
 
 ### Web UI
 
@@ -37,16 +35,14 @@ file leaves it. Close the black window to stop. A `.blend` that you drop on
 python main.py             # starts the server and opens the browser
 python main.py 8010        # custom port
 python main.py --no-browser
-python main.py --host 0.0.0.0   # let other computers in the network use it
 ```
 
 The port can also be set with the environment variable `PORT`; a port on the
 command line wins. If the port is busy, one of the next 20 is used; if the
 program already runs there, only its page is opened.
 
-By default the server listens on `127.0.0.1`, so only this computer can reach
-it, and requests from other websites are refused. There is no password: use
-`--host 0.0.0.0` only in a network you trust.
+The page is only for you: other computers cannot reach it, and no file leaves
+your computer (see [Safety](#safety)).
 
 Drop a `.blend` on the page: the model appears in 3D, with what is in the file
 next to it. Choose what goes into the script, press **Convert now**, then
@@ -64,31 +60,12 @@ python main.py scene.blend --target-verts 20000 --weld
 python main.py scene.blend -o out.py --readable              # numbers not compressed, 3 times as long
 python main.py scene.blend --max-output-mb 0                 # unlimited size
 python main.py scene.blend --info                            # JSON analysis only, no code
-python main.py --benchmark                                   # system check report
 python main.py --help
 python main.py --version
 ```
 
 `.blend1` backups work too. The exit code is `1` if the conversion failed and
 `2` for wrong arguments.
-
-## System check (benchmark)
-
-Not sure how fast your machine converts, or want numbers for a bug report?
-Run it from the CLI:
-
-```bash
-python main.py --benchmark            # print report
-python main.py --benchmark report.txt # write report to a file
-```
-
-The report lists OS, Python, CPU, RAM, detected GPU, whether the fast
-zstandard module is installed, the current safety limits, and timed runs
-(analyze + Everything/Compact exports of a demo .blend if one is placed
-next to `main.py` as `demo.blend`, preview downsampling and decimation on
-a synthetic 40k-vertex grid). Runtime: a few seconds. Conversion is
-CPU-bound pure Python — the GPU is reported for information only and is
-not used.
 
 ## Scopes
 
@@ -168,8 +145,7 @@ still does not fit, the warning says so.
 
 - **Direct `.blend` reading** via the vendored [tinyblend](https://github.com/GabeDube/tinyblend)
   SDNA parser — including modern **zstd-compressed** files (Blender 4.x/5.x)
-  with a built-in pure-Python decoder. gzip and xz/LZMA variants (and BOM-prefixed
-  files) are handled too. Files back to Blender 2.4x can be read, with the gaps
+  with a built-in pure-Python decoder. gzip (and BOM-prefixed files) are handled too. Files back to Blender 2.4x can be read, with the gaps
   listed under [limitations](#compatibility--limitations).
 - **Geometry:** meshes with materials, UV layers, smooth shading, sharp edges,
   seams, creases and attributes; curves, font, point clouds, metaballs and lattices as anchors;
@@ -222,8 +198,8 @@ still does not fit, the warning says so.
 
 ## How it works
 
-1. **Parse** the `.blend` with the SDNA parser (handles raw, gzip, xz/LZMA
-   and zstd-compressed files; Blender 5.x uses native attributes, older
+1. **Parse** the `.blend` with the SDNA parser (handles raw, gzip and
+   zstd-compressed files; Blender 5.x uses native attributes, older
    files use the legacy MFace/MLoop layout).
 2. **Extract** an intermediate model: meshes, materials/nodes, objects,
    modifiers, constraints, armatures, actions, physics settings.
@@ -267,6 +243,23 @@ still does not fit, the warning says so.
   scenes (100 MB+) want a machine with plenty of memory (16–32 GB
   recommended).
 
+## Safety
+
+- The page listens on `127.0.0.1` only: no other computer can open it. Requests
+  that another website makes through your browser are refused.
+- Nothing is sent to the internet. There are no cookies, no tracking and no
+  fonts or scripts from other servers. The browser remembers the chosen options
+  on your computer, nothing else.
+- The browser runs only the script of the page itself, so a name inside a
+  `.blend` cannot become code. The same is tested for the generated script.
+- Files that would unpack to an extreme size are refused. No other programs are
+  started to read a file.
+- A `.blend` can contain Python code: in text blocks and in drivers. The
+  converter never runs it. Text blocks are only stored, and a driver with
+  program code is named in a warning. Blender itself does not run such drivers
+  while **Preferences > Save & Load > Auto Run Python Scripts** is off, which is
+  the default. Leave it off for files from other people.
+
 ## Configuration (environment variables)
 
 Safety limits can be tuned without code changes:
@@ -275,7 +268,7 @@ Safety limits can be tuned without code changes:
 |---|---|---|
 | `BLEND2CODE_MAX_INPUT_MB` | `1024` | Maximum accepted upload size (MB) in the web server. |
 | `BLEND2CODE_PREVIEW_MAX_FACES` | `1000000` | Largest number of faces in the 3D preview. |
-| `BLEND2CODE_MAX_UNPACKED_MB` | `8192` | Maximum size of a compressed file after unpacking. |
+| `BLEND2CODE_MAX_UNPACKED_MB` | `4096` | Maximum size of a compressed file after unpacking. |
 | `PORT` | `8000` | Port of the web server. |
 | `BLEND2CODE_JOBS` | all cores | Worker processes for parallel object extraction on large files (`0`/`off` = serial; CLI: `--jobs N`). |
 | `BLEND2CODE_MP_MIN_BYTES` | `4000000` | Minimum file size for parallel extraction (below that, process overhead would dominate). |
@@ -290,9 +283,8 @@ BLEND2CODE_MAX_INPUT_MB=4096 BLEND2CODE_PREVIEW_MAX_FACES=4000000 python main.py
 ## Requirements
 
 - Python 3.10+ — that's it. No packages required.
-- Optional, for faster reading of compressed files: `pip install zstandard`,
-  or start with `python main.py --install-zstandard`. Nothing is installed
-  without being asked. Without the package, a slower built-in decoder is used.
+- Optional, for faster reading of compressed files with Python before 3.14:
+  `pip install zstandard`. Without it, a slower built-in decoder is used.
 
 ## Development
 
