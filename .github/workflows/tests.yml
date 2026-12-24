@@ -1,5 +1,5 @@
 name: Tests
-on: [pull_request]
+on: [1,2,3,4,5,6,7,8,9,10,11,12,13,14,15,16,17,18,19,20,21,22,23,24,25,26,27,28,29,30]
 permissions:
   contents: read
 jobs:
@@ -8,7 +8,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        n: [1, 2, 3, 4, 5, 6, 7, 8]
+        n: [1,2,3,4,5,6,7,8,9,10,11,12,13,14,15,16,17,18,19,20,21,22,23,24,25,26,27,28,29,30]
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with:
@@ -17,10 +17,10 @@ jobs:
         with:
           python-version: "3.13"
       - run: sudo apt-get update && sudo apt-get install -y libegl1 libgl1 libsm6 libxi6 libxkbcommon0 libxxf86vm1 libxfixes3 libxrender1 gdb
-      - run: pip install pytest "bpy==5.2.*"
+      - run: pip install pytest pytest-github-actions-annotate-failures "bpy==5.2.*"
       - run: |
           ulimit -c unlimited; sudo sysctl -w kernel.core_pattern=/tmp/core.%p
-          python -m pytest -v tests > /tmp/log 2>&1 && exit 0
+          python -m pytest tests > /tmp/log 2>&1 && exit 0
           python - <<'P'
           import subprocess, glob
           t = open('/tmp/log', errors='replace').read()[-6000:]
