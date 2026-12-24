@@ -7,6 +7,7 @@ import json
 import os
 import pathlib
 import re
+import shutil
 import socket
 import struct
 import subprocess
@@ -109,7 +110,8 @@ def test_second_start_opens_the_running_page(monkeypatch, capsys):
 
 @pytest.mark.parametrize("how", ["python", pytest.param(
     "double-click", marks=pytest.mark.skipif(
-        os.name != "nt", reason="only for Windows"))])
+        os.name != "nt" or not shutil.which("py"),
+        reason="only for Windows"))])
 def test_opening_the_file_starts_everything(how, tmp_path, monkeypatch):
     """main.py without arguments, from any folder: server and browser."""
     with socket.socket() as free:
@@ -128,33 +130,23 @@ def test_opening_the_file_starts_everything(how, tmp_path, monkeypatch):
         process = subprocess.Popen(
             [sys.executable, str(ROOT / "main.py")], stdin=subprocess.DEVNULL,
             stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
-    else:
-        os.startfile(ROOT / "main.py")  # what the Explorer does
+    else:  # the command that Windows has for Python files, in a new window
+        process = subprocess.Popen(
+            ["py", str(ROOT / "main.py")],
+            creationflags=subprocess.CREATE_NEW_CONSOLE)
     try:
         for _ in range(300):
             if opened.exists() and opened.read_text():
                 break
             time.sleep(0.1)
-        if not opened.exists():  # DIAG
-            out = [subprocess.run(c, shell=True, capture_output=True, text=True).stdout for c in (
-                "assoc .py", "ftype", "tasklist", "netstat -ano", "where py python",
-                r"reg query HKCU\Software\Microsoft\Windows\CurrentVersion\Explorer\FileExts\.py /s",
-                r"reg query HKCR\.py /s", r"reg query HKCR\Python.File /s")]
-            out[1] = "\n".join(x for x in out[1].split("\n") if "ython" in x or "py" in x)
-            out[2] = "\n".join(x for x in out[2].split("\n") if "py" in x.lower() or "code" in x.lower() or "openwith" in x.lower())
-            out[3] = "\n".join(x for x in out[3].split("\n") if str(port) in x)
-            pytest.fail("\n----\n".join(out))
         assert opened.read_text() == f"http://127.0.0.1:{port}/"
         assert b2c._is_running(port)
     finally:
-        if how == "python":
-            process.kill()
-            process.wait()
-        else:
-            for line in subprocess.run(["netstat", "-ano"], text=True,
-                                       capture_output=True).stdout.split("\n"):
-                if f"127.0.0.1:{port} " in line and "LISTENING" in line:
-                    os.kill(int(line.split()[-1]), 9)
+        if how == "double-click":  # `py` starts Python as its child
+            subprocess.run(["taskkill", "/F", "/T", "/PID", str(process.pid)],
+                           capture_output=True)
+        process.kill()
+        process.wait()
 
 
 @pytest.mark.parametrize("args, system, waits", [

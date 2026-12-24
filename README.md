@@ -27,8 +27,9 @@ dependencies** (Python 3.10+ standard library only). Just run it:
 2. On GitHub press **Code**, then **Download ZIP**, and unpack the file.
 3. Double-click `main.py`. The page opens in the browser.
 
-Close the black window to stop. If an editor opens instead: right-click
-`main.py`, **Open with**, **Python**.
+Close the black window to stop. If Windows asks how to open the file, choose
+**Python** and **Always**. If an editor opens instead: right-click `main.py`,
+**Open with**, **Python**.
 
 ### Web UI
 
