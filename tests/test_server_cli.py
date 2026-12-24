@@ -204,7 +204,8 @@ def test_pages(server):
     assert request(server, "GET", "/api/health")[0] == 200
     assert request(server, "GET", "/nothing")[0] == 404
     # every screenshot that the tutorial names is there, and none is unused
-    photos = re.findall(r"photo: '(\w+)'", page)
+    photos = [name for step in re.findall(r"photos: \[(\[.*?\])\]", page)
+              for name in re.findall(r"\['(\w+)'", step)]
     assert sorted(photos) == sorted(b2c.TUTORIAL_PHOTOS)
     for name in photos:
         status, data = request(server, "GET", f"/tutorial/{name}.webp")

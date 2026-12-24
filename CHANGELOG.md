@@ -5,7 +5,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ## [1.13.1] - 2026-12-24
 
-- The tutorial shows real screenshots of Blender 5.3 for packing the textures,
+- The tutorial shows close-ups of the real Blender 5.3 for packing the textures,
   saving and finding the tab "Scripting", with red circles and arrows. Opening
   the script is now a step of its own.
 
