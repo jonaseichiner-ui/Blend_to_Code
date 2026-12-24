@@ -10996,9 +10996,15 @@ def _modifiers(curve, items):
         if kind == 'GENERATOR' and extra:
             m.coefficients = extra
         elif kind == 'ENVELOPE':
-            for frame, low, high in extra:
-                p = m.control_points.add(frame)
-                p.min, p.max = low, high
+            points, values = m.control_points, []
+            for frame, low, high in sorted(extra):
+                points.add(frame)
+                if len(points) > len(values):  # not twice at one frame
+                    values.append((low, high))
+            # point.min = ... can crash Blender (it reads foreign memory)
+            points.foreach_set('min', [v[0] for v in values])
+            points.foreach_set('max', [v[1] for v in values])
+            m.default_min = m.default_min  # show the change
 ''',
     "_keys": '''
 def _keys(owner, action, path, index, keys, linear_extend=False, modifiers=(), mute=False, group=None):

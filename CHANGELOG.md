@@ -23,6 +23,9 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
   shape keys in the script. The check of the page did report it.
 - Fixed: after opening a second file without reloading the page, the viewer
   could show it with the materials of the first one.
+- Fixed: a script with an "Envelope" modifier on an animation curve could, on
+  rare occasions, crash Blender because of an error in Blender itself. The
+  script goes around it now.
 - A double-click on `main.py` starts everything and opens the page. If that
   fails on Windows, the window stays open and shows the reason. A second start
   opens the page that is already running.
