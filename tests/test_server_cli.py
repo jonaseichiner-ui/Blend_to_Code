@@ -95,6 +95,42 @@ def test_busy_port_and_port_argument():
     assert port < int(url.rstrip("/").rsplit(":", 1)[1]) <= port + 20
 
 
+def test_second_start_opens_the_running_page(monkeypatch, capsys):
+    server = b2c._ThreadingHTTPServer(("127.0.0.1", 0), b2c._SingleHandler)
+    server.local_only = True
+    threading.Thread(target=server.serve_forever, daemon=True).start()
+    opened = []
+    monkeypatch.setattr(b2c._webbrowser, "open", opened.append)
+    try:
+        assert b2c._single_serve(port=server.server_port) == 0
+    finally:
+        server.shutdown()
+        server.server_close()
+    assert opened == [f"http://127.0.0.1:{server.server_port}/"]
+    assert "already running" in capsys.readouterr().out
+    assert not b2c._is_running("127.0.0.1", server.server_port)
+
+
+@pytest.mark.skipif(os.name != "nt", reason="only for Windows")
+def test_start_bat(tmp_path):
+    def start(*args):
+        return subprocess.run(
+            ["cmd", "/c", str(ROOT / "start.bat"), *map(str, args)],
+            capture_output=True, text=True, timeout=120, cwd=tmp_path,
+            stdin=subprocess.DEVNULL)
+    result = start("--version")
+    assert result.returncode == 0 and b2c.__version__ in result.stdout
+    scene = tmp_path / "my scene.blend"
+    scene.write_bytes((ROOT / "tests/files/old_file.blend").read_bytes())
+    result = start(scene)
+    assert result.returncode == 0, result.stdout + result.stderr
+    code = (tmp_path / "my scene_code.py").read_text(encoding="utf-8")
+    compile(code, "code", "exec")
+    scene.write_bytes(b"damaged")
+    result = start(scene)
+    assert result.returncode == 1 and "went wrong" in result.stdout
+
+
 def test_help_and_version():
     assert b2c.__version__ in cli("--version").stdout
     text = cli("--help").stdout
@@ -132,12 +168,64 @@ def test_packed_text(monkeypatch, have_lzma):
             assert not set(text) & set("'\"\\\n")
 
 
-def test_packed_png():
+F32 = struct.Struct("<f")
+
+
+@pytest.mark.parametrize("have_lzma", [True, False])
+@pytest.mark.parametrize("rows", [
+    [()], [(), (1,), (2, 3, 4), ()], [(1.5,)], [tuple(range(500))],
+    [(0, 1, 2, 3)], [(i, i + 1, i + 8, i + 7) for i in range(900)],
+    [(i // 7, i, F32.unpack(F32.pack(i / 9))[0]) for i in range(900)],
+    [(F32.unpack(F32.pack(i % 5 / 9))[0], float(i % 3)) for i in range(900)],
+    [(-2 ** 31, 2 ** 31 - 1), (2 ** 30, -2 ** 30), (0, -1)],
+    [(float("inf"), -1e38), (1e-45, float("-inf")), (0.0, 3e38)],
+    [(-3.0, 2.0 ** 100), (16777216.0, -2.0 ** 31)],
+    [(True, 1.0), (False, 0.5)]])
+def test_packed_rows(monkeypatch, rows, have_lzma):
+    if not have_lzma:
+        monkeypatch.setattr(b2c, "lzma", None)
+    text = b2c._packed_rows(rows)
+    assert not set(text) & set("'\"\\\n")
+    back = b2c._script_helpers()[1](text)
+    assert b2c._same_numbers(rows, back)
+    if not any(1e38 < abs(v) < float("inf") or 0 < abs(v) < 1e-40
+               for row in rows for v in row):
+        assert back == rows
+    # whole numbers stay whole: they are used as indices
+    for column, found in zip(zip(*rows), zip(*back)):
+        if float not in map(type, column):
+            assert set(map(type, found)) == {int}
+
+
+def test_packed_rows_with_too_large_numbers():
+    with pytest.raises(OverflowError):
+        b2c._packed_rows([(2 ** 40, 1), (3, 4)])
+
+
+@pytest.mark.parametrize("wrong", [
+    [(1, 0.5)], [(1, 0.5), (2, 0.25, 0)], [(1, 0.5), (3, 0.25)],
+    [(1, 0.5), (2, 0.25000003)]])
+def test_different_numbers_are_noticed(wrong):
+    rows = [(1, 0.5), (2, 0.25)]
+    assert b2c._same_numbers(rows, list(rows))
+    assert not b2c._same_numbers(rows, wrong)
+
+
+@pytest.mark.parametrize("value, text", [
+    (0.5, "0.5"), (30.0, "30"), (0.0, "0"), (1e6, "1e+06"), (-2.25, "-2.25"),
+    (0.10000000149011612, "0.1"), (0.3333333432674408, "0.33333334"),
+    (16777216.0, "16777216"), (0.1, "0.1"), (float("nan"), "0.0")])
+def test_shortest_number(value, text):
+    assert b2c.fnum(value) == text
+
+
+@pytest.mark.parametrize("high", [80, 4000])
+def test_packed_png(high):
     rows = b"".join(b"\0" + bytes((x * y) % 251 for x in range(300))
-                    for y in range(80))
+                    for y in range(80)) * (high // 80)
     data = png(rows, 100)
     text = b2c._packed_file(data)
-    assert text[0] == "3" and len(text) < len(data)
+    assert text[0] in ("34" if high == 80 else "4") and len(text) < len(data)
     found = unpack(text)
 
     def read(data):

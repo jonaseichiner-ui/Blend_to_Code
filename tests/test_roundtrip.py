@@ -163,8 +163,8 @@ def test_damaged_compression_is_noticed(broken, tmp_path, monkeypatch):
     packed = b2c._packed_text
 
     def wrong(data, plain=False):
-        if broken == "numbers" and b" " in data[:40]:
-            data = data.replace(b"1", b"2", 1)
+        if broken == "numbers" and len(data) > 3000 and b"PNG" not in data[:20]:
+            data = data[:-1] + bytes([data[-1] ^ 1])
         elif broken == "picture" and b"PNG" in data[:20]:
             data = data[:-1] + bytes([data[-1] ^ 1])
         return packed(data, plain)

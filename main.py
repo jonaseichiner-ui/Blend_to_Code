@@ -1040,6 +1040,7 @@ import unicodedata
 import warnings
 import zlib
 from array import array
+from concurrent.futures import ThreadPoolExecutor
 
 try:
     import lzma
@@ -1225,11 +1226,14 @@ def fnum(x):
         # for bpy: from_pydata and float properties convert them.
         packed = struct.pack("<f", xf)
         if struct.unpack("<f", packed)[0] == xf:
-            cands = []
+            if xf != int(xf) and abs(xf) > 1e-30:
+                # 6 digits are never enough for two different numbers, so
+                # fewer digits need not be tried: %g leaves out zeros
+                cands = ["%.6g" % xf, "%.7g" % xf, "%.8g" % xf, "%.9g" % xf]
+            else:
+                cands = [format(xf, ".%dg" % prec) for prec in range(1, 10)]
             if xf == int(xf) and abs(xf) < 1e15:
                 cands.append(str(int(xf)))
-            for prec in range(1, 10):
-                cands.append(format(xf, ".%dg" % prec))
             for s in sorted(set(cands), key=len):
                 try:
                     if struct.pack("<f", float(s)) == packed:
@@ -2099,11 +2103,26 @@ def _packed_file(data):
     if first is None or pos != len(data):
         return plain
     head, tail = b"".join(parts[:first]), b"".join(parts[first:])
-    kind, *text = _packed_text(struct.pack("<II", len(head), len(tail))
-                               + head + tail + rows)
-    if kind != "2" or len(text) >= len(plain):
+    frame = struct.pack("<II", len(head), len(tail)) + head + tail
+    ways = [("3", frame + rows)]
+    if data[12:16] == b"IHDR" and len(data) > 29:
+        wide, _high, bits, colors, _c, _f, laced = struct.unpack(
+            ">IIBBBBB", data[16:29])
+        step = {0: 1, 2: 3, 4: 2, 6: 4}.get(colors, 0) * bits // 8
+        size = wide * step + 1
+        if step > 1 and not laced and len(rows) % size == 0:
+            # first all red values, then all green ones ...: shorter
+            body = bytearray(rows)
+            del body[::size]
+            split = ("4", frame + struct.pack("<II", size, step)
+                     + rows[::size] + b"".join(
+                         body[i::step] for i in range(step)))
+            ways = ways + [split] if len(rows) < 1000000 else [split]
+    found = [(kind, _packed_text(raw)) for kind, raw in ways]
+    kind, text = min(found, key=lambda f: len(f[1]))
+    if text[0] != "2" or len(text) >= len(plain):
         return plain
-    return "3" + "".join(text)
+    return kind + text[1:]
 
 
 def _same_file(a, b):
@@ -2128,17 +2147,79 @@ def _same_file(a, b):
         return False
 
 
-def _same_numbers(a, b, whole):
+def _column(values):
+    """Numbers of the same kind as bytes, see _rows in SCRIPT_HELPERS: the
+    first byte of all of them, then the second ... Similar bytes are next to
+    each other then, which makes the compressed text shorter."""
+    whole = float not in set(map(type, values))
+    if whole or all(map(float.is_integer, map(float, values))):
+        numbers = list(map(int, values))
+        if max(map(abs, numbers), default=0) < 1 << 30:
+            # whole numbers: the difference to the one before
+            steps = map(operator.sub, numbers, itertools.chain([0], numbers))
+            kind, data = "d" if whole else "n", array(
+                "I", [v << 1 ^ v >> 63 for v in steps])
+        else:
+            kind = "i" if whole else "f"
+            data = array(kind, numbers)
+    else:
+        kind, data = "f", array("f", values)
+    if sys.byteorder == "big":
+        data.byteswap()
+    data = data.tobytes()
+    return kind.encode() + b"".join(data[i::4] for i in range(4))
+
+
+def _packed_rows(rows):
+    """Rows of numbers as text. Blender stores floats with 32 bits, and so
+    does the script: nothing is rounded. Rows of the same length are stored
+    column by column; the shortest way is used."""
+    def head(how, width, stored):
+        return struct.pack("<BBII", how, width, len(rows), stored)
+
+    def by_length():
+        flat = list(itertools.chain.from_iterable(rows))
+        return head(2, 1, len(flat)) + _column(list(map(len, rows))) \
+            + _column(flat)
+
+    def by_column(rows, how=0, first=b""):
+        return head(how, width, len(rows)) + first + b"".join(
+            map(_column, zip(*rows)))
+
+    def by_repeats():
+        places, first = {}, []
+        for row in rows:  # 0: a new row, else how many new ones to go back
+            place = places.get(row)
+            first.append(0 if place is None else len(places) - place)
+            if place is None:
+                places[row] = len(places)
+        return by_column(list(places), 1, _column(first))
+    width = len(rows[0]) if len(set(map(len, rows))) == 1 else 0
+    if not 1 < width <= 16:
+        return _packed_text(by_length())
+    different = len(set(rows))
+    ways = []
+    if different < 0.9 * len(rows):
+        ways.append(by_repeats)
+    if width * len(rows) < 200000 or not ways:
+        ways.append(lambda: by_column(rows))
+    if width * len(rows) < 200000 and not any(
+            isinstance(v, float) for v in rows[0]):
+        ways.append(by_length)
+    return min((_packed_text(way()) for way in ways), key=len)
+
+
+def _same_numbers(rows, back):
     """Rows of numbers: the same rows with the same values. Blender stores
     floats with 32 bits, so that is what has to be equal."""
-    if list(map(len, a)) != list(map(len, b)):
+    if len(rows) != len(back):
         return False
-    a, b = itertools.chain.from_iterable(a), itertools.chain.from_iterable(b)
-    if whole:
-        return all(map(operator.eq, a, b))
-    a, b = array("f", a), array("f", b)
-    # "not a number" is written as 0, with and without compression
-    return a == b or all(x == y or x != x and y == 0 for x, y in zip(a, b))
+    for a, b in zip(rows, back):
+        if a != b and (len(a) != len(b) or any(
+                x != y and (isinstance(x, int) or array("f", [x])[0] != y)
+                for x, y in zip(a, b))):
+            return False
+    return True
 
 
 def _script_helpers():
@@ -10096,13 +10177,23 @@ def _unpack(text):
     """Bytes from compressed text."""
     import base64
     data = base64.b85decode(text[1:])
-    if text[0] in '23':
+    if text[0] in '234':
         import lzma
         data = lzma.decompress(data)
-    if text[0] == '3':  # PNG: sizes, start, end, pixels
+    if text[0] in '34':  # PNG: sizes, start, end, pixels
         import struct, zlib
         head, tail = struct.unpack('<II', data[:8])
-        body = b'IDAT' + zlib.compress(data[8 + head + tail:], 1)
+        rows = data[8 + head + tail:]
+        if text[0] == '4':  # first the start of all rows, then color by color
+            size, step = struct.unpack('<II', rows[:8])
+            high = (len(rows) - 8) // size
+            part = high * (size - 1) // step
+            colors = bytearray(part * step)
+            for i in range(step):
+                colors[i::step] = rows[8 + high + i * part:8 + high + (i + 1) * part]
+            rows = b''.join(rows[8 + y:9 + y] + colors[y * (size - 1):(y + 1) * (size - 1)]
+                            for y in range(high))
+        body = b'IDAT' + zlib.compress(rows, 1)
         return (data[8:8 + head] + struct.pack('>I', len(body) - 4) + body
                 + struct.pack('>I', zlib.crc32(body)) + data[8 + head:8 + head + tail])
     if text[0] == '1':
@@ -10111,9 +10202,35 @@ def _unpack(text):
     return data
 ''',
     "_rows": '''
-def _rows(text, kind=float):
+def _rows(text):
     """Rows of numbers from compressed text."""
-    return [tuple(map(kind, row.split())) for row in _unpack(text).decode().split('\\n')]
+    import array, itertools, struct, sys
+    data = _unpack(text)
+    how, width, count, stored = struct.unpack('<BBII', data[:10])
+    pos = 10
+    def column(size):
+        nonlocal pos
+        kind, raw = chr(data[pos]), bytearray(4 * size)
+        for i in range(4):  # first all the first bytes, then the second ...
+            raw[i::4] = data[pos + 1 + i * size:pos + 1 + (i + 1) * size]
+        pos += 1 + 4 * size
+        values = array.array(kind if kind in 'if' else 'I', bytes(raw))
+        if sys.byteorder == 'big':
+            values.byteswap()
+        if kind in 'if':
+            return values
+        # whole numbers: the difference to the one before
+        values = itertools.accumulate(v >> 1 ^ -(v & 1) for v in values)
+        return values if kind == 'd' else map(float, values)
+    first = column(count) if how else ()
+    rows = zip(*[column(stored) for i in range(width)])
+    if how == 1:  # every different row once
+        new = []
+        return [new[-back] if back else new.append(next(rows)) or new[-1] for back in first]
+    if how == 2:  # rows with different lengths
+        flat = (row[0] for row in rows)
+        return [tuple(itertools.islice(flat, size)) for size in first]
+    return list(rows)
 ''',
     "_literal": '''
 def _literal(text):
@@ -15606,6 +15723,8 @@ class BlendExporter:
         self._small = bool(self.options.get("small"))
         self.proof = {"blocks": 0, "numbers": 0, "files": 0}
         self._unpack, self._read_rows = _script_helpers()
+        if self._small and self.options.get("embed_images", True):
+            self._pack_files()
         _drop_comments = bool(self.options.get("compact")) or not self.options.get("comments", True)
 
         class _CodeLines(list):
@@ -15949,15 +16068,32 @@ class BlendExporter:
         self._ready.add("Tex")
         ap("")
 
+    def _pack_files(self):
+        """Compress pictures, fonts and sounds, several at the same time and
+        while the rest of the script is written. The result is kept for the
+        next attempt."""
+        infos = [info for found in (self.images, self.fonts, self.sounds)
+                 for info in found.values() if "small" not in info
+                 and 0 < len(info.get("packed") or b"") <= 64 * 1024 * 1024]
+        if not infos:
+            return
+        pool = ThreadPoolExecutor(min(4, os.cpu_count() or 1))
+        for info in sorted(infos, key=lambda i: -len(i["packed"])):
+            info["small"] = pool.submit(self._pack_file, info["packed"])
+        pool.shutdown(wait=False)
+
+    def _pack_file(self, data):
+        text = _packed_file(data)
+        if not _same_file(self._unpack(text), data):
+            text = _packed_text(data, True)  # as it is
+            self._must_be_same(self._unpack(text) == data)
+        return text
+
     def _emit_file(self, ap, head, info, data, tail):
         """Content of a file as text."""
         if self._small:
-            if "small" not in info:  # kept for the next attempt
-                text = _packed_file(data)
-                if not _same_file(self._unpack(text), data):
-                    text = _packed_text(data, True)  # as it is
-                    self._must_be_same(self._unpack(text) == data)
-                info["small"] = text
+            if not isinstance(info["small"], str):
+                info["small"] = info["small"].result()
             self.proof["blocks"] += 1
             self.proof["files"] += 1
             self._emit_text(ap, head + "_unpack(", info["small"], ")" + tail)
@@ -15979,20 +16115,18 @@ class BlendExporter:
 
     def _emit_rows(self, ap, head, rows, tail):
         """`head` + rows of numbers as compressed text + `tail`."""
-        rows, kind = list(rows), ""
-        if not any(isinstance(v, float) for row in rows for v in row):
-            kind = ", int"
-        text = "\n".join(" ".join(
-            repr(v) if v in (math.inf, -math.inf) else fnum(v)
-            for v in row) if not kind else " ".join(
-                str(int(v)) for v in row) for row in rows)
-        packed = _packed_text(text.encode())
+        # "not a number" becomes 0, with and without compression
+        rows = [row if all(map(operator.eq, row, row)) else tuple(
+            0.0 if v != v else v for v in row) for row in map(tuple, rows)]
+        try:
+            packed = _packed_rows(rows)
+        except OverflowError:  # a whole number with more than 32 bits
+            raise _NotTheSame from None
         # read it back like the script will do, and compare every number
-        self._must_be_same(_same_numbers(
-            rows, self._read_rows(packed, *([int] if kind else ())), kind))
+        self._must_be_same(_same_numbers(rows, self._read_rows(packed)))
         self.proof["blocks"] += 1
         self.proof["numbers"] += sum(map(len, rows))
-        self._emit_text(ap, head + "_rows(", packed, kind + ")" + tail)
+        self._emit_text(ap, head + "_rows(", packed, ")" + tail)
 
     def _emit_numbers(self, ap, head, values, tail):
         """`head` + a list of numbers + `tail`."""
@@ -17175,8 +17309,9 @@ class BlendExporter:
                        f"        name={_ca['name']!r}, type={_bt!r}, domain={_dom!r})")
                     ap("    _ca_flat = []")
                     _flat = [c for rgba in _ca["data"] for c in rgba]
-                    if self._small:
-                        self._emit_numbers(ap, "    _ca_flat = ", _flat, "")
+                    if self._small and _flat:
+                        self._emit_rows(ap, "    _ca_flat = [c for _c in ",
+                                        _ca["data"], " for c in _c]")
                     for _s0 in range(0, 0 if self._small else len(_flat), 32):
                         ap(f"    _ca_flat += {_flat[_s0:_s0 + 32]!r}")
                     ap("    _ca.data.foreach_set('color', _ca_flat)")
@@ -23890,7 +24025,7 @@ def _export_blend_to_code(data, filename, options, progress):
             _wtxt += f"; dropped to fit: {', '.join(_dropped)}"
         _wtxt += f" (final size {_nbytes} bytes)."
         if _limit_bytes and _nbytes > _limit_bytes:
-            _wtxt += " NOTE: the output is still above the limit. Try the scope 'Compact'."
+            _wtxt += " NOTE: the output is still above the limit. Try the scope 'As small as possible' (--compact)."
         st["warnings"] = [_wtxt] + st["warnings"]
     _emit(100, "Done")
     return code, st
@@ -27719,7 +27854,7 @@ class _ThreadingHTTPServer(ThreadingHTTPServer):
 
 
 class _SingleHandler(_BaseHTTPRequestHandler):
-    server_version = "BlendToCode"
+    server_version = "BlendToCode/" + __version__
     protocol_version = "HTTP/1.1"
     timeout = 60  # seconds without any data
 
@@ -28031,7 +28166,26 @@ def _install_zstandard():
               "Continuing with the built-in decoder.", file=sys.stderr)
 
 
+def _is_running(host, port):
+    """Does this version already run at this address?"""
+    import http.client
+    connection = http.client.HTTPConnection(host, port, timeout=2)
+    try:
+        connection.request("HEAD", "/")
+        server = connection.getresponse().getheader("Server") or ""
+        return server.split(" ")[0] == _SingleHandler.server_version
+    except (OSError, http.client.HTTPException):
+        return False
+    finally:
+        connection.close()
+
+
 def _single_serve(host="127.0.0.1", port=8000, open_browser=True):
+    if open_browser and host in _LOCAL_NAMES and _is_running(host, port):
+        url = f"http://{host}:{port}/"
+        print(f"Blend -> Code is already running: {url}", flush=True)
+        _webbrowser.open(url)
+        return 0
     srv = None
     for cand in range(port, min(port + 21, 65536)):
         try:
@@ -28055,7 +28209,7 @@ def _single_serve(host="127.0.0.1", port=8000, open_browser=True):
     if not srv.local_only:
         print("Everyone who can reach this computer can use it (--host).")
     print("Upload a .blend in the browser, copy the code, paste it into a chat.")
-    print("(Press Ctrl+C to stop)", flush=True)
+    print("(To stop: close this window or press Ctrl+C)", flush=True)
     if open_browser:
         timer = threading.Timer(1.0, _webbrowser.open, (url,))
         timer.daemon = True

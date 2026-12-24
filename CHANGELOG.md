@@ -6,7 +6,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 ## [1.14.0] - 2026-12-24
 
 - Scripts are always compressed now, without loss: a character with textures
-  takes 2.5 MB instead of 7.0 MB. The option "Smaller file" is gone, `--small`
+  takes 2.3 MB instead of 7.0 MB. The option "Smaller file" is gone, `--small`
   is still accepted. Very short scripts stay as they are if that is shorter.
 - Every compressed part is unpacked again right away, with the same code as in
   the script, and compared with the original: every number, every packed file,
@@ -14,6 +14,14 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
   script would be stored without compression, with a warning.
 - New option "Readable numbers" (`--readable`) for scripts whose numbers should
   be read by a person or an AI chat.
+- Compressed numbers are stored with their 32 bits instead of as text, column by
+  column, and repeated rows only once; pictures color by color. A mesh with
+  800,000 points of random numbers takes 25 instead of 100 seconds, and its
+  script is a quarter shorter.
+- Several pictures are compressed at the same time.
+- `start.bat` starts the page on Windows with a double-click. A `.blend` that is
+  dropped on it is converted right away.
+- A second start opens the page that is already running.
 
 ## [1.13.1] - 2026-12-24
 

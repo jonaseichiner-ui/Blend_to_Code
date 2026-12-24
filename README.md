@@ -2,6 +2,7 @@
 
 [![Python](https://img.shields.io/badge/python-3.10%2B-blue)](https://www.python.org/)
 [![Blender](https://img.shields.io/badge/Blender-2.80%2B-orange)](https://www.blender.org/)
+[![Tests](https://github.com/jonaseichiner-ui/Blend_to_Code/actions/workflows/tests.yml/badge.svg)](https://github.com/jonaseichiner-ui/Blend_to_Code/actions/workflows/tests.yml)
 [![License: MIT](https://img.shields.io/badge/License-MIT-green)](LICENSE)
 [![Dependencies](https://img.shields.io/badge/dependencies-none-brightgreen)](#requirements)
 
@@ -20,6 +21,16 @@ dependencies** (Python 3.10+ standard library only). Just run it:
 
 ## Quick start
 
+### Windows, with a double-click
+
+1. Install [Python](https://www.python.org/downloads/) 3.10 or newer, once.
+2. On GitHub press **Code**, then **Download ZIP**, and unpack the file.
+3. Double-click `start.bat`. The page opens in the browser.
+
+The page runs only on your computer: no server or website is needed, and no
+file leaves it. Close the black window to stop. A `.blend` that you drop on
+`start.bat` is converted right away, to `NAME_code.py` next to it.
+
 ### Web UI
 
 ```bash
@@ -30,7 +41,8 @@ python main.py --host 0.0.0.0   # let other computers in the network use it
 ```
 
 The port can also be set with the environment variable `PORT`; a port on the
-command line wins. If the port is busy, one of the next 20 is used.
+command line wins. If the port is busy, one of the next 20 is used; if the
+program already runs there, only its page is opened.
 
 By default the server listens on `127.0.0.1`, so only this computer can reach
 it, and requests from other websites are refused. There is no password: use
@@ -111,10 +123,12 @@ Presets in the UI: **Default**, **Shapes only**, **Minimal (short)**.
 
 Points, faces, UVs, weights, shape keys, animation curves and pictures are
 always stored as compressed text. Nothing is left out or rounded: a character
-model with 3 textures takes 2.5 instead of 7.0 MB, and both scripts build the
+model with 3 textures takes 2.3 instead of 7.0 MB, and both scripts build the
 same model. The page and `stats["proof"]` say how many numbers and files were
 checked:
 
+- Numbers are stored with the same 32 bits as in the `.blend`, sorted so that
+  similar bytes are next to each other. Rows that repeat are stored once.
 - Right after packing, every part is unpacked again with the code that the
   script itself uses, and compared: all numbers (floats with 32 bits, as in
   Blender), all bytes of files, all pixels of PNG pictures. The compressed
@@ -142,12 +156,13 @@ the circles in `marks`.
 
 ### Output-size limiter
 
-The converter first writes everything at full quality, compressed without loss:
-a mesh with 800,000 points takes 8 MB. If the result exceeds the limit, the
-meshes are reduced in proportion, and then embedded images, animation, node
-trees and texts are left out, in this order. The file is read only once; reducing large meshes takes a few seconds
-per mesh. The first warning and the stats panel say what was reduced or left
-out. If the code still does not fit, the warning says so.
+The converter first writes everything at full quality, compressed without
+loss: a mesh with 800,000 points takes 8 MB or more. If the result exceeds the
+limit, the meshes are reduced in proportion, and then embedded images,
+animation, node trees and texts are left out, in this order. The file is read
+only once; reducing large meshes takes a few seconds per mesh. The first
+warning and the stats panel say what was reduced or left out. If the code
+still does not fit, the warning says so.
 
 ## Features
 
