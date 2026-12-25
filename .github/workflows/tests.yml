@@ -2,16 +2,42 @@ name: tests
 
 on:
   push:
-    branches: [main]
+    branches: [main, "arena/**"]
   pull_request:
+  workflow_dispatch:
 
 permissions:
   contents: read
 
+# A new push to the same branch makes the old run useless.
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
 jobs:
+  lint:
+    # nothing but pyflakes: no style that is only a matter of taste
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0  # v7
+        with:
+          python-version: "3.12"
+      - run: pip install pyflakes
+      - name: No unused names, no undefined names
+        run: python -m pyflakes main.py tests/*.py tools/*.py
+      - name: Every file compiles
+        run: python -m compileall -q main.py tests tools
+      - name: The program starts
+        run: python main.py --version
+
   python:
-    # without Blender: command line, server, decoder
+    # without Blender: command line, server, decoder, the script compiling
     runs-on: ${{ matrix.os }}
+    timeout-minutes: 20
     strategy:
       fail-fast: false
       matrix:
@@ -24,12 +50,23 @@ jobs:
       - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0  # v7
         with:
           python-version: ${{ matrix.python }}
-      - run: pip install pytest pytest-github-actions-annotate-failures
-      - run: python -m pytest tests
+      - run: pip install pytest pytest-cov pytest-github-actions-annotate-failures
+      # The built-in decoder is compared with the reference one when it is
+      # there. Not a dependency: without a wheel for this Python it is skipped.
+      - name: The reference zstd decoder
+        continue-on-error: true
+        run: pip install zstandard
+      - name: Tests
+        if: matrix.os != 'ubuntu-latest' || matrix.python != '3.12'
+        run: python -m pytest tests
+      - name: Tests with coverage
+        if: matrix.os == 'ubuntu-latest' && matrix.python == '3.12'
+        run: python -m pytest tests --cov=main --cov-report=term-missing:skip-covered
 
   blender:
     # convert, run the generated code in Blender, compare
     runs-on: ubuntu-latest
+    timeout-minutes: 30
     strategy:
       fail-fast: false
       matrix:

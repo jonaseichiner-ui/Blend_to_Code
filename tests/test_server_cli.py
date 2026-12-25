@@ -4,6 +4,7 @@ import base64
 import hashlib
 import http.client
 import json
+import math
 import os
 import pathlib
 import re
@@ -92,6 +93,39 @@ def test_busy_port_and_port_argument():
             process.stdout.close()
     assert url.startswith("http://127.0.0.1:")
     assert port < int(url.rstrip("/").rsplit(":", 1)[1]) <= port + 20
+
+
+def test_the_port_as_an_argument():
+    """--port does what the bare port number does, and only one of them."""
+    with socket.socket() as busy:
+        busy.bind(("127.0.0.1", 0))
+        busy.listen()
+        port = busy.getsockname()[1]
+        process = subprocess.Popen(
+            [sys.executable, str(ROOT / "main.py"), "--port", str(port),
+             "--no-browser"], stdout=subprocess.PIPE, text=True,
+            env={**os.environ, "PORT": "9"})
+        try:
+            url = process.stdout.readline().split()[-1]
+        finally:
+            process.kill()
+            process.wait()
+            process.stdout.close()
+    assert url.startswith("http://127.0.0.1:")
+    assert port < int(url.rstrip("/").rsplit(":", 1)[1]) <= port + 20
+    both = cli("8000", "--port", "8001")
+    assert both.returncode == 2 and "not both" in both.stderr
+
+
+def test_everything_can_be_left_out():
+    """The page has switches for these: the command line has them too."""
+    blend = ROOT / "tests" / "files" / "rig.blend"
+    full = cli(blend)
+    assert full.returncode == 0
+    small = cli(blend, "--no-animation", "--no-nodes", "--no-texts")
+    assert small.returncode == 0
+    assert 0 < len(small.stdout) <= len(full.stdout)
+    compile(small.stdout, "rig.py", "exec")
 
 
 def test_second_start_opens_the_running_page(monkeypatch, capsys):
@@ -597,3 +631,311 @@ def test_added_texture(server):
     key = json.loads(text)["id"]
     assert status == 200
     assert b2c._textures([key, "unknown"]) == {"skin 1.png": b"content"}
+
+
+# ------------------------------------------------------- the preview's camera
+def camera_preview(drivers=(), **cam_fields):
+    """A preview of a scene with one camera, without Blender."""
+    info = {"name": "Camera", "bpy_type": "CAMERA", "data_name": "Cam",
+            "data_class": "Camera", "loc": (5.0, -8.0, 4.0),
+            "rot": (1.1, 0.0, 0.6), "quat": (1.0, 0.0, 0.0, 0.0), "rotmode": 1,
+            "scale": (1.0, 1.0, 1.0), "dloc": (0.0, 0.0, 0.0),
+            "drot": (0.0, 0.0, 0.0), "dsize": (1.0, 1.0, 1.0), "props": {},
+            "idprops": {}, "drivers": {}, "parent_name": None,
+            "constraints": [], "fields": {}}
+    info["fields"] = cam_fields
+    info["drivers"] = list(drivers)
+    exp = types.SimpleNamespace(
+        meshes={}, objects_info=[info], actions={},
+        scenes_info=[{"name": "Scene", "camera": "Camera", "res_x": 1920,
+                      "res_y": 1080, "frame_start": 1, "frame_end": 250,
+                      "current": True, "view_layers": [{}], "idprops": {}}],
+        cameras={"Cam": {"name": "Cam", "fields": {}, "props": {
+            "lens": 50.0, "sensor_x": 36.0, "type": 0, "sensor_fit": 0,
+            "ortho_scale": 6.0}}},
+        warnings=[], curves={}, gp_data={}, armatures={}, materials={},
+        node_groups={}, images={}, texts={}, scenes={}, collections={},
+        worlds={}, fonts={}, sounds={}, particles={}, lights={},
+        lattices={}, metaballs={}, pointclouds={}, volumes={}, greases={},
+        speakers={}, probes={}, movieclips={}, masks={}, cachefiles={})
+    view = b2c.ScenePreview(exp)
+    view.marks = [({"n": "Camera", "k": "CAMERA"}, ())]
+    view._live = {0}
+    return view
+
+
+def world_of(view, changes):
+    return b2c._Motion(view, None, view._changes(changes)).world("Camera")
+
+
+def test_camera_turn_keeps_the_eye_and_turns_by_the_angle():
+    """The camera view of the page turns the camera itself: its place stays
+    and its direction is the old one, turned around the world's up."""
+    view = camera_preview()
+    before = world_of(view, {})
+    state = view.state(None, {}, cam={"name": "Camera",
+                                      "turn": [[0.0, 0.0, 1.0], 0.3]})
+    after = world_of(view, dict(state["set"]))
+    turn = b2c._axisangle_mat([0.0, 0.0, 1.0], 0.3)
+    want = b2c._m4_mul(turn, before)
+    for row in range(3):
+        assert abs(after[row][3] - before[row][3]) < 1e-9  # the eye stays
+        for column in range(3):
+            assert abs(after[row][column] - want[row][column]) < 1e-9
+
+
+def test_camera_move_keeps_the_direction():
+    view = camera_preview()
+    before = world_of(view, {})
+    state = view.state(None, {}, cam={"name": "Camera", "by": [1.0, 2.0, 3.0]})
+    after = world_of(view, dict(state["set"]))
+    for row in range(3):
+        assert abs(after[row][3] - before[row][3] - (1, 2, 3)[row]) < 1e-9
+        for column in range(3):
+            assert abs(after[row][column] - before[row][column]) < 1e-9
+
+
+@pytest.mark.parametrize("rotmode", [0, 1, 2])  # quaternion, XYZ, XZY
+def test_camera_turn_in_every_rotation_mode(rotmode):
+    view = camera_preview()
+    view.objects["Camera"]["rotmode"] = rotmode
+    view.objects["Camera"]["quat"] = (0.8525, 0.5227, 0.0, 0.0)
+    before = world_of(view, {})
+    state = view.state(None, {}, cam={"name": "Camera",
+                                      "turn": [[0.3, 0.9, -0.2], 0.37]})
+    after = world_of(view, dict(state["set"]))
+    want = b2c._m4_mul(b2c._axisangle_mat([0.3, 0.9, -0.2], 0.37), before)
+    for row in range(3):
+        assert abs(after[row][3] - before[row][3]) < 1e-9
+        for column in range(3):
+            assert abs(after[row][column] - want[row][column]) < 1e-8
+
+
+def test_a_locked_camera_keeps_what_is_locked():
+    view = camera_preview(lock_location=(1, 1, 0))
+    state = view.state(None, {}, cam={"name": "Camera",
+                                      "by": [1.0, 1.0, 1.0]})
+    paths = {json.loads(k)[2] for k in state["set"]}
+    assert paths == {"location"}
+    assert json.dumps(["OBJECT", "Camera", "location", 2]) in state["set"]
+    assert json.dumps(["OBJECT", "Camera", "location", 0]) not in state["set"]
+    # a driver wins over a wish as well
+    view = camera_preview(drivers=[
+        {"rna_path": "rotation_euler", "array_index": 0}])
+    state = view.state(None, {}, cam={"name": "Camera",
+                                      "turn": [[1.0, 0.0, 0.0], 0.4]})
+    assert json.dumps(["OBJECT", "Camera", "rotation_euler", 0]) not in state["set"]
+
+
+@pytest.mark.parametrize("wish, expected", [
+    (None, None), ("Camera", None), ([], None), ({}, None),
+    ({"name": 5, "by": [1, 0, 0]}, None),
+    ({"name": "Camera"}, None),
+    ({"name": "Camera", "by": [1, 2]}, None),
+    ({"name": "Camera", "by": ["x", 0, 0]}, None),
+    ({"name": "Camera", "by": [float("nan"), 0, 0]}, None),
+    ({"name": "Camera", "by": [float("inf"), 0, 0]}, None),
+    ({"name": "Camera", "turn": []}, None),
+    ({"name": "Camera", "turn": [[0, 0], 1]}, None),
+    ({"name": "Camera", "turn": [[0, 0, 0], 1]}, None),
+    ({"name": "Camera", "turn": [[0, 0, 1], float("nan")]}, None),
+    ({"name": "Camera", "turn": [[0, 0, 1], "x"]}, None),
+    ({"name": "Camera", "turn": "x"}, None),
+])
+def test_a_wish_that_is_not_one_is_dropped(wish, expected):
+    assert b2c._wish(wish) is expected
+
+
+def test_a_wish_is_kept_small():
+    wish = b2c._wish({"name": "C" * 500, "by": [1e308, -1e308, 0]})
+    assert len(wish["name"]) == 200
+    assert wish["by"] == [b2c._MAX_MOVE, -b2c._MAX_MOVE, 0.0]
+    assert b2c._wish({"name": "Camera", "turn": [[0, 0, 1], 1e308]})["turn"][1] \
+        == b2c._MAX_MOVE
+    # the drag of an object has no name
+    assert b2c._wish({"by": [1, 0, 0]}, False) == {"by": [1.0, 0.0, 0.0]}
+    assert b2c._wish({"name": "Camera", "by": [1, 0, 0]}, False) == {
+        "by": [1.0, 0.0, 0.0]}
+
+
+# --------------------------------------------------------- jobs of the server
+def test_analyze_runs_as_a_job_with_its_progress(server):
+    data = (ROOT / "tests" / "files" / "rig.blend").read_bytes()
+    status, body = request(server, "POST", "/api/analyze?job=1", data,
+                           {"X-Filename": "rig.blend"})
+    assert status == 200
+    job = json.loads(body)["job"]
+    progress, seen = -1, []
+    for _ in range(400):
+        status, body = request(server, "GET", f"/api/analyze/status?id={job}")
+        assert status == 200
+        found = json.loads(body)
+        seen.append(found.get("progress"))
+        assert found.get("progress") >= progress  # never back
+        progress = found["progress"]
+        assert found["state"] in ("running", "done", "error")
+        if found["state"] != "running":
+            break
+        time.sleep(0.02)
+    assert found["state"] == "done" and found["progress"] == 100
+    assert found["stage"]
+    assert found["result"]["scene_preview"]["id"]
+    assert request(server, "GET", "/api/analyze/status?id=nope")[0] == 404
+
+
+def test_a_job_that_is_not_there_is_not_there():
+    assert b2c._job_update("nope", progress=5) is None
+
+
+def test_the_page_javascript_parses(tmp_path):
+    """The page is one long string: a broken script is only seen in a
+    browser. node is not needed to run this program, so it may be missing."""
+    node = shutil.which("node")
+    if not node:
+        pytest.skip("node is not installed")
+    script = re.search(r"<script>(.*)</script>", b2c._PAGE, re.S).group(1)
+    path = tmp_path / "page.js"
+    path.write_text(script, encoding="utf-8")
+    result = subprocess.run([node, "--check", str(path)],
+                            capture_output=True, text=True, timeout=60)
+    assert result.returncode == 0, result.stderr
+
+
+# ------------------------------------------------- the script that comes out
+@pytest.mark.parametrize("name", ["rig.blend", "old_file.blend"])
+@pytest.mark.parametrize("mode", ["everything", "chat", "compact",
+                                  "reconstruct"])
+def test_the_script_is_python(name, mode):
+    """Whatever the options are, the script has to be valid Python: only a
+    Blender would run it, and that may not be here."""
+    data = (ROOT / "tests" / "files" / name).read_bytes()
+    code, stats = b2c.export_blend_to_code(
+        data, filename=name,
+        options={"preview": False, "max_verts": b2c._SINGLE_MODES[mode],
+                 "compact": mode == "compact", "reconstruct": mode == "reconstruct",
+                 "include_animation": True, "embed_geometry": True,
+                 "embed_images": True})
+    assert stats["code_chars"] == len(code) > 0
+    compile(code, name + ".py", "exec")  # syntax only: it is not run here
+
+
+def test_what_is_turned_off_is_not_in_the_script():
+    data = (ROOT / "tests" / "files" / "rig.blend").read_bytes()
+    full, _ = b2c.export_blend_to_code(data, filename="rig.blend",
+                                       options={"preview": False})
+    for option in ("include_animation", "include_nodes", "include_texts"):
+        code, _ = b2c.export_blend_to_code(
+            data, filename="rig.blend", options={"preview": False, option: False})
+        assert len(code) <= len(full)
+        compile(code, "rig.py", "exec")
+
+
+# -------------------------------------------------------------------- zstd
+def zstandard_or_skip():
+    try:
+        import zstandard
+    except ImportError:  # the program itself does not need it
+        pytest.skip("zstandard is not installed")
+    return zstandard
+
+
+@pytest.mark.parametrize("payload", [
+    b"", b"a", b"hello hello hello hello", bytes(range(256)) * 40,
+    b"\0" * 100000, os.urandom(70000), (b"blender" * 20000)[:150000],
+])
+def test_our_zstd_matches_the_real_one(payload):
+    """The decoder here is its own: compare it with the reference for frames
+    that are written in the same way."""
+    zs = zstandard_or_skip()
+    frame = zs.ZstdCompressor(level=3).compress(payload)
+    assert b2c._pzstd_decompress(frame) == payload
+
+
+def test_our_zstd_reads_what_the_real_one_writes():
+    zs = zstandard_or_skip()
+    for level in (1, 3, 19):
+        for size in (0, 1, 1000, 300000):
+            payload = os.urandom(size // 2) + b"7" * (size - size // 2)
+            frame = zs.ZstdCompressor(level=level).compress(payload)
+            assert b2c._pzstd_decompress(frame) == payload
+
+
+def test_the_answer_says_where_the_camera_is_now():
+    """The page looks through the place that comes back, so the picture
+    follows the camera even when its mark is not in the scene items."""
+    view = camera_preview()
+    before = [v for row in world_of(view, {})[:3] for v in row]
+    state = view.state(None, {}, cam={"name": "Camera",
+                                      "turn": [[0.0, 0.0, 1.0], 0.3]})
+    assert len(state["cam"]) == 12
+    assert state["cam"][3::4] == pytest.approx(before[3::4])  # the eye stays
+    # the name alone asks where it is, without moving it
+    quiet = view.state(None, dict(state["set"]), cam={"name": "Camera"})
+    assert quiet["cam"] == pytest.approx(state["cam"]) and "set" not in quiet
+    # ... and without a wish the answer stays as small as it was
+    assert "cam" not in view.state(None, {})
+    assert "cam" not in view.state(None, {}, cam={"name": "Nope",
+                                                 "by": [1.0, 0.0, 0.0]})
+
+
+def page_function(name):
+    """The source of one function of the page script, by counting braces."""
+    script = re.search(r"<script>(.*)</script>", b2c._PAGE, re.S).group(1)
+    at = script.index("function %s(" % name)
+    depth, i = 0, script.index("{", at)
+    while True:
+        depth += {"{": 1, "}": -1}.get(script[i], 0)
+        if depth == 0:
+            return script[at:i + 1]
+        i += 1
+
+
+def test_the_page_turns_the_camera_as_it_drags(tmp_path):
+    """The turn of a drag is worked out in the page and applied on the
+    server: together they have to do what a drag of the view itself does."""
+    node = shutil.which("node")
+    if not node:
+        pytest.skip("node is not installed")
+    script = tmp_path / "turn.js"
+    script.write_text(
+        "\n".join(page_function(n) for n in ("norm", "axisAngle", "camTurnBy"))
+        + """
+var data = { camera: { name: 'Camera', free: 63 } }, camPull = null;
+function camFree(){ return true; }
+function ask(){}
+var out = [];
+[[30,0],[-30,0],[0,25],[40,-35],[-120,60],[-400,-300]].forEach(function(d){
+  camPull = null;
+  camTurnBy(-d[0]*0.01, -d[1]*0.01, {}, 0.6, 0.4708);
+  out.push([d[0], d[1], camPull.turn]);
+});
+console.log(JSON.stringify(out));
+""", encoding="utf-8")
+    result = subprocess.run([node, str(script)], capture_output=True,
+                            text=True, timeout=60)
+    assert result.returncode == 0, result.stderr
+    drags = json.loads(result.stdout)
+    assert len(drags) == 6
+
+    view = camera_preview()
+    before = world_of(view, {})
+
+    def angles(world):
+        back = [row[2] for row in world]
+        return (math.atan2(back[0], -back[1]),
+                math.asin(max(-1.0, min(1.0, back[2]))))
+
+    az0, el0 = angles(before)
+    for dx, dy, turn in drags:
+        state = view.state(None, {}, cam={"name": "Camera", "turn": turn})
+        after = world_of(view, dict(state["set"]))
+        az, el = angles(after)
+        # the eye does not move, only the way it looks
+        assert after[0][3] == pytest.approx(before[0][3])
+        assert after[1][3] == pytest.approx(before[1][3])
+        assert after[2][3] == pytest.approx(before[2][3])
+        # the angles that a drag of the view itself would give it
+        off = (az - (az0 - dx * 0.01) + math.pi) % (2 * math.pi) - math.pi
+        assert off == pytest.approx(0.0, abs=1e-5)
+        assert el == pytest.approx(max(-1.5, min(1.5, el0 + dy * 0.01)),
+                                   abs=1e-5)

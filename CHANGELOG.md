@@ -3,6 +3,46 @@
 All notable changes to this project are documented here.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
+## [Unreleased]
+
+### Added
+
+- **Camera view that moves the camera.** The button *Camera view* now looks
+  through the camera of the scene and drags *that camera*: turning, moving it
+  sideways and driving it forward or back. The picture follows the real place
+  of the camera, so locks and drivers keep working (one line says which), and
+  what you moved is written into the script. A quaternion camera and an XYZ or
+  XZY camera are all turned exactly; the eye stays where it is during a turn.
+- **A bar while the file is read.** The upload shows how far it is, the reading
+  of the file goes on in the background and the page shows its stage and how
+  far it is, instead of a spinner without words. Conversions already had one.
+- **Analysis as a job** (`POST /api/analyze?job=1`) and its status
+  (`GET /api/analyze/status?id=`), so that a large file does not block the page.
+- Options of the page on the command line: `--no-animation`, `--no-nodes`,
+  `--no-texts`, and `--port` for the web interface.
+- `docs/ARCHITECTURE.md`: the sections of `main.py`, the data flow, the HTTP
+  API, the camera view, where to change what. `CONTRIBUTING.md`, `SECURITY.md`,
+  `pyproject.toml` (tool settings only: there is nothing to install).
+- A comment line under the picture while the camera view is on.
+
+### Fixed
+
+- A turn of a camera in the preview was applied twice for an object with a
+  parent (`(parent·local)⁻¹·D·(parent·local)`) instead of in the room of its
+  parent: the picture jumped away from the drag. All three rotation modes are
+  now checked with numbers, not by eye.
+- A wish from the page (`by`/`turn`) is cleaned before it is used: at most 200
+  characters of name, finite numbers, and no larger than a scene can be. Before,
+  a huge number could end as `inf` in the answer, which the page cannot parse.
+- The zstd decoder and the "the script is Python" cases now have tests; the
+  decoder is compared with the reference implementation when it is installed.
+
+### Changed
+
+- The page: sticky header, a version chip, a short list of what the tool does
+  without, smoother cards and a tidier tool row above the picture.
+- `pytest` runs the page script through `node --check` when node is installed.
+
 ## [1.14.1] - 2026-12-24
 
 Found with about 16,000 damaged files and with program code in every text that

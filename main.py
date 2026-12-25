@@ -2927,13 +2927,30 @@ def _magic_hint(data):
 
 
 _DECOMPRESS_CACHE = {}
+_DECOMPRESS_LOCK = threading.Lock()
+
+
+def _decompress_cache_bytes():
+    """Room for what is kept decompressed: the largest useful file, at least
+    one of it, and never more than a quarter of the unpacked limit."""
+    return max(32 * 1024 * 1024, min(_MAX_UNPACKED // 4, 512 * 1024 * 1024))
+
+
+def release_decompress_cache():
+    """Forget the decompressed files: the job that needed them is done.
+
+    They can be gigabytes each, and the server would keep them until the
+    next few files arrived."""
+    with _DECOMPRESS_LOCK:
+        _DECOMPRESS_CACHE.clear()
 
 
 def decompress_blend(data):
     """Decompress a .blend payload, with a small in-process cache.
 
     The web UI uploads the same file for analysis and again for
-    conversion; compressed files (zstd) only get decoded once."""
+    conversion; compressed files (zstd) only get decoded once. What is kept
+    is bounded in bytes, not only in number (see release_decompress_cache)."""
     _probe = data[3:] if data[:3] == b"\xef\xbb\xbf" else data
     if _probe[:7] == b"BLENDER":
         return _probe
@@ -2942,13 +2959,22 @@ def decompress_blend(data):
         _key = (_hl.blake2b(data, digest_size=16).digest(), len(data))
     except Exception:
         return _decompress_blend_uncached(data)
-    _hit = _DECOMPRESS_CACHE.get(_key)
+    with _DECOMPRESS_LOCK:
+        _hit = _DECOMPRESS_CACHE.get(_key)
     if _hit is not None:
         return _hit
     _out = _decompress_blend_uncached(data)
-    if len(_DECOMPRESS_CACHE) >= 4:
-        _DECOMPRESS_CACHE.clear()
-    _DECOMPRESS_CACHE[_key] = _out
+    _room = _decompress_cache_bytes()
+    with _DECOMPRESS_LOCK:
+        if len(_out) <= _room:
+            # oldest first, and only whole files that still fit
+            for _old in list(_DECOMPRESS_CACHE):
+                if sum(len(v) for v in _DECOMPRESS_CACHE.values()) + len(
+                        _out) > _room:
+                    del _DECOMPRESS_CACHE[_old]
+            _DECOMPRESS_CACHE[_key] = _out
+        else:
+            _DECOMPRESS_CACHE.clear()
     return _out
 
 
@@ -11928,7 +11954,8 @@ class BlendExporter:
         }
         if options:
             self.options.update(options)
-        self.raw = data
+        self.raw = data        # as uploaded: possibly zstd/gzip compressed
+        self.unpacked = len(data)  # size after decompressing, set by open()
         self.filename = filename
         self.warnings = []
         self.bf = None
@@ -11977,6 +12004,7 @@ class BlendExporter:
     # -- Open -----------------------------------------------------------------
     def open(self):
         data = decompress_blend(self.raw)
+        self.unpacked = len(data)
         try:
             self.bf = BlenderFile(data)
         except Exception as e:
@@ -15564,13 +15592,17 @@ class BlendExporter:
             _objs = self.list_struct("Object")
             _parallel_done = False
             _jobs = _mp_resolve_jobs(self.options)
-            if _jobs > 1 and len(_objs) >= 4 and len(self.raw) >= _mp_min_bytes():
+            # Each worker reads the whole file as it is *after* decompressing:
+            # a 100 MB zstd file can be a gigabyte there (Blender 4.x/5.x save
+            # compressed by default), so this is the size that counts.
+            _on_disk = max(len(self.raw), self.unpacked)
+            if _jobs > 1 and len(_objs) >= 4 and _on_disk >= _mp_min_bytes():
                 _jobs = min(_jobs, len(_objs))
                 # Very large files: limit the workers, because each one holds a
                 # copy of the file in memory.
-                if len(self.raw) > 512000000:
+                if _on_disk > 512000000:
                     _jobs = min(_jobs, 4)
-                elif len(self.raw) > 128000000:
+                elif _on_disk > 128000000:
                     _jobs = min(_jobs, 8)
                 if _jobs > 1 and self._mp_budget_ok():
                     try:
@@ -22976,14 +23008,23 @@ class ScenePreview:
         return index, moved
 
     def state(self, frame, changes, only=None, rigs=False, grip=None,
-              pull=None):
+              pull=None, cam=None):
         """Everything that differs with changed sliders, for the viewer.
         only "marks": without the objects; rigs: places of the bones too;
         grip: [object, bone or None] that is selected; pull: how far it is
-        moved, {"by": way in the world} or {"turn": [axis, angle]}."""
+        moved, {"by": way in the world} or {"turn": [axis, angle]};
+        cam: the same for the camera that the viewer looks through,
+        {"name": ..., "by"|"turn": ...} (the camera view moves it)."""
         found, answer = self._changes(changes), {}
+        wanted, camera = {}, None
         if pull and grip:
-            wanted = self._pulled(*grip, pull, frame, found)
+            wanted.update(self._pulled(*grip, pull, frame, found))
+        if cam and cam.get("name") in self.objects:
+            # a name alone asks where the camera is, without moving it
+            camera = str(cam["name"])
+            if "by" in cam or "turn" in cam:
+                wanted.update(self._pulled(camera, None, cam, frame, found))
+        if wanted:
             found.update(wanted)
             answer["set"] = {json.dumps(k): v for k, v in wanted.items()}
         motion = _Motion(self, frame, found) if found or \
@@ -22993,6 +23034,9 @@ class ScenePreview:
                               for rig in self.shown_rigs]
         if grip:
             answer["grip"] = self._grip(*grip, motion)
+        if camera is not None:  # where the camera is: the view follows it
+            answer["cam"] = [v for row in motion.world(camera)[:3]
+                             for v in row]
         if only == "marks":
             return answer
         moved = {k[1] for k in found if k[0] == "OBJECT"}
@@ -23038,15 +23082,16 @@ class ScenePreview:
         return self._upper[name]
 
     # -- Moving things -----------------------------------------------------
-    def _free(self, name, bone):
+    def _free(self, name, bone, with_turn=False):
         """Channels that can be changed by hand, as bits: three for the
-        location, three for the rotation of a bone."""
+        location, three for the rotation of a bone. "with_turn" also asks for
+        the rotation of an object (the camera view turns the camera itself)."""
         info = self.objects[name]
         entry = (info.get("pose") or {}).get(bone) or {} if bone else info
         fields, free = self.fields_of(entry), 0
         first = f'pose.bones["{_quoted(bone)}"].' if bone else ""
         for k, path in enumerate(("location", "rotation_euler")[
-                :2 if bone else 1]):
+                :2 if bone or with_turn else 1]):
             lock = fields.get("lock_" + path.split("_")[0]) or (0,) * 3
             for i in (0, 1, 2):
                 if not lock[i] and (
@@ -23109,7 +23154,8 @@ class ScenePreview:
     def _pulled(self, name, bone, pull, frame, changes):
         """New values of the channels of something that is moved by hand."""
         motion = _Motion(self, frame, changes)
-        info, free = self.objects[name], self._free(name, bone)
+        info = self.objects[name]
+        free = self._free(name, bone, with_turn=bool(bone) or "turn" in pull)
         entry = (info.get("pose") or {}).get(bone) or {} if bone else info
         first = f'pose.bones["{_quoted(bone)}"].' if bone else ""
         out = {}
@@ -23134,29 +23180,51 @@ class ScenePreview:
                 if high is not None:
                     value = min(value, high)
                 out[key] = value
-        elif "turn" in pull and bone and free >> 3:
+        elif "turn" in pull and free >> 3:
             axis, angle = pull["turn"]
-            W = _split(motion.world(name))[1]
-            D = _axisangle_mat([float(v) for v in axis[:3]], float(angle))
-            F = _split(motion._frame_of(name, bone)[1])[1]
-            back, mode = _m4_inv(_m4_mul(W, F)), int_val(entry.get("rotmode"))
-            R = _split(motion.basis(name, bone))[1]
+            D = _axisangle_mat([float(v) for v in _v3(axis, (0, 1, 0))],
+                               float(angle))
+            if bone:  # the place of the bone inside the armature
+                W = _split(motion.world(name))[1]
+                F = _split(motion._frame_of(name, bone)[1])[1]
+                R = _split(motion.basis(name, bone))[1]
+            else:  # an object turns inside its parent, as its channels do
+                W = (_split(motion.parent_of(info))[1]
+                     if info.get("parent_name") else _m4_identity())
+                F, R = _m4_identity(), _split(motion.local(info))[1]
+            back = _m4_inv(_m4_mul(W, F))
             want = _m4_mul(back, _m4_mul(D, _m4_mul(_m4_mul(W, F), R)))
             path = first + "rotation_euler"
-            if mode > 0:
+            mode = int_val(entry.get("rotmode"), 1)
+            if not bone and mode == 0:
+                # quaternions: the nearest of the two signs, or the object
+                # would jump to the other one
+                q = _m4_quat(want)
+                now_q = [float(v) for v in (entry.get("quat")
+                                            or (1.0, 0.0, 0.0, 0.0))][:4]
+                now_q += [0.0] * (4 - len(now_q))
+                if sum(a * b for a, b in zip(q, now_q)) < 0:
+                    q = tuple(-v for v in q)
+                if free >> 3 & 7:  # the rotation is not locked or driven
+                    for i in range(4):
+                        out["OBJECT", name, "rotation_quaternion", i] = q[i]
+            elif mode > 0:
                 now = motion.channel("OBJECT", name, path, _v3(
-                    entry.get("eul"), (0, 0, 0)))
+                    entry.get("eul" if bone else "rot"), (0, 0, 0)))
                 new = _m4_euler(want, mode, now)
-                usual = None
-            else:  # what is added to the quaternion
+                for i in (0, 1, 2):
+                    if free >> (3 + i) & 1:
+                        key, value = old("rotation_euler", i)
+                        out[key] = value + new[i] - now[i]
+            elif bone:
+                # a slider adds angles to a bone that has no angles itself
                 now = motion.extra_turn(name, path)
                 rest = _m4_mul(R, _m4_inv(_m4_rotation(1, now, None, None, 0)))
                 new = _m4_euler(_m4_mul(_m4_inv(rest), want), 1, now)
-                usual = 0.0
-            for i in (0, 1, 2):
-                if free >> (3 + i) & 1:
-                    key, value = old("rotation_euler", i, usual)
-                    out[key] = value + new[i] - now[i]
+                for i in (0, 1, 2):
+                    if free >> (3 + i) & 1:
+                        key, value = old("rotation_euler", i, 0.0)
+                        out[key] = value + new[i] - now[i]
         return {k: v for k, v in out.items() if math.isfinite(v)}
 
     def _widget(self, name):
@@ -23552,10 +23620,18 @@ class ScenePreview:
                         else p.get("sensor_x")) or 36)
         # the angle belongs to this multiple of the image width
         full = {1: 1.0, 2: h / w}.get(fit, max(w, h) / w)
-        return {"m": [v for r in self.world(info["name"])[:3] for v in r],
+        # bits: 1-2-4 location x-y-z, 8-16-32 rotation x-y-z. A camera that
+        # keeps its turn as an axis and an angle is not turned from the page:
+        # there is no channel for it that the script would understand.
+        free = self._free(info["name"], None, with_turn=True)
+        if int_val(info.get("rotmode"), 1) < 0:
+            free &= ~56
+        return {"name": info["name"],
+                "m": [v for r in self.world(info["name"])[:3] for v in r],
                 "aspect": w / h, "ortho": int_val(p.get("type")) == 1,
                 "scale": float(p.get("ortho_scale") or 6) / full,
-                "tan": sensor / (2 * float(p.get("lens") or 50)) / full}
+                "tan": sensor / (2 * float(p.get("lens") or 50)) / full,
+                "free": free}
 
 
 # colors of the bones in Blender's own theme
@@ -23777,16 +23853,23 @@ def _q_mul(a, b):
             w * r - x * s + y * p + z * q, w * s + x * r - y * q + z * p)
 
 
-def analyze_blend(data, filename="scene.blend", keep=False):
+def analyze_blend(data, filename="scene.blend", keep=False, progress=None):
     """Look into a .blend: version, number of objects, meshes, materials,
     vertices and polygons, images (with the size of packed files), animation
-    and the 3D preview. The UI uses it to preset the options."""
+    and the 3D preview. The UI uses it to preset the options and shows how
+    far it is (progress(percent, label))."""
     with _NoGC():
-        return _analyze_blend(data, filename, keep)
+        return _analyze_blend(data, filename, keep, progress)
 
 
-def _analyze_blend(data, filename, keep):
+def _analyze_blend(data, filename, keep, progress=None):
     exp = BlendExporter(data, filename=filename, options={})
+    if progress is not None:
+        def _prog(pct, label):
+            # the analysis stops after reading the file (about 50 % of a
+            # conversion): spread it over the whole bar of the page
+            progress(min(99, int(pct) * 2), label)
+        exp._progress_cb = _prog
     exp.extract_all()
     images = [{"name": i["name"], "packed": i.get("packed") is not None,
                "file": re.split(r"[/\\]", i.get("filepath") or "")[-1],
@@ -23993,6 +24076,12 @@ def _arguments():
                    help="cut meshes off at the budget instead of reducing all")
     g.add_argument("--no-uvs", action="store_true",
                    help="leave out UV maps")
+    g.add_argument("--no-animation", action="store_true",
+                   help="leave out animation")
+    g.add_argument("--no-nodes", action="store_true",
+                   help="leave out material node trees (colors only)")
+    g.add_argument("--no-texts", action="store_true",
+                   help="leave out text objects")
     g.add_argument("--no-images", action="store_true",
                    help="do not embed packed images")
     g.add_argument("--no-comments", action="store_true",
@@ -24005,6 +24094,8 @@ def _arguments():
     g.add_argument("--jobs", type=count, metavar="N",
                    help="worker processes (0 = none, default: all cores)")
     g = p.add_argument_group("web interface")
+    g.add_argument("-p", "--port", type=count, metavar="N",
+                   help="port of the web interface (default: $PORT or 8000)")
     g.add_argument("--no-browser", action="store_true",
                    help="do not open the browser")
     return p
@@ -24058,6 +24149,9 @@ def _convert_file(args, path, out_path, data):
     opts = {"max_verts": 6000, "compact": True} if args.compact else {}
     opts.update(reconstruct=args.reconstruct, small=not args.readable,
                 include_uvs=not args.no_uvs,
+                include_animation=not args.no_animation,
+                include_nodes=not args.no_nodes,
+                include_texts=not args.no_texts,
                 embed_images=not args.no_images,
                 comments=not args.no_comments,
                 auto_reduce=not args.no_auto_reduce,
@@ -24368,6 +24462,84 @@ INDEX_HTML = r'''<!DOCTYPE html>
   #tutorial .t-dots button[aria-current]::before { background:var(--accent); width:18px; }
   .t-foot button:disabled { opacity:.4; cursor:default; }
   @media (max-width:480px){ .t-dots { visibility:hidden; width:0; } }
+  /* ---------- Layout polish (kept small: the page is one string) ---------- */
+  .top { position:sticky; top:0; z-index:20; padding:14px 0; margin:0 -24px 0;
+    padding-left:24px; padding-right:24px;
+    background:linear-gradient(180deg, rgba(12,12,15,.94), rgba(12,12,15,.78) 70%, transparent);
+    backdrop-filter:blur(10px) saturate(120%); -webkit-backdrop-filter:blur(10px) saturate(120%);
+    border-bottom:1px solid transparent; transition:border-color .2s; }
+  body.scrolled .top { border-bottom-color:var(--line); }
+  .top .chip { margin-left:auto; order:2; }
+  #tutorialBtn { order:3; }
+  .chip { display:inline-flex; align-items:center; gap:6px; padding:3px 10px; border-radius:99px;
+    font-size:12px; font-weight:600; letter-spacing:.01em; color:var(--soft);
+    background:rgba(255,255,255,.04); border:1px solid var(--line); }
+  .chip b { color:var(--text); font-weight:650; }
+  .chip .dot { width:6px; height:6px; border-radius:99px; background:var(--good); box-shadow:0 0 0 3px rgba(111,220,143,.14); }
+  .hero { padding:34px 0 20px; }
+  .hero h2 { margin:0 0 10px; }
+  .hero p { font-size:16px; }
+  .perks { display:flex; flex-wrap:wrap; gap:8px; justify-content:center; margin:18px auto 0; padding:0; list-style:none; }
+  .perks li { display:flex; align-items:center; gap:7px; padding:6px 12px; border-radius:99px; font-size:13px;
+    color:var(--soft); background:rgba(21,21,26,.75); border:1px solid var(--line); }
+  .perks svg { width:14px; height:14px; color:var(--accent2); flex:none; }
+  #drop { min-height:210px; }
+  #drop .formats { font-size:12px; color:#75757f; letter-spacing:.02em; }
+  .steps { margin-top:18px; }
+  .steps li { transition:border-color .15s, transform .15s; }
+  .steps li:hover { border-color:var(--line2); }
+  /* the two columns: the picture keeps its place while the options scroll */
+  .work { grid-template-columns:minmax(0, 1fr) 372px; gap:18px; align-items:start; }
+  .side { gap:14px; }
+  .card { border-radius:18px; }
+  .card-title { display:flex; align-items:center; gap:8px; }
+  .eyebrow { font-size:11.5px; font-weight:700; letter-spacing:.09em; text-transform:uppercase;
+    color:#8b8b98; margin:0 0 10px; }
+  .preview-card .eyebrow { margin:2px 0 10px; }
+  .has-file #drop .formats { display:none; }
+  .has-file #reading { margin:0 0 16px; }
+  .reading .bar { width:min(360px, 86%); margin-top:2px; }
+  /* the bar, while a file is read and while it is converted */
+  .meter { height:8px; border-radius:99px; background:#26262e; overflow:hidden; margin-top:7px; }
+  .meter > div { height:100%; width:0; background:var(--accent); border-radius:99px;
+    transition:width .3s ease; }
+  /* the file is read: a skeleton keeps the place of the picture */
+  .reading { display:none; padding:26px; border:1px solid var(--line); border-radius:18px; background:var(--card); }
+  .reading.on { display:grid; place-items:center; gap:14px; min-height:260px; text-align:center; }
+  .reading .ring { width:38px; height:38px; border-radius:99px; border:3px solid var(--line2);
+    border-top-color:var(--accent); animation:spin .9s linear infinite; }
+  .reading .words { font-size:14.5px; color:var(--soft); }
+  .reading .words b { display:block; color:var(--text); font-size:15.5px; margin-bottom:3px; }
+  /* the tools of the viewer */
+  .preview-tools { display:flex; flex-wrap:wrap; gap:8px; align-items:center; }
+  .preview-tools #previewSel { flex:1 1 150px; min-width:0; }
+  .preview-tools button { padding:7px 12px; }
+  .preview-tools #cameraBtn.on { background:rgba(245,121,42,.16); border-color:rgba(245,121,42,.6); color:var(--accent2); }
+  .cap.keys span { white-space:nowrap; }
+  .v-flag { position:absolute; left:12px; top:12px; z-index:3; display:none; align-items:center; gap:6px;
+    padding:5px 11px; border-radius:99px; font-size:12px; font-weight:650; letter-spacing:.02em;
+    background:rgba(20,12,6,.82); border:1px solid rgba(245,121,42,.5); color:var(--accent2);
+    backdrop-filter:blur(4px); pointer-events:none; }
+  .v-flag.on { display:flex; }
+  #camNote { display:none; }
+  #camNote.on { display:block; }
+  #camNote b { color:var(--accent2); }
+  /* results */
+  #result { margin-top:26px; }
+  .done { border-radius:18px; }
+  .code-head h2 { margin:0; }
+  pre { border-radius:14px; max-height:460px; }
+  footer { border-top:1px solid var(--line); padding-top:18px; margin-top:34px; }
+  @media (max-width:1180px){ .work { grid-template-columns:minmax(0, 1fr) 340px; } }
+  @media (max-width:1040px){
+    .work { grid-template-columns:minmax(0, 1fr); }
+    .top .chip { display:none; }
+  }
+  @media (max-width:640px){
+    .wrap { padding:0 16px 64px; }
+    .top { margin:0 -16px; padding-left:16px; padding-right:16px; }
+    .perks { display:none; }
+  }
 </style>
 </head>
 <body>
@@ -24375,6 +24547,7 @@ INDEX_HTML = r'''<!DOCTYPE html>
   <header class="top">
     <svg class="logo" viewBox="0 0 32 32" aria-hidden="true"><rect width="32" height="32" rx="9" fill="#f5792a"/><path d="M12 10l-6 6 6 6M20 10l6 6-6 6" fill="none" stroke="#1a0d04" stroke-width="2.8" stroke-linecap="round" stroke-linejoin="round"/><circle cx="16" cy="16" r="2.4" fill="#1a0d04"/></svg>
     <h1>Blend <span class="accent">→</span> Code</h1>
+    <span class="chip" title="One Python file, no other program needed. Your files stay on this computer."><i class="dot"></i><b>@VERSION@</b> · runs on your computer</span>
     <button id="tutorialBtn" class="secondary" type="button" aria-haspopup="dialog">
       <svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" aria-hidden="true"><circle cx="8" cy="8" r="6.8"/><path d="M6 6.2a2 2 0 1 1 2.8 1.9c-.5.2-.8.6-.8 1.2M8 11.5v.1"/></svg>Tutorial</button>
   </header>
@@ -24397,15 +24570,29 @@ INDEX_HTML = r'''<!DOCTYPE html>
   <div class="hero">
     <h2>Turn your .blend into a <span class="accent">Python script</span></h2>
     <p>The script builds the whole model again in Blender: shapes, textures, bones and animation. You can also paste it into an AI chat.</p>
+    <ul class="perks">
+      <li><svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M2.5 8.5l3.5 3.5 7.5-8"/></svg>Blender is not needed</li>
+      <li><svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M8 1.8l5 2v4.1c0 3-2 5.4-5 6.3-3-.9-5-3.3-5-6.3V3.8z"/></svg>Nothing leaves this computer</li>
+      <li><svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M2 8.5l3.5 3.5L14 3.5"/><path d="M2 3.5h4M2 13h6" opacity=".5"/></svg>Every number is checked</li>
+    </ul>
   </div>
   <div id="drop" role="button" tabindex="0" aria-describedby="fname">
     <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M14 3H7a2 2 0 0 0-2 2v14a2 2 0 0 0 2 2h10a2 2 0 0 0 2-2V8zM14 3v5h5M12 18v-6M9.5 14.5L12 12l2.5 2.5"/></svg>
     <div class="big">Drop your .blend file here</div>
     <div class="small">or click to choose. Several files work too. Nothing is sent to the internet.</div>
     <div id="fname"></div>
+    <div class="formats">Blender 2.8 to 5.x · one or more .blend files · up to 2 GB</div>
     <div id="dropAgain">Choose another file</div>
   </div>
   <input type="file" id="file" hidden multiple aria-label="Choose .blend files">
+  <div id="reading" class="reading" role="status">
+    <div class="ring" aria-hidden="true"></div>
+    <div class="words"><b id="readStage" aria-live="polite">Reading the file …</b><span id="readDetail">Unpacking and looking at every object.</span></div>
+    <div class="bar">
+      <div class="meter" role="progressbar" aria-valuemin="0" aria-valuemax="100" aria-valuenow="0" aria-label="Reading progress"><div id="readBar"></div></div>
+      <div class="row" style="display:flex; justify-content:space-between; margin-top:6px; font-size:12.5px; color:var(--soft)"><span id="readWhat"></span><span id="readPct">0%</span></div>
+    </div>
+  </div>
   <div id="err" role="alert"></div>
   <ol class="steps">
     <li><b>Drop</b>Your file is read right away. Blender is not needed for that.</li>
@@ -24414,6 +24601,7 @@ INDEX_HTML = r'''<!DOCTYPE html>
   </ol>
   <div class="work" id="work" hidden>
     <section class="preview-card" id="previewCard" style="display:none" aria-label="Preview">
+      <div class="eyebrow">Preview</div>
       <div class="preview-tools">
         <select id="previewSel" aria-label="What the preview shows"></select>
         <button id="resetViewBtn" class="secondary" type="button">Reset view</button>
@@ -24447,6 +24635,9 @@ INDEX_HTML = r'''<!DOCTYPE html>
             <div id="poseList"></div></div>
           <button id="poseReset" type="button">Reset all</button>
         </div>
+        <div class="v-flag" id="camFlag" aria-hidden="true">
+          <svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" style="width:13px;height:13px"><path d="M1.5 4.5h8v7h-8zM9.5 8l5-2.6v5.2z"/></svg>Through the camera
+        </div>
         <div class="v-info" id="viewInfo"></div>
       </div>
       <div id="animControls" style="display:none">
@@ -24457,6 +24648,8 @@ INDEX_HTML = r'''<!DOCTYPE html>
       <div class="cap"><b id="previewInfo"></b></div>
       <div class="cap keys"><span><b>Drag</b> turn</span><span><b>Wheel</b> zoom</span><span><b>Shift+drag</b> shift the view</span><span><b>Click</b> select</span><span><b>Drag an arrow or a bone</b> move</span></div>
       <div class="cap keys fingers"><span><b>One finger</b> turn</span><span><b>Two fingers</b> zoom and shift</span><span><b>Tap</b> select</span><span><b>Drag an arrow or a bone</b> move</span></div>
+      <div class="cap keys" id="camKeys" hidden><span><b>Drag</b> turn the camera</span><span><b>Shift+drag</b> move the camera</span><span><b>Wheel</b> drive it forward or back</span><span><b>Click</b> select</span></div>
+      <div class="cap" id="camNote"></div>
       <div class="cap" id="editNote" style="display:none">What you moved is also in the script when you press “Convert now”.</div>
       <div id="missingBox" class="missing" style="display:none">
         <span id="missingText"></span>
@@ -24470,6 +24663,7 @@ INDEX_HTML = r'''<!DOCTYPE html>
     </section>
   <div class="side">
   <section class="card" id="step2" aria-label="Options">
+    <div class="eyebrow">Step 1 · Options</div>
     <h2 class="card-title">What goes into the script</h2>
     <div id="analysis"></div>
     <select id="mode" aria-label="Scope">
@@ -24509,6 +24703,7 @@ INDEX_HTML = r'''<!DOCTYPE html>
   </section>
 
   <section class="card go" aria-label="Convert">
+    <div class="eyebrow">Step 2 · Convert</div>
     <button id="convertBtn" type="button" disabled>Convert now</button>
     <p class="hint" id="convertHint" role="status"></p>
     <div id="convProgressWrap" style="display:none">
@@ -24520,6 +24715,7 @@ INDEX_HTML = r'''<!DOCTYPE html>
   </div>
 
   <section id="result" aria-label="Result" tabindex="-1">
+    <div class="eyebrow">Your script</div>
     <div class="done">
       <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="12" cy="12" r="10"/><path d="M7.5 12.5l3 3 6-7"/></svg>
       <div class="words"><h2 id="doneTitle">Your script is ready</h2><div id="stats"></div></div>
@@ -24601,6 +24797,59 @@ INDEX_HTML = r'''<!DOCTYPE html>
     var box = document.getElementById('analysis');
     box.innerHTML = '';
     if (text) box.appendChild(el('div', text, 'busy'));
+  }
+  // ---- The bar while the file is read ----
+  function setReading(on, pct, stage, detail){
+    var box = document.getElementById('reading');
+    if (!box) return;
+    box.classList.toggle('on', !!on);
+    if (!on) return;
+    var p = Math.max(0, Math.min(100, Math.round(pct || 0)));
+    if (stage) document.getElementById('readStage').textContent = stage;
+    if (detail !== undefined) document.getElementById('readDetail').textContent = detail;
+    document.getElementById('readBar').style.width = p + '%';
+    document.getElementById('readBar').parentNode.setAttribute('aria-valuenow', p);
+    document.getElementById('readPct').textContent = p + '%';
+  }
+  function readingWhat(text){ document.getElementById('readWhat').textContent = text || ''; }
+  // The file goes up with its progress, and the reading of it is watched
+  // in the background: both show how far they are.
+  function uploadFile(file, onPart){
+    return new Promise(function(resolve, reject){
+      var xhr = new XMLHttpRequest();
+      xhr.open('POST', '/api/analyze?job=1');
+      xhr.setRequestHeader('X-Filename', encodeURIComponent(file.name));
+      if (xhr.upload) xhr.upload.onprogress = function(e){
+        if (e.lengthComputable) onPart(e.loaded / e.total);
+      };
+      xhr.onload = function(){
+        var j = null;
+        try { j = JSON.parse(xhr.responseText); } catch (e) {}
+        if (j && j.job) resolve(j.job);
+        else reject(new Error((j && j.error) || 'The server answered with ' + xhr.status + '.'));
+      };
+      xhr.onerror = function(){ reject(new Error('The server did not answer. Is it still running?')); };
+      xhr.onabort = function(){ reject(new Error('The upload was stopped.')); };
+      xhr.send(file);
+    });
+  }
+  function waitForReading(id, mine, onPart){
+    return new Promise(function(resolve, reject){
+      var tries = 0;  // a server that went away must not be asked forever
+      function again(){
+        if (mine !== selection) { reject(new Error('')); return; }
+        if (++tries > 3000) { reject(new Error('The program stopped answering.')); return; }
+        fetch('/api/analyze/status?id=' + encodeURIComponent(id)).then(function(r){ return r.json(); })
+          .then(function(j){
+            if (j.state === 'done' && j.result){ resolve(j.result); return; }
+            if (j.state === 'error'){ reject(new Error(j.error || 'The file could not be read.')); return; }
+            onPart((j.progress || 0) / 100, j.stage || '');
+            setTimeout(again, 200);
+          })
+          .catch(function(){ setTimeout(again, 600); });
+      }
+      again();
+    });
   }
   function renderAnalysis(a, count){
     var box = document.getElementById('analysis'), list = el('dl', '', 'facts'), notes = [];
@@ -24870,28 +25119,33 @@ INDEX_HTML = r'''<!DOCTYPE html>
     setError(null); warnEl.style.display = 'none'; resultEl.style.display = 'none';
     document.getElementById('previewCard').style.display = 'none';
     var file = files[0];
-    fetch('/api/analyze', {
-      method: 'POST',
-      headers: { 'X-Filename': encodeURIComponent(file.name) },
-      body: file
-    }).then(function(r){ return r.json().then(function(j){ return {ok: r.ok, j: j}; }); })
-      .then(function(res){
+    setReading(true, 0, 'Sending the file …', 'It stays on this computer: the program behind this page reads it.');
+    readingWhat(fmtSize(file.size));
+    uploadFile(file, function(part){
+      if (mine !== selection) return;
+      setReading(true, part * 45, 'Sending the file …', 'It stays on this computer: the program behind this page reads it.');
+    }).then(function(job){
+      if (mine !== selection) return;
+      setReading(true, 46, 'Reading the file …', 'Unpacking and looking at every object.');
+      return waitForReading(job, mine, function(part, stage){
         if (mine !== selection) return;
-        if (!res.ok || res.j.error){
-          unreadable(res.j.error || 'Unknown error.');
-          return;
-        }
-        renderAnalysis(res.j, files.length);
-        imagesOfFile = res.j.images || [];
-        setupPreview(res.j.scene_preview);
-        convertBtn.disabled = false;
-        document.getElementById('convertHint').textContent = files.length > 1
-          ? files.length + ' files: you get one script for each, together in a .zip.' : '';
-      })
-      .catch(function(e){
-        if (mine !== selection) return;
-        unreadable(e.message);
+        setReading(true, 46 + part * 53, stage || 'Reading the file …',
+          'Unpacking and looking at every object.');
       });
+    }).then(function(found){
+      if (mine !== selection) return;
+      setReading(false);
+      renderAnalysis(found, files.length);
+      imagesOfFile = found.images || [];
+      setupPreview(found.scene_preview);
+      convertBtn.disabled = false;
+      document.getElementById('convertHint').textContent = files.length > 1
+        ? files.length + ' files: you get one script for each, together in a .zip.' : '';
+    }).catch(function(e){
+      if (mine !== selection || !e || !e.message) return;
+      setReading(false);
+      unreadable(e.message);
+    });
   }
   function run(file){ return runBatch([file]); }
   function runBatch(files){
@@ -25302,6 +25556,9 @@ INDEX_HTML = r'''<!DOCTYPE html>
     var data = null, geoms = [], images = [], batches = [], grid = null;
     var origin = [0, 0, 0], bounds = [], focus = null, reach = 1;
     var view = null, mode = 2, only = '', frame = -1, queued = false;  // mode: 0 wireframe, 1 solid, 2 material preview, 3 rendered
+    // camera view: the picture is what the camera of the scene sees, and
+    // dragging moves that camera itself (its new place goes into the script)
+    var camView = false, camPull = null, camDist = 1, camMark = -1, viewHit = null;
     var top = document.getElementById('previewTop'), covered = 0;  // part of the width under the panel
     var tool = true, sel = null, grip = null, pull = null, drag = null, hover = null, mouse = [0, 0], rigs = [];
     var real = null, dark = null, mask = null, shades = null, stale = true;  // programs and maps for shadows and outlines
@@ -25511,7 +25768,8 @@ INDEX_HTML = r'''<!DOCTYPE html>
       // one request at a time; the last wish wins
       if (!data || !data.id) return;
       if (asking){ again = true; return; }
-      var scene = data, at = frame, mine = pull, edited = !!pull || Object.keys(changes).length > 0, whose = sel;
+      var scene = data, at = frame, mine = pull, myCam = camPull, whose = sel;
+      var edited = !!pull || !!myCam || Object.keys(changes).length > 0;
       var moving = !!scene.anim && at >= 0;
       again = false;
       if (!edited && state){ state = null; refresh(at); batches.forEach(place); measure(); }
@@ -25522,8 +25780,12 @@ INDEX_HTML = r'''<!DOCTYPE html>
       }
       asking = true;
       fetch('/api/preview/state', { method: 'POST', body: JSON.stringify({ id: scene.id, rigs: rigs.length > 0,
-        frame: moving ? scene.anim.start + at * scene.anim.step : null, changes: mine ? mine.start : changes,
-        only: edited ? null : 'marks', grip: whose, pull: mine && { by: mine.by, turn: mine.turn } }) })
+        frame: moving ? scene.anim.start + at * scene.anim.step : null,
+        changes: myCam ? myCam.base : mine ? mine.start : changes,
+        only: edited ? null : 'marks', grip: whose, pull: mine && { by: mine.by, turn: mine.turn },
+        // the camera view also asks where the camera is, without moving it
+        cam: camView && scene.camera ? { name: scene.camera.name,
+               by: myCam ? myCam.by : undefined, turn: myCam ? myCam.turn : undefined } : null }) })
         .then(function(r){ return r.json().then(function(j){ if (!r.ok) throw new Error(j.error); return j; }); })
         .then(function(j){
           if (data !== scene) return;
@@ -25540,8 +25802,15 @@ INDEX_HTML = r'''<!DOCTYPE html>
             changes = Object.assign({}, mine.start, j.set);
             if (mine.done && !again) pull = null;
           }
+          if (myCam && myCam === camPull){
+            remember(myCam.base, 'cam');  // Ctrl+Z takes the whole turn back
+            changes = Object.assign({}, myCam.base, j.set);
+            camPull = null;
+          }
+          // the camera view always looks through the place that came back
+          if (camView) camPlaced(j);
           onState(''); onEdit(); draw();
-        }).catch(function(e){ if (data === scene){ pull = drag = null; onState(e.message); } })
+        }).catch(function(e){ if (data === scene){ pull = drag = null; camPull = null; onState(e.message); } })
         .then(function(){
           asking = false;
           if (again) ask();
@@ -25743,6 +26012,8 @@ INDEX_HTML = r'''<!DOCTYPE html>
     function room(){ return size()[0] * (1 - covered) / size()[1]; }  // shape of the part beside the panel
     function reset(){
       if (!data) return;
+      camView = false; camPull = null;
+      if (viewHit) viewHit();
       var c = data.camera;
       view = { az: 0.6, el: 0.42, dist: 1, tan: 0.36, ortho: false };
       if (c){  // from the side of the camera, unless it looks up or straight down
@@ -25774,7 +26045,111 @@ INDEX_HTML = r'''<!DOCTYPE html>
                t: [0, 1, 2].map(function(a){ return p[a] - b[a] * d; }),
                tan: c.tan / Math.min(c.aspect, aspect) };
       if (c.ortho) view.tan = c.scale / 2 / Math.min(c.aspect, aspect) / d;
+      camView = true; camPull = null; camDist = d;
+      camMark = -1;
+      data.marks.forEach(function(k){ if (k.k === 'CAMERA' && (!k.n || k.n === c.name)) camMark = k.number; });
       draw();
+      if (viewHit) viewHit();
+    }
+    function lookThrough(){
+      // the view is exactly what the camera sees; the way to it is kept
+      var c = data && data.camera;
+      if (!c || !camView) return;
+      camDist = Math.max(camDist, 1e-3);
+      if (c.ortho)  // an orthographic camera keeps its size from any distance
+        view.tan = c.scale / 2 / Math.min(c.aspect, room()) / camDist;
+      var m = c.m, p = [m[3], m[7], m[11]], b = norm([m[2], m[6], m[10]]);
+      var steep = Math.hypot(b[0], b[1]) < 1e-3;
+      view.el = Math.asin(Math.max(-1, Math.min(1, b[2])));
+      view.az = steep ? Math.atan2(m[4], m[0]) : Math.atan2(b[0], -b[1]);
+      view.t = [0, 1, 2].map(function(a){ return p[a] - b[a] * camDist; });
+      view.dist = camDist;
+    }
+    function camFree(kind){
+      // which parts of the camera may be moved (bits 1-2-4 place, 8-16-32 turn)
+      var c = data && data.camera;
+      var free = (c && c.free) || 0;
+      return kind === 'turn' ? (free & 56) : (free & 7);
+    }
+    function axisAngle(R){
+      // [axis, angle] of a 3x3 rotation, from its entries in a flat list
+      var m = R, c = Math.max(-1, Math.min(1, (m[0] + m[4] + m[8] - 1) / 2)), a = Math.acos(c);
+      if (a < 1e-7) return null;
+      if (a < Math.PI - 1e-4){
+        var s = 2 * Math.sin(a);
+        return [[(m[7] - m[5]) / s, (m[2] - m[6]) / s, (m[3] - m[1]) / s], a];
+      }
+      // half a turn: the axis is the column of the largest diagonal entry
+      var i = m[0] >= m[4] && m[0] >= m[8] ? 0 : m[4] >= m[8] ? 1 : 2, j = (i + 1) % 3, k = (i + 2) % 3;
+      var v = [0, 0, 0], d = Math.sqrt(Math.max(0, (m[4*i] + 1) / 2));
+      v[i] = d;
+      if (d > 1e-6){ v[j] = m[4*i + j] / (2 * d); v[k] = m[4*i + k] / (2 * d); }
+      return [norm(v), a];
+    }
+    function camKeep(){
+      // what a camera drag starts from: it goes with every step, so that a
+      // turn is always the whole one since the start of the drag
+      return Object.assign({}, changes);
+    }
+    function camTurnBy(phi, theta, base, az0, el0){
+      // turn the camera itself: the eye stays, the way it looks changes.
+      // First around the world's up by phi, then around the right way of
+      // az0 by theta (that is how dragging turns the view without it).
+      if (!camFree('turn')) return;
+      // as with the view itself, it does not go over the top
+      var top = Math.max(-1.5, Math.min(1.5, el0 - theta));
+      theta = -(top - el0);
+      var r = [Math.cos(az0), Math.sin(az0), 0];
+      var cp = Math.cos(phi), sp = Math.sin(phi), ct = Math.cos(theta), st = Math.sin(theta);
+      var Rz = [cp, -sp, 0, sp, cp, 0, 0, 0, 1];
+      var Rt = [ct + r[0]*r[0]*(1-ct), r[0]*r[1]*(1-ct) - r[2]*st, r[0]*r[2]*(1-ct) + r[1]*st,
+                r[1]*r[0]*(1-ct) + r[2]*st, ct + r[1]*r[1]*(1-ct), r[1]*r[2]*(1-ct) - r[0]*st,
+                r[2]*r[0]*(1-ct) - r[1]*st, r[2]*r[1]*(1-ct) + r[0]*st, ct + r[2]*r[2]*(1-ct)];
+      var D = [0, 0, 0, 0, 0, 0, 0, 0, 0];
+      for (var i = 0; i < 3; i++) for (var j = 0; j < 3; j++)
+        for (var k = 0; k < 3; k++) D[3*i + j] += Rz[3*i + k] * Rt[3*k + j];
+      var turn = axisAngle(D);
+      if (!turn) return;
+      camPull = { name: data.camera.name, turn: turn, base: base };
+      ask();
+    }
+    function camTurn(x, y, from){
+      camTurnBy(-(x - from.x) * 0.01, -(y - from.y) * 0.01, from.changes, from.az, from.el);
+    }
+    function camMove(by, base){
+      if (!by) return;
+      camPull = { name: data.camera.name, by: by, base: base || camKeep() };
+      ask();
+    }
+    function camPanPx(dx, dy, base){
+      // move the camera sideways and up, as shift+drag does with the view
+      if (!camFree('by')) return;
+      var b = basis(), k = 2 * view.tan * camDist / size()[1];
+      camMove([0, 1, 2].map(function(a){ return -b.r[a]*dx*k + b.u[a]*dy*k; }), base);
+    }
+    function camPan(x, y, from){
+      camPanPx(x - from.x, y - from.y, from.changes);
+    }
+    function camDolly(f){
+      // drive the camera forward or back: it keeps looking the same way
+      if (!camFree('by')) return;
+      var step = camDist * (f - 1);
+      if (Math.abs(step) < 1e-9) return;
+      var b = basis();
+      camMove(b.b.map(function(v){ return v * step; }));
+    }
+    function camPlaced(j){
+      // the answer has the new place of the camera: look through it
+      var m = j.cam && j.cam.length === 12 ? j.cam.slice() : null;
+      if (!m && camMark >= 0 && (j.items || []).indexOf(camMark) >= 0 && j.places){
+        var p = decode(j.places, Float32Array), at = 12 * j.items.indexOf(camMark);
+        m = [];
+        for (var i = 0; i < 12; i++) m.push(p[at + i]);
+      }
+      if (!m) return false;
+      data.camera.m = m;
+      lookThrough();
+      return true;
     }
     function dot(a, b){ return a[0]*b[0] + a[1]*b[1] + a[2]*b[2]; }
     function projection(aspect){
@@ -26809,7 +27184,7 @@ INDEX_HTML = r'''<!DOCTYPE html>
     }
 
     function listen(cv){
-      var fingers = {}, last = null, gap = 0, panning = false, down = null;
+      var fingers = {}, last = null, gap = 0, panning = false, down = null, camFrom = null;
       function at(e){ var r = cv.getBoundingClientRect(); return { x: e.clientX - r.left, y: e.clientY - r.top }; }
       function state(){
         // centre of all fingers and the distance between two
@@ -26827,13 +27202,15 @@ INDEX_HTML = r'''<!DOCTYPE html>
         try { cv.setPointerCapture(e.pointerId); } catch (err) {}
         fingers[e.pointerId] = q;
         panning = !plain;
-        last = state(); down = null;
+        last = state(); down = null; camFrom = null;
         if (last.n > 1){ drop(true); return; }
-        if (!plain || !tool || !data.id) return;
-        var h = handleAt(q.x, q.y), b = h ? null : boneAt(q.x, q.y);
+        var h = plain && tool && data.id ? handleAt(q.x, q.y) : null, b = h ? null : plain && tool && data.id ? boneAt(q.x, q.y) : null;
         if (b) select(b);
         if (h || b) drag = { axis: h ? h.axis : -1, x: q.x, y: q.y, touched: false };
-        else down = q;
+        else if (camView && !e.altKey)
+          camFrom = { x: q.x, y: q.y, az: view.az, el: Math.asin(Math.max(-1, Math.min(1, basis().b[2]))), changes: camKeep() };
+        else if (!plain || !tool || !data.id) return;
+        if (!h && !b && plain && tool && data.id) down = q;
         draw();
       });
       cv.addEventListener('pointermove', function(e){
@@ -26859,8 +27236,12 @@ INDEX_HTML = r'''<!DOCTYPE html>
         fingers[e.pointerId] = q;
         var now = state();
         if (last && last.n === now.n && !down){
-          if (now.n > 1){ pan(now.x - last.x, now.y - last.y); if (before && gap) zoom(before / gap); }
-          else if (panning) pan(now.x - last.x, now.y - last.y);
+          if (now.n > 1){
+            if (camView) camPanPx(now.x - last.x, now.y - last.y); else pan(now.x - last.x, now.y - last.y);
+            if (before && gap){ if (camView) camDolly(before / gap); else zoom(before / gap); }
+          } else if (camFrom && camView){
+            if (panning) camPan(q.x, q.y, camFrom); else camTurn(q.x, q.y, camFrom);
+          } else if (panning) pan(now.x - last.x, now.y - last.y);
           else turn((now.x - last.x) * 0.01, (now.y - last.y) * 0.01);
         }
         last = now;
@@ -26873,14 +27254,16 @@ INDEX_HTML = r'''<!DOCTYPE html>
             var item = objectAt(down.x, down.y);
             select(item ? [item.of || item.n, null] : null);
           }
-          down = null; delete fingers[e.pointerId]; last = state();
+          down = null; camFrom = null; delete fingers[e.pointerId]; last = state();
         });
       });
       cv.addEventListener('pointerleave', function(){ if (hover){ hover = null; draw(); } });
       cv.addEventListener('wheel', function(e){
         if (!view) return;
         e.preventDefault();
-        zoom(Math.exp(Math.max(-60, Math.min(60, e.deltaY * (e.deltaMode ? 20 : 1))) * 0.004)); draw();
+        var f = Math.exp(Math.max(-60, Math.min(60, e.deltaY * (e.deltaMode ? 20 : 1))) * 0.004);
+        if (camView) camDolly(f); else zoom(f);
+        draw();
       }, { passive: false });
       cv.addEventListener('dblclick', function(){ if (!sel) reset(); });
       cv.addEventListener('keydown', function(e){
@@ -26892,10 +27275,17 @@ INDEX_HTML = r'''<!DOCTYPE html>
           var a = 'xyz'.indexOf(name);
           drag.axis = drag.axis === a ? -1 : a; pullTo(mouse[0], mouse[1]); draw(); e.preventDefault(); return;
         }
-        var keys = { ArrowLeft: function(){ turn(0.12, 0); }, ArrowRight: function(){ turn(-0.12, 0); },
-                     ArrowUp: function(){ turn(0, 0.12); }, ArrowDown: function(){ turn(0, -0.12); },
-                     '+': function(){ zoom(0.87); }, '=': function(){ zoom(0.87); },
-                     '-': function(){ zoom(1.15); }, '0': reset, g: grab,
+        function look(phi, theta){
+          if (!camView) { turn(phi, theta); return; }
+          var el = Math.asin(Math.max(-1, Math.min(1, basis().b[2])));
+          camTurnBy(phi, theta, camKeep(), view.az, el);
+        }
+        var keys = { ArrowLeft: function(){ look(0.12, 0); }, ArrowRight: function(){ look(-0.12, 0); },
+                     ArrowUp: function(){ look(0, 0.12); }, ArrowDown: function(){ look(0, -0.12); },
+                     '+': function(){ if (camView) camDolly(0.87); else zoom(0.87); },
+                     '=': function(){ if (camView) camDolly(0.87); else zoom(0.87); },
+                     '-': function(){ if (camView) camDolly(1.15); else zoom(1.15); },
+                     '0': reset, g: grab,
                      Escape: function(){ if (drag) drop(false); else select(null); }, Enter: function(){ drop(true); } };
         if (!keys[name]) return;
         e.preventDefault(); keys[name](); draw();
@@ -27160,6 +27550,7 @@ INDEX_HTML = r'''<!DOCTYPE html>
         rigs = (scene.rigs || []).map(function(r){ var m = decode(r.m, Float32Array); return { n: r.n, bones: r.bones, saved: m, now: m }; });
         state = null; changes = {}; past = []; future = []; again = false; stale = true;
         sel = grip = pull = drag = hover = null;
+        camView = false; camPull = null; camMark = -1;
         images = scene.images.map(function(d){ return { source: null, texture: null, info: d }; });
         images.forEach(loadImage);
         data = scene;
@@ -27229,7 +27620,14 @@ INDEX_HTML = r'''<!DOCTYPE html>
       },
       addedFiles: function(){ return added; },
       forgetFiles: function(){ added = {}; },
-      reset: reset, toCamera: toCamera, redraw: draw
+      reset: reset, toCamera: toCamera, redraw: draw,
+      // the camera view, and what may be moved of the camera
+      camera: function(){
+        var c = data && data.camera;
+        if (!camView || !c) return null;
+        return { name: c.name, free: c.free || 0, ortho: !!c.ortho };
+      },
+      onView: function(f){ viewHit = f; }
     };
   })();
   var sceneNow = null, animIdx = 0, animPos = 0, animPlaying = false, animLastTs = 0;
@@ -27269,6 +27667,7 @@ INDEX_HTML = r'''<!DOCTYPE html>
     }
     setupSliders(scene);
     viewer.show('');
+    cameraState();
     showMissing();
     if (edits) viewer.setEdits(edits);
   }
@@ -27325,9 +27724,41 @@ INDEX_HTML = r'''<!DOCTYPE html>
     var el = document.getElementById(id);
     if (el) el.addEventListener('change', saveSettings);
   });
-  document.getElementById('previewSel').addEventListener('change', function(){ viewer.show(this.value); });
-  document.getElementById('resetViewBtn').addEventListener('click', viewer.reset);
-  document.getElementById('cameraBtn').addEventListener('click', viewer.toCamera);
+  document.getElementById('previewSel').addEventListener('change', function(){ viewer.show(this.value); cameraState(); });
+  // ---- The camera view: what the picture shows and what may be moved ----
+  function cameraState(){
+    var cam = viewer.camera ? viewer.camera() : null, on = !!cam;
+    var btn = document.getElementById('cameraBtn');
+    btn.textContent = on ? 'Exit camera view' : 'Camera view';
+    btn.setAttribute('aria-pressed', on ? 'true' : 'false');
+    btn.classList.toggle('on', on);
+    document.getElementById('camFlag').classList.toggle('on', on);
+    document.getElementById('camKeys').hidden = !on;
+    [].forEach.call(document.querySelectorAll('#previewCard .cap.keys'), function(cap){
+      if (cap.id !== 'camKeys') cap.hidden = on;
+    });
+    var note = document.getElementById('camNote');
+    note.classList.toggle('on', on);
+    if (on){
+      var free = cam.free, place = free & 7, look = free & 56, words;
+      if (place && look) words = '<b>This is what the camera sees.</b> Dragging turns the camera, shift+drag and the wheel move it. '
+        + 'Where you put it is in the script, as the place of the camera.';
+      else if (place) words = '<b>This is what the camera sees.</b> Its direction is locked or driven in the file, so it keeps looking the same way here; '
+        + 'shift+drag and the wheel still move it, and that is in the script.';
+      else if (look) words = '<b>This is what the camera sees.</b> Its place is locked or driven in the file, so it stays where it is; '
+        + 'dragging still turns it, and that is in the script.';
+      else words = '<b>This is what the camera sees.</b> Its place and its direction are locked or driven in the file, so only the view moves here. '
+        + 'Remove the locks or the drivers in Blender to move the camera on this page.';
+      note.innerHTML = words;
+    }
+  }
+  viewer.onView(cameraState);
+  addEventListener('scroll', function(){ document.body.classList.toggle('scrolled', (window.scrollY || 0) > 8); }, { passive: true });
+  document.getElementById('resetViewBtn').addEventListener('click', function(){ viewer.reset(); cameraState(); });
+  document.getElementById('cameraBtn').addEventListener('click', function(){
+    if (viewer.camera()) viewer.reset(); else viewer.toCamera();
+    cameraState();
+  });
   document.getElementById('preset').addEventListener('change', function(){
     var v = this.value;
     function set(id, val){ document.getElementById(id).checked = val; }
@@ -27489,6 +27920,10 @@ _SINGLE_LOCK = threading.Lock()
 _JOBS = {}
 _JOBS_LOCK = threading.Lock()
 _MAX_WAITING = 8
+# What all files that wait may hold together: one upload limit per waiting
+# place would be 8 GB with the default of 1024 MB.
+_MAX_WAITING_BYTES = max(_SINGLE_MAX_UPLOAD,
+                         _env_int("BLEND2CODE_MAX_WAITING_MB", 2048) * 1024 * 1024)
 _LOCAL_NAMES = ("127.0.0.1", "localhost", "::1")
 
 
@@ -27522,6 +27957,32 @@ def _convert_worker(job_id, data, filename, options):
         traceback.print_exc()
         _job_update(job_id, state="error",
                     error=f"Unexpected error while reading the file: {e}")
+    finally:
+        # the file as it was unpacked can be gigabytes: it was only cached
+        # so that the analysis and the conversion decode it once
+        release_decompress_cache()
+
+
+def _analyze_worker(job_id, data, filename):
+    """Look into the file in the background, so that the page can show how
+    far it is instead of waiting without a sign of life."""
+    def _prog(pct, label):
+        _job_update(job_id, progress=max(2, min(99, int(pct))), stage=label)
+    try:
+        with _SINGLE_LOCK:
+            found = analyze_blend(data, filename=filename, keep=True,
+                                  progress=_prog)
+        _job_update(job_id, state="done", progress=100, stage="Ready",
+                    result=found)
+    except BlendExportError as e:
+        _job_update(job_id, state="error", error=str(e))
+    except Exception as e:
+        import traceback
+        traceback.print_exc()
+        _job_update(job_id, state="error",
+                    error=f"Analysis failed: {e}")
+    finally:
+        release_decompress_cache()
 
 
 _SINGLE_MODES = {"everything": 100000000, "chat": 25000, "compact": 6000,
@@ -27580,6 +28041,48 @@ _SAFE_HEADERS = {
     "Cross-Origin-Opener-Policy": "same-origin",
     "Cross-Origin-Resource-Policy": "same-origin",
 }
+
+
+_MAX_MOVE = 1e6  # a wish far beyond any scene still has to stay a number
+
+
+def _wish(cam, name_required=True, name_is_enough=False):
+    """A wish of the viewer that moves something, with only what is used:
+    {"name": ..., "by": [x, y, z]} or {"name": ..., "turn": [[x, y, z],
+    angle]}. Anything else, and anything that is not a small number, is
+    dropped: such a wish would only end as inf or nan in the answer."""
+    if not isinstance(cam, dict):
+        return None
+    out = {}
+    if name_required:
+        if not isinstance(cam.get("name"), str):
+            return None
+        out["name"] = cam["name"][:200]
+    for kind in ("by", "turn"):
+        value = cam.get(kind)
+        if value is None:
+            continue
+        if kind == "by":
+            try:
+                ways = [float(v) for v in list(value)[:3]]
+            except (TypeError, ValueError):
+                return None
+            if len(ways) != 3 or not all(map(math.isfinite, ways)):
+                return None
+            out["by"] = [max(-_MAX_MOVE, min(_MAX_MOVE, v)) for v in ways]
+        else:
+            try:
+                axis = [float(v) for v in list(value[0])[:3]]
+                angle = float(value[1])
+            except (TypeError, ValueError, IndexError, KeyError):
+                return None
+            if len(axis) != 3 or not all(map(math.isfinite, axis)) \
+                    or not math.isfinite(angle) \
+                    or math.hypot(*axis) < 1e-9:
+                return None  # no way to turn around nothing
+            out["turn"] = [axis, max(-_MAX_MOVE, min(_MAX_MOVE, angle))]
+        return out
+    return out if name_is_enough and out.get("name") else None
 
 
 class _ThreadingHTTPServer(ThreadingHTTPServer):
@@ -27657,6 +28160,38 @@ class _SingleHandler(_BaseHTTPRequestHandler):
             return None
         return data
 
+    def _start_job(self, data, filename, worker=None, options=None):
+        """A place for one more file that waits: (id, thread) or None after
+        an answer was sent. The files that wait hold their upload in memory,
+        so both their number and their size are limited."""
+        worker = worker or _analyze_worker
+        _jid = secrets.token_urlsafe(16)
+        with _JOBS_LOCK:
+            # Results stay in memory: keep the latest ones only
+            _finished = [k for k, v in _JOBS.items()
+                         if v.get("state") != "running"]
+            for _k in _finished[:-7]:
+                del _JOBS[_k]
+            _waiting = [v for k, v in _JOBS.items() if k not in _finished]
+            _full = len(_waiting) >= _MAX_WAITING or sum(
+                v.get("bytes", 0) for v in _waiting) + len(data) \
+                > _MAX_WAITING_BYTES
+            if not _full:
+                _JOBS[_jid] = {"state": "running", "progress": 1,
+                               "stage": "Waiting", "bytes": len(data)}
+        if _full:
+            self._send_json(503, {"error": "Too many files are waiting. "
+                                  "Try again when they are finished."})
+            return None
+        if options is None:
+            _t = threading.Thread(target=worker, args=(_jid, data, filename),
+                                  daemon=True)
+        else:
+            _t = threading.Thread(target=worker,
+                                  args=(_jid, data, filename, options),
+                                  daemon=True)
+        return _jid, _t
+
     def _send_state(self, data):
         """Positions of the preview with changed sliders."""
         try:
@@ -27672,7 +28207,8 @@ class _SingleHandler(_BaseHTTPRequestHandler):
                     None if frame is None else float(frame),
                     {str(k): float(v) for k, v in wish["changes"].items()},
                     wish.get("only"), bool(wish.get("rigs")),
-                    wish.get("grip"), wish.get("pull"))
+                    wish.get("grip"), _wish(wish.get("pull"), False),
+                    _wish(wish.get("cam"), name_is_enough=True))
         except (ValueError, KeyError, TypeError, AttributeError,
                 IndexError, RecursionError, ArithmeticError) as e:
             self._send_json(400, {"error": f"Slider not possible: {e}"})
@@ -27726,6 +28262,33 @@ class _SingleHandler(_BaseHTTPRequestHandler):
         sys.stderr.write("[server] %s\n" % (fmt % args))
 
     def do_GET(self):
+        # Nothing that goes wrong in a request may end as a traceback on the
+        # console and a closed connection: the page has to get an answer.
+        try:
+            self._get()
+        except (BrokenPipeError, ConnectionResetError):
+            pass
+        except Exception as e:
+            self._fail(e)
+
+    def do_POST(self):
+        try:
+            self._post()
+        except (BrokenPipeError, ConnectionResetError):
+            pass
+        except Exception as e:
+            self._fail(e)
+
+    def _fail(self, error):
+        import traceback
+        traceback.print_exc()
+        self.close_connection = True
+        try:
+            self._send_json(500, {"error": f"The server failed: {error}"})
+        except OSError:
+            pass
+
+    def _get(self):
         if not self._allowed():
             return
         parsed = _urlparse.urlparse(self.path)
@@ -27749,16 +28312,27 @@ class _SingleHandler(_BaseHTTPRequestHandler):
             else:
                 self._send_json(200, _res)
             return
+        if path == "/api/analyze/status":
+            _qs = _urlparse.parse_qs(parsed.query)
+            with _JOBS_LOCK:
+                _job = _JOBS.get(_qs.get("id", [""])[0])
+                _res = dict(_job) if _job else None
+            if _res is None:
+                self._send_json(404, {"error": "Unknown job."})
+            else:
+                self._send_json(200, _res)
+            return
         if path == "/api/preview/image":
             _qs = _urlparse.parse_qs(parsed.query)
             with _PREVIEWS_LOCK:
                 _view = _PREVIEWS.get(_qs.get("id", [""])[0])
             _n = _qs.get("n", [""])[0]
-            if _view is None or not _n.isdecimal() or len(_n) > 9 or \
-                    int(_n) >= len(_view.files):
+            # the viewer may be released while a picture is asked for
+            _files = list(_view.files) if _view is not None else []
+            if not _n.isdecimal() or len(_n) > 9 or int(_n) >= len(_files):
                 self._send_json(404, {"error": "Unknown image."})
             else:
-                self._send(200, _view.files[int(_n)],
+                self._send(200, _files[int(_n)],
                            "application/octet-stream")
             return
         if path == "/api/preview/morph":
@@ -27783,7 +28357,7 @@ class _SingleHandler(_BaseHTTPRequestHandler):
 
     do_HEAD = do_GET
 
-    def do_POST(self):
+    def _post(self):
         if not self._allowed():
             return
         parsed = _urlparse.urlparse(self.path)
@@ -27815,6 +28389,15 @@ class _SingleHandler(_BaseHTTPRequestHandler):
             self._send_json(200, {"id": _add_texture(filename, data)})
             return
         if path == "/api/analyze":
+            qs = _urlparse.parse_qs(parsed.query)
+            if qs.get("job", ["0"])[0] == "1":
+                started = self._start_job(data, filename)
+                if started is None:
+                    return
+                _jid, _thread = started
+                _thread.start()
+                self._send_json(200, {"job": _jid})
+                return
             try:
                 with _SINGLE_LOCK:
                     _res = analyze_blend(data, filename=filename, keep=True)
@@ -27859,25 +28442,10 @@ class _SingleHandler(_BaseHTTPRequestHandler):
             "max_output_mb": number("maxoutputmb", 25),
             "weld": q("weld", "0") == "1",
         }
-        _jid = secrets.token_urlsafe(16)
-        with _JOBS_LOCK:
-            # Results stay in memory: keep the latest ones only
-            _finished = [k for k, v in _JOBS.items()
-                         if v.get("state") != "running"]
-            for _k in _finished[:-7]:
-                del _JOBS[_k]
-            # Files that wait stay in memory too
-            _full = len(_JOBS) - len(_finished[-7:]) >= _MAX_WAITING
-            if not _full:
-                _JOBS[_jid] = {"state": "running", "progress": 1,
-                               "stage": "Waiting"}
-        if _full:
-            self._send_json(503, {"error": "Too many files are waiting. "
-                                  "Try again when they are finished."})
+        started = self._start_job(data, filename, _convert_worker, options)
+        if started is None:
             return
-        _t = threading.Thread(target=_convert_worker,
-                              args=(_jid, data, filename, options),
-                              daemon=True)
+        _jid, _t = started
         _t.start()
         self._send_json(200, {"job": _jid})
 
@@ -27942,7 +28510,10 @@ def _standalone_main(argv):
         return _main(args)
     if args.info or args.out:
         parser.error("no .blend file given")
-    port = int(args.target) if args.target else _env_int("PORT", 8000)
+    if args.port is not None and args.target:
+        parser.error("give the port either as PORT or as --port, not both")
+    port = args.port if args.port is not None else (
+        int(args.target) if args.target else _env_int("PORT", 8000))
     if not 0 < port < 65536:
         parser.error(f"invalid port: {port}")
     return _single_serve(port, not args.no_browser)

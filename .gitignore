@@ -11,6 +11,11 @@ venv/
 
 # Tooling / environment
 .cache/
+.pytest_cache/
+.ruff_cache/
+.coverage
+coverage.xml
+htmlcov/
 .env
 *.log
 .DS_Store

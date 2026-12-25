@@ -15,6 +15,14 @@ No Blender installation is needed on the machine that runs the converter.
 Everything lives in a single file, `main.py`, with **zero required
 dependencies** (Python 3.10+ standard library only). Just run it:
 
+**Contents:** [Quick start](#quick-start) · [Scopes](#scopes) ·
+[Options](#options) · [Features](#features) · [How it works](#how-it-works) ·
+[Compatibility](#compatibility--limitations) · [Safety](#safety) ·
+[Configuration](#configuration-environment-variables) ·
+[Requirements](#requirements) · [Development](#development) ·
+[Architecture](docs/ARCHITECTURE.md) · [Contributing](CONTRIBUTING.md) ·
+[Security](SECURITY.md)
+
 > **Run the generated code in a new Blender session.** It starts with
 > `bpy.ops.wm.read_factory_settings(use_empty=True)`, which closes the open
 > file: unsaved work is lost.
@@ -36,6 +44,7 @@ Close the black window to stop. If Windows asks how to open the file, choose
 ```bash
 python main.py             # starts the server and opens the browser
 python main.py 8010        # custom port
+python main.py --port 8010 # the same, as an option
 python main.py --no-browser
 ```
 
@@ -46,8 +55,9 @@ program already runs there, only its page is opened.
 The page is only for you: other computers cannot reach it, and no file leaves
 your computer (see [Safety](#safety)).
 
-Drop a `.blend` on the page: the model appears in 3D, with what is in the file
-next to it. Choose what goes into the script, press **Convert now**, then
+Drop a `.blend` on the page: a bar shows how far the reading is (the file is
+sent to the program in the background, so the page stays alive), then the model
+appears in 3D, with what is in the file next to it. Choose what goes into the script, press **Convert now**, then
 **Save .py**, and run the script in Blender's Scripting workspace. Several
 files at once give one `.zip`. The button **Tutorial** shows every step.
 
@@ -86,9 +96,9 @@ python main.py --version
 | Reduce evenly | `--no-auto-reduce` to disable | Proportional per-mesh vertex budget instead of cutting meshes off. |
 | Largest number of points | `--target-verts N` | Hard vertex budget for the whole file. |
 | Merge double points | `--weld` | Merge duplicate/near-duplicate vertices (material- and UV-aware). |
-| Animation | — | Actions, f-curves, drivers, shape-key animation. |
-| Material nodes | — | Rebuild material node trees (unknown/legacy node types are skipped with a comment). |
-| Texts | — | Blender text datablocks. |
+| Animation | `--no-animation` to disable | Actions, f-curves, drivers, shape-key animation. |
+| Material nodes | `--no-nodes` to disable | Rebuild material node trees (unknown/legacy node types are skipped with a comment). |
+| Texts | `--no-texts` to disable | Blender text datablocks. |
 | UV maps | `--no-uvs` to disable | Include UV layers. |
 | Textures | `--no-images` to disable | Embed packed images as Base64. Images that are not packed are loaded from their original path. |
 | Readable numbers | `--readable` | Numbers are written out instead of compressed (see [below](#compression-without-loss)), for an AI chat or to edit them. About 3 times as long. |
@@ -182,7 +192,7 @@ still does not fit, the warning says so.
   as fallback for extreme ratios).
 - **Interactive 3D preview** in the browser: surfaces with their material
   nodes, image textures and procedural patterns, whole scene or one object,
-  orbit/zoom/pan, camera view, and the modes Wireframe, Solid, Material
+  orbit/zoom/pan, the camera view (below), and the modes Wireframe, Solid, Material
   Preview and Rendered (with the lights of the scene). Collection instances, curves, NURBS,
   metaballs, texts and the Mirror, Array, Solidify, Screw and Subdivision
   modifiers are rebuilt. Animated objects and armatures can be played back. It
@@ -192,6 +202,12 @@ still does not fit, the warning says so.
   or its arrows, or press G (X, Y, Z for one axis, Esc to cancel). The script
   contains what you moved. Ctrl+Z and Ctrl+Shift+Z undo and redo, and **Save
   picture** saves the view as PNG.
+- **Camera view** (**Camera view** button): you look through the camera of the
+  scene, and dragging turns that camera itself instead of the view — shift+drag
+  and the wheel move it forward, back and sideways. The picture follows the
+  camera's real place, so a locked or driven channel simply does not move, and
+  one line under the picture says which. What you moved is in the script, as
+  the place of the camera.
 - **Sliders of the model** in a panel inside the viewer: custom properties,
   shape keys and slider bones, plus every other bone. Drivers, constraints and
   inverse kinematics follow, as in Blender.
@@ -209,6 +225,9 @@ still does not fit, the warning says so.
    area-greedy fallback, optional vertex welding, proportional budgets.
 4. **Generate** plain `bpy` Python code in the chosen scope. The output is
    code only — running it in Blender rebuilds the scene.
+
+The sections of `main.py`, the HTTP API, the preview and the script staying in
+sync, and where to change what: [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md).
 
 ## Compatibility & limitations
 
@@ -292,7 +311,10 @@ BLEND2CODE_MAX_INPUT_MB=4096 BLEND2CODE_PREVIEW_MAX_FACES=4000000 python main.py
 
 ```bash
 pip install pytest
-pytest                      # command line, server and decoder
+pytest                      # command line, server, decoder, scripts compiling
+
+pip install pyflakes
+pyflakes main.py tests/*.py tools/*.py    # what CI checks as well
 
 pip install bpy==5.3.*      # needs the matching Python: 3.13, or 3.11 for 4.2 to 5.0
 pytest                      # also builds scenes, converts them and compares
