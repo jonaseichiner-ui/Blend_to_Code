@@ -63,9 +63,9 @@ bug bounty; you will get an answer and a fix, and credit if you want it.
   that the `.blend` names, as Blender would. That path is read, not executed.
 - **A hostile page in your browser.** The server refuses other origins, but
   keep the program running only while you use it, as with any local tool.
-- **Denial of service on yourself.** A very large or very strange file can
-  still take a long time or a lot of memory; the limits (`BLEND2CODE_*`
-  environment variables, see the README) exist for that.
+- **Resource use on your own machine.** A very large or unusual file can still
+  take a long time or a lot of memory. The `BLEND2CODE_*` environment variables
+  (see the README) set the limits.
 
 ## Supported versions
 

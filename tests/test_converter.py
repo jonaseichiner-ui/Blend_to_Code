@@ -380,3 +380,14 @@ def test_reconstructed_primitives(tmp_path, name):
     assert code.count(f"bpy.ops.mesh.{operator}(") >= 1
     exec(compile(code, "generated.py", "exec"), {"__name__": "__main__"})
     assert [faces_of(k) for k in kinds] == before
+
+
+def test_a_cap_below_the_floor_is_reported_not_silently_missed(big):
+    # Meshes are never reduced below 1000 vertices, so a tiny cap can be
+    # out of reach: the code still runs and the warning says so.
+    code, stats = convert(big, max_output_mb=0.02, small=False)
+    assert stats["output_capped"]
+    assert stats["output_bytes"] > 20000
+    assert any("NOTE: the output is still above the limit" in w
+               for w in stats["warnings"])
+    assert "Not " not in run(code)
