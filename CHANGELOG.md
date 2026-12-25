@@ -18,8 +18,23 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 - The packed web page is compressed once and reused, not on every request.
 - The cache of unpacked files evicts old entries in one pass instead of
   recounting its size for each entry.
+- The nearest-vertex matching of the primitive detection is its own function,
+  `_nearest_matching`, so it can be tested alone.
+- A part of a file that cannot be read still gives the same warning. With
+  `BLEND2CODE_DEBUG=1` its traceback is printed as well.
+
+### Fixed
+
+- The documentation lists every `BLEND2CODE_*` variable of the code, and
+  says which system libraries `bpy` needs on a minimal Linux machine.
 
 ### Added
+
+- `tools/bench.py` times the parser, the conversion and the decimation, for
+  comparing two versions on the same machine.
+- Tests that need no Blender: a reduced sphere keeps its radius and surface
+  within a few percent, random damage to a real file is refused only with a
+  readable message, and the rounding matcher is checked on its own.
 
 - **Camera view that moves the camera.** The button *Camera view* now looks
   through the camera of the scene and drags *that camera*: turning, moving it
