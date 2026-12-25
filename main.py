@@ -2813,6 +2813,9 @@ def _pz_decode_block(block, out, frame_start, rep, state):
     return rep
 
 
+_ZSTD_BLOCK_MAX = 128 * 1024
+
+
 def _zstd_frames(data):
     """Walk all zstd frames without decoding them.
 
@@ -2860,6 +2863,9 @@ def _zstd_frames(data):
             last, btype, bsize = bh & 1, (bh >> 1) & 3, bh >> 3
             if btype == 3:
                 raise _PzError("reserved block type")
+            if bsize > _ZSTD_BLOCK_MAX:
+                # the spec limits every block to 128 KiB of decoded data
+                raise _PzError("zstd block larger than the format allows")
             stored = 1 if btype == 1 else bsize
             need(stored)
             blocks.append((btype, pos, bsize))
@@ -2874,9 +2880,13 @@ def _zstd_frames(data):
 
 
 def _pzstd_decompress(data):
-    """Decode complete zstd frames (without dictionary support)."""
+    """Decode complete zstd frames (without dictionary support).
+
+    The output is checked while it grows: a frame may not decode to more
+    than its header says (or than one 128 KiB block per block when the
+    header gives no size), and the total is kept within the unpack limit."""
     out = bytearray()
-    for _checksum, blocks, _limit in _zstd_frames(data):
+    for _checksum, blocks, bound in _zstd_frames(data):
         frame_start = len(out)
         rep = [1, 4, 8]
         state = {}
@@ -2888,22 +2898,36 @@ def _pzstd_decompress(data):
             else:
                 rep = _pz_decode_block(data[pos:pos + bsize], out,
                                        frame_start, rep, state)
+            if len(out) - frame_start > bound:
+                raise _PzError("zstd data is larger than its frame says")
+            _check_unpacked(len(out))
     return bytes(out)
 
 
 def _zstd_decompress_any(data):
-    """Decompress zstd data with the first decoder that works."""
+    """Decompress zstd data with the first decoder that works. The result
+    is kept within the unpack limit (BlendExportError beyond it)."""
     # 1) Python >= 3.14: Stdlib compression.zstd
     try:
         from compression import zstd as _czstd
-        return _czstd.decompress(data)
+        out = _czstd.decompress(data)
+        _check_unpacked(len(out))
+        return out
+    except BlendExportError:
+        raise
     except Exception:
         pass
-    # 2) pip package 'zstandard' (if installed: fastest)
+    # 2) pip package 'zstandard' (if installed: fastest), read in parts
     try:
         import zstandard as _zsmod
         rdr = _zsmod.ZstdDecompressor().stream_reader(io.BytesIO(data))
-        return rdr.read()
+        out = bytearray()
+        while chunk := rdr.read(1 << 24):
+            out += chunk
+            _check_unpacked(len(out))
+        return bytes(out)
+    except BlendExportError:
+        raise
     except Exception:
         pass
     # 3) built-in pure Python decoder (slow, but always available)
@@ -2968,10 +2992,11 @@ def decompress_blend(data):
     with _DECOMPRESS_LOCK:
         if len(_out) <= _room:
             # oldest first, and only whole files that still fit
+            _kept = sum(len(v) for v in _DECOMPRESS_CACHE.values())
             for _old in list(_DECOMPRESS_CACHE):
-                if sum(len(v) for v in _DECOMPRESS_CACHE.values()) + len(
-                        _out) > _room:
-                    del _DECOMPRESS_CACHE[_old]
+                if _kept + len(_out) <= _room:
+                    break
+                _kept -= len(_DECOMPRESS_CACHE.pop(_old))
             _DECOMPRESS_CACHE[_key] = _out
         else:
             _DECOMPRESS_CACHE.clear()
@@ -28027,6 +28052,17 @@ def _add_edits(data):
 # The page consists of one script and its own files. The browser refuses
 # everything else, also code that came in with a name from a .blend.
 _PAGE = INDEX_HTML.replace("@VERSION@", __version__)
+_GZIPPED = {}  # the page is the same for every visit: packed once
+
+
+def _gzip_body(body, is_page=False):
+    """Body packed for a browser that accepts gzip; the page is kept."""
+    import gzip as _gz
+    if is_page:
+        if "page" not in _GZIPPED:
+            _GZIPPED["page"] = _gz.compress(body, 6)
+        return _GZIPPED["page"]
+    return _gz.compress(body, 6)
 _SAFE_HEADERS = {
     "Content-Security-Policy": "; ".join([
         "default-src 'none'", "script-src 'sha256-" + base64.b64encode(
@@ -28222,6 +28258,7 @@ class _SingleHandler(_BaseHTTPRequestHandler):
         return name or "scene.blend"
 
     def _send(self, status, body, ctype="application/json; charset=utf-8"):
+        is_page = body is _PAGE
         if isinstance(body, str):
             body = body.encode("utf-8")
         _enc = ""
@@ -28229,8 +28266,7 @@ class _SingleHandler(_BaseHTTPRequestHandler):
             if (len(body) > 4096
                     and "gzip" in (self.headers.get("Accept-Encoding") or "")
                     and (ctype.startswith("text/") or "json" in ctype)):
-                import gzip as _gz
-                body = _gz.compress(body, 6)
+                body = _gzip_body(body, is_page)
                 _enc = "gzip"
         except Exception:
             pass

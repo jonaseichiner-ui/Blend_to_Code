@@ -338,6 +338,43 @@ def test_small_zstd_frames():
     assert b2c._pzstd_decompress(raw + repeated) == b"helloaaaaa"
 
 
+def _rle_frame(blocks, size_bytes, block_size=131072):
+    """A zstd frame of `blocks` run-length blocks of one byte each. With
+    size_bytes, the header declares that (one-byte) content size, else none.
+    Small files that decode to much more: the decompression bomb."""
+    head = (b"\x28\xb5\x2f\xfd" + bytes([0x20, size_bytes]) if size_bytes
+            is not None else b"\x28\xb5\x2f\xfd\x00\x00")
+    out = bytearray(head)
+    for i in range(blocks):
+        last = 1 if i == blocks - 1 else 0
+        out += (last | (1 << 1) | (block_size << 3)).to_bytes(3, "little")
+        out += b"A"
+    return bytes(out)
+
+
+def test_zstd_frame_larger_than_it_says():
+    # declares 1 byte, decodes to 25 MB: refused while it grows
+    with pytest.raises(b2c._PzError):
+        b2c._pzstd_decompress(_rle_frame(200, 1))
+
+
+def test_zstd_without_size_is_kept_within_the_limit(monkeypatch):
+    monkeypatch.setattr(b2c, "_MAX_UNPACKED", 4 * 1024 * 1024)
+    with pytest.raises(b2c.BlendExportError):
+        b2c._pzstd_decompress(_rle_frame(200, None))
+
+
+def test_zstd_file_that_expands_is_refused(monkeypatch):
+    monkeypatch.setattr(b2c, "_MAX_UNPACKED", 4 * 1024 * 1024)
+    with pytest.raises(b2c.BlendExportError):
+        b2c.decompress_blend(_rle_frame(200, 1))
+
+
+def test_zstd_block_larger_than_the_format_allows():
+    with pytest.raises(b2c._PzError):
+        b2c._pzstd_decompress(_rle_frame(1, 1, block_size=200000))
+
+
 # ------------------------------------------------------------------ server
 @pytest.fixture
 def server(monkeypatch):
@@ -359,6 +396,20 @@ def request(server, method, path, body=None, headers=None):
         return answer.status, answer.read()
     finally:
         con.close()
+
+
+def test_the_page_comes_packed_for_browsers_that_take_it(server):
+    import gzip
+    plain = request(server, "GET", "/")[1]
+    for _ in range(2):  # the second visit uses the packed page again
+        con = http.client.HTTPConnection("127.0.0.1", server.server_port,
+                                         timeout=20)
+        con.request("GET", "/", headers={"Accept-Encoding": "gzip"})
+        answer = con.getresponse()
+        body = answer.read()
+        con.close()
+        assert answer.getheader("Content-Encoding") == "gzip"
+        assert gzip.decompress(body) == plain
 
 
 def test_pages(server):
