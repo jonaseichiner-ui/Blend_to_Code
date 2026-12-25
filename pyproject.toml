@@ -1,0 +1,24 @@
+# The program is one file and there is nothing to install: `python main.py`
+# is enough. This file only holds the settings of the tools, so that pytest,
+# ruff/pyflakes and coverage behave the same here and in CI.
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+# The Blender tests take longer; the rest is a few seconds.
+addopts = "-ra"
+
+[tool.ruff]
+line-length = 79
+target-version = "py310"
+exclude = [".git", "__pycache__"]
+
+[tool.ruff.lint]
+select = ["F", "E9", "W6"]  # what pyflakes finds, plus syntax errors
+
+[tool.coverage.run]
+source = ["main"]
+omit = ["tests/*", "tools/*"]
+
+[tool.coverage.report]
+exclude_lines = ["pragma: no cover", "if __name__ == .__main__.:"]
+skip_covered = true
