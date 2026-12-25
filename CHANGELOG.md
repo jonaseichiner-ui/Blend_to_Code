@@ -5,6 +5,20 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ## [Unreleased]
 
+### Security
+
+- **A small zstd file can no longer expand past the size limit.** The built-in
+  decoder (used when the `zstandard` package is not installed) checked only
+  the size a file declares. A crafted file that declared 1 byte could decode to
+  gigabytes. Each frame is now held to its declared size, every block to the
+  128 KiB the format allows, and the total to `BLEND2CODE_MAX_UNPACKED_MB`.
+
+### Changed
+
+- The packed web page is compressed once and reused, not on every request.
+- The cache of unpacked files evicts old entries in one pass instead of
+  recounting its size for each entry.
+
 ### Added
 
 - **Camera view that moves the camera.** The button *Camera view* now looks
