@@ -25,6 +25,16 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ### Fixed
 
+- A vertex budget smaller than the number of meshes is kept: the largest
+  meshes get one vertex each and the rest none, so the total no longer
+  overshoots (a budget of 5 across 10 meshes used to give 10).
+- A size limit below 1 MB is honoured. The limit was truncated to a whole
+  number of megabytes, so `0.005` disabled it.
+- The packing jobs of a conversion that fails are cancelled instead of
+  running on in the background.
+- The fallback from edge-collapse to grid clustering, and the rigid-body
+  settings that cannot be read, now show their traceback with
+  `BLEND2CODE_DEBUG=1`. A rigid body that cannot be read also gives a warning.
 - The documentation lists every `BLEND2CODE_*` variable of the code, and
   says which system libraries `bpy` needs on a minimal Linux machine.
 

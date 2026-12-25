@@ -722,7 +722,8 @@ class BlenderFile(object):
             if _hit is not None:
                 self.handle.seek(rewind_offset, 0)
                 return _hit
-        except Exception:
+        except Exception as _e:
+            _debug_traceback(_e)
             _ckey = None
 
         # Reading the blend file names
@@ -1016,6 +1017,15 @@ class _NotTheSame(Exception):
 
 class BlendExportError(Exception):
     pass
+
+
+def _debug_traceback(error):
+    """Print a caught error's traceback when BLEND2CODE_DEBUG is set. For
+    the handlers that deliberately fall back and must not hide bugs."""
+    if _env_int("BLEND2CODE_DEBUG", 0):
+        import traceback
+        traceback.print_exception(type(error), error, error.__traceback__,
+                                  file=sys.stderr)
 
 
 def _env_int(name, default):
@@ -1644,7 +1654,8 @@ def _decimate_geometry(verts, polys, mat_idx, sharp, uv_layers, target):
             res = _edge_collapse_decimate(
                 verts, polys, mat_idx, sharp, uv_layers, target,
                 time_budget=12.0)
-        except Exception:
+        except Exception as e:  # fall back to clustering; the caller warns
+            _debug_traceback(e)
             res = None
         if res is not None:
             _nv, _np, _nm, _ns, _nuv = res
@@ -2915,8 +2926,8 @@ def _zstd_decompress_any(data):
         return out
     except BlendExportError:
         raise
-    except Exception:
-        pass
+    except Exception as _e:
+        _debug_traceback(_e)
     # 2) pip package 'zstandard' (if installed: fastest), read in parts
     try:
         import zstandard as _zsmod
@@ -2928,8 +2939,8 @@ def _zstd_decompress_any(data):
         return bytes(out)
     except BlendExportError:
         raise
-    except Exception:
-        pass
+    except Exception as _e:
+        _debug_traceback(_e)
     # 3) built-in pure Python decoder (slow, but always available)
     return _pzstd_decompress(data)
 
@@ -12077,10 +12088,7 @@ class BlendExporter:
         warning, and the traceback too when BLEND2CODE_DEBUG is set (for
         whoever works on the code; the broad catches would hide it)."""
         self.warn(msg)
-        if _env_int("BLEND2CODE_DEBUG", 0):
-            import traceback
-            traceback.print_exception(type(error), error,
-                                      error.__traceback__, file=sys.stderr)
+        _debug_traceback(error)
 
     # -- Open -----------------------------------------------------------------
     def open(self):
@@ -12220,7 +12228,8 @@ class BlendExporter:
                         out[name] = struct.unpack(
                             self.reader.endian + "d",
                             struct.pack(self.reader.endian + "ii", lo, hi))[0]
-                    except Exception:
+                    except Exception as _e:
+                        _debug_traceback(_e)
                         out[name] = None
                 else:
                     p = safe_get(data_obj, "pointer") if data_obj else None
@@ -12549,7 +12558,8 @@ class BlendExporter:
                             elif 'size' in offsA and \
                                     struct.unpack_from(en + 'q', raw2, offsA['size'])[0] == 1:
                                 single = True
-                    except Exception:
+                    except Exception as _e:
+                        _debug_traceback(_e)
                         inner = 0
                 if inner:
                     if single and count and count > 1:
@@ -12754,7 +12764,8 @@ class BlendExporter:
                     verts, polys, mat_idx, sharp, uv_layers = _decimate_geometry(
                         verts, polys, mat_idx, sharp, uv_layers, remaining)
                     _reduced_ok = bool(verts) and len(verts) <= remaining
-                except Exception:
+                except Exception as e:  # the warning below says what happened
+                    _debug_traceback(e)
                     _reduced_ok = False
             self._truncated = True
             if _reduced_ok:
@@ -13059,8 +13070,8 @@ class BlendExporter:
                             _mat_fmt = self.reader.endian + (
                                 "h" if _tn in ("short", "int16_t") else "i")
                             break
-                except Exception:
-                    pass
+                except Exception as _e:
+                    _debug_traceback(_e)
                 offsets = []
                 mpoly_mat = []
                 if sharp is None and stride >= 12:
@@ -15268,8 +15279,9 @@ class BlendExporter:
         if _rbo is not None:
             try:
                 info["rigid"] = simple_props(_rbo) or None
-            except Exception:
+            except Exception as _e:
                 info["rigid"] = None
+                self._failed("Rigid body settings could not be read.", _e)
         # Static pose: bone transforms, custom properties, bone constraints
         _pose_obj = safe_get(obj, "pose")
         if _pose_obj is not None:
@@ -15744,6 +15756,17 @@ class BlendExporter:
     # =====================================================================
 
     def generate_code(self):
+        self._pack_pool = None
+        try:
+            return self._generate_code()
+        finally:
+            # Packing jobs nobody waited for (generation failed or the
+            # file was not needed) must not keep running in the background.
+            if self._pack_pool is not None:
+                self._pack_pool.shutdown(wait=False, cancel_futures=True)
+                self._pack_pool = None
+
+    def _generate_code(self):
         self._progress(53, "Generating code")
         self._small = bool(self.options.get("small"))
         self.proof = {"blocks": 0, "numbers": 0, "files": 0}
@@ -16103,9 +16126,10 @@ class BlendExporter:
         if not infos:
             return
         pool = ThreadPoolExecutor(min(4, os.cpu_count() or 1))
+        self._pack_pool = pool  # cancelled by generate_code if unused
         for info in sorted(infos, key=lambda i: -len(i["packed"])):
             info["small"] = pool.submit(self._pack_file, info["packed"])
-        pool.shutdown(wait=False)
+        pool.shutdown(wait=False)  # no new jobs; running ones finish
 
     def _pack_file(self, data):
         text = _packed_file(data)

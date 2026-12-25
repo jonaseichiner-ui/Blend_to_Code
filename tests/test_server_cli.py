@@ -1131,3 +1131,30 @@ console.log(JSON.stringify(out));
         assert off == pytest.approx(0.0, abs=1e-5)
         assert el == pytest.approx(max(-1.5, min(1.5, el0 + dy * 0.01)),
                                    abs=1e-5)
+
+
+def test_unused_packing_jobs_are_cancelled_when_generation_fails(monkeypatch):
+    # Without bpy: stand in for the slow packer and a failing generation.
+    exporter = b2c.BlendExporter.__new__(b2c.BlendExporter)
+    exporter.images = {f"img{i}": {"packed": b"x" * 100} for i in range(60)}
+    exporter.fonts, exporter.sounds = {}, {}
+    exporter.options = {"small": True, "embed_images": True}
+
+    def slow_pack(self, data):
+        time.sleep(0.02)
+        return "packed"
+    monkeypatch.setattr(b2c.BlendExporter, "_pack_file", slow_pack)
+
+    def failing(self):
+        self._pack_files()
+        raise RuntimeError("boom")
+    monkeypatch.setattr(b2c.BlendExporter, "_generate_code", failing)
+
+    with pytest.raises(RuntimeError, match="boom"):
+        exporter.generate_code()
+    assert exporter._pack_pool is None
+    jobs = [info["small"] for info in exporter.images.values()]
+    assert any(job.cancelled() for job in jobs)
+    time.sleep(0.5)  # the jobs that were running finish; nothing new starts
+    ran = [job for job in jobs if job.done() and not job.cancelled()]
+    assert len(ran) < len(jobs)  # the cancelled ones never started
