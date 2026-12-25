@@ -526,6 +526,33 @@ def test_nearest_matching_of_rounded_vertices():
                                         (0.0, 0.0, 0.0)]) is None
 
 
+def test_vertex_budget_is_kept_even_when_it_is_tiny():
+    """Ten meshes and a budget of 5: the shares must not add up to 10."""
+    sizes = [(f"m{i}", 100 * (i + 1)) for i in range(10)]
+    shares = b2c._vertex_shares(sizes, 5)
+    assert sum(shares.values()) == 5
+    assert {n for n, v in shares.items() if v} == {f"m{i}" for i in range(5, 10)}
+    assert sum(b2c._vertex_shares(sizes, 0).values()) == 0
+    # a budget that is large enough is shared as before: never over it, and
+    # the rounding down leaves at most one vertex per mesh unused
+    used = sum(b2c._vertex_shares(sizes, 50).values())
+    assert 50 - len(sizes) <= used <= 50
+
+
+def test_a_fraction_of_a_megabyte_is_a_limit():
+    """0.005 MB used to be read as 0, which means no limit at all."""
+    data = (ROOT / "tests" / "files" / "rig.blend").read_bytes()
+    code, stats = b2c.export_blend_to_code(
+        data, filename="rig.blend", options={"max_output_mb": 0.005})
+    assert stats["output_limit_mb"] == 0.005
+    assert any(w.startswith("Output limited to 0.005 MB")
+               for w in stats["warnings"])
+    # and the default is still a whole number of megabytes
+    _code, stats = b2c.export_blend_to_code(data, filename="rig.blend",
+                                            options={})
+    assert stats["output_limit_mb"] == 25
+
+
 def test_pages(server):
     assert request(server, "GET", "/")[0] == 200
     assert request(server, "HEAD", "/")[0] == 200
