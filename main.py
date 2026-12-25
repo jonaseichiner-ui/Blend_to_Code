@@ -11954,6 +11954,12 @@ def _vertex_shares(sizes, cap):
     total = sum(n for _name, n in sizes)
     if total <= cap:
         return dict(sizes)
+    if cap < len(sizes):
+        # not even one vertex per mesh: the largest ones keep one each, the
+        # others get nothing (and are left out with a warning)
+        largest = sorted(sizes, key=lambda s: -s[1])[:max(0, cap)]
+        keep = {name for name, _n in largest}
+        return {name: int(name in keep) for name, _n in sizes}
     minimum = max(1, min(100, cap // len(sizes) // 2))
     shares = {name: min(n, minimum) for name, n in sizes}
     room = max(0, cap - sum(shares.values()))
@@ -12757,7 +12763,9 @@ class BlendExporter:
                           f"{len(verts)} vertices (look preserved, fewer faces).")
             else:
                 self.warn(f"Mesh '{name}' has {_orig_n} vertices; "
-                          f"only the first {remaining} were embedded.")
+                          f"only the first {remaining} "
+                          f"{'vertex was' if remaining == 1 else 'vertices were'}"
+                          " embedded.")
                 verts = verts[:remaining]
                 if polys:
                     polys = [p for p in polys if all(v < remaining for v in p)]
@@ -23955,9 +23963,12 @@ def export_blend_to_code(data, filename="scene.blend", options=None, progress=No
 def _export_blend_to_code(data, filename, options, progress):
     _opts = dict(options or {})
     try:
-        _mb = int(_opts.get("max_output_mb", 25) or 0)
-    except Exception:
-        _mb = 25
+        _mb = float(_opts.get("max_output_mb", 25) or 0)
+    except (TypeError, ValueError):
+        _mb = 25.0
+    if not math.isfinite(_mb):  # inf or nan: no usable limit was given
+        _mb = 25.0
+    # a fraction of a megabyte is a limit too (0.5 is 500 KB); 0 is no limit
     _limit_bytes = int(_mb * 1000000 * 0.98) if _mb > 0 else None
     _attempts = [1]  # number of times the code was written
 
@@ -24061,7 +24072,7 @@ def _export_blend_to_code(data, filename, options, progress):
     st["parts"] = exp.parts
     st["sizes"] = {**exp.sizes, "rest": len(code) - sum(exp.sizes.values())}
     if st["output_capped"]:
-        _wtxt = f"Output limited to {_mb} MB"
+        _wtxt = f"Output limited to {_mb:g} MB"
         if _compressed:
             _wtxt += ": stored compressed" + (
                 "" if _target or _dropped else ", nothing is lost")
