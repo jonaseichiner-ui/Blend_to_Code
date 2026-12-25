@@ -11962,6 +11962,46 @@ def _vertex_shares(sizes, cap):
             for name, n in sizes}
 
 
+def _nearest_matching(real, generated):
+    """Each generated vertex matched with its nearest real vertex, each real
+    one used once, within 2.5e-4 (search in a cell grid of 1e-3). Returns
+    the index of the real vertex for every generated one, or None."""
+    import math as _m
+    tol2 = 2.5e-4 ** 2
+    cell = 1e-3
+    buckets = {}
+    for ai, av in enumerate(real):
+        ck = (int(_m.floor(av[0] / cell)), int(_m.floor(av[1] / cell)),
+              int(_m.floor(av[2] / cell)))
+        buckets.setdefault(ck, []).append(ai)
+    used = [False] * len(real)
+    amap = [None] * len(generated)
+    for gi, gv in enumerate(generated):
+        gx, gy, gz = float(gv[0]), float(gv[1]), float(gv[2])
+        cx = int(_m.floor(gx / cell))
+        cy = int(_m.floor(gy / cell))
+        cz = int(_m.floor(gz / cell))
+        best = None
+        bestd = tol2
+        for dx in (-1, 0, 1):
+            for dy in (-1, 0, 1):
+                for dz in (-1, 0, 1):
+                    for ai in buckets.get((cx + dx, cy + dy, cz + dz), ()):
+                        if used[ai]:
+                            continue
+                        av = real[ai]
+                        d = ((av[0] - gx) ** 2 + (av[1] - gy) ** 2
+                             + (av[2] - gz) ** 2)
+                        if d < bestd:
+                            bestd = d
+                            best = ai
+        if best is None:
+            return None
+        used[best] = True
+        amap[gi] = best
+    return amap
+
+
 class BlendExporter:
     def __init__(self, data, filename="scene.blend", options=None):
         self.options = {
@@ -12025,6 +12065,16 @@ class BlendExporter:
     def warn(self, msg):
         if msg not in self.warnings:
             self.warnings.append(msg)
+
+    def _failed(self, msg, error):
+        """A part of the file that could not be read: the user gets the
+        warning, and the traceback too when BLEND2CODE_DEBUG is set (for
+        whoever works on the code; the broad catches would hide it)."""
+        self.warn(msg)
+        if _env_int("BLEND2CODE_DEBUG", 0):
+            import traceback
+            traceback.print_exception(type(error), error,
+                                      error.__traceback__, file=sys.stderr)
 
     # -- Open -----------------------------------------------------------------
     def open(self):
@@ -15583,18 +15633,18 @@ class BlendExporter:
                                   f"vertices - meshes are proportionally reduced "
                                   f"to fit (the scope 'Everything' keeps the full geometry).")
                 except Exception as e:
-                    self.warn(f"The vertex budget could not be shared: {e}")
+                    self._failed(f"The vertex budget could not be shared: {e}")
             # List the data-blocks first (for references)
             for mat in self.list_struct("Material"):
                 try:
                     self.extract_material(mat)
                 except Exception as e:
-                    self.warn(f"A material could not be read: {e}")
+                    self._failed(f"A material could not be read: {e}")
             for img in self.list_struct("Image"):
                 try:
                     self.extract_image(img)
                 except Exception as e:
-                    self.warn(f"Image '{obj_name(img)}' could not be read: {e}")
+                    self._failed(f"Image '{obj_name(img)}' could not be read: {e}")
             try:
                 self.extract_files()
                 for tex in self.list_struct("Tex"):
@@ -15602,18 +15652,18 @@ class BlendExporter:
                 for part in self.list_struct("ParticleSettings"):
                     self.extract_particles(part)
             except Exception as e:
-                self.warn("Textures, particle settings, fonts or sounds "
+                self._failed("Textures, particle settings, fonts or sounds "
                           f"could not be read completely: {e}")
             for txt in self.list_struct("Text"):
                 try:
                     self.extract_text(txt)
                 except Exception as e:
-                    self.warn(f"A text could not be read: {e}")
+                    self._failed(f"A text could not be read: {e}")
             for act in self.list_struct("bAction"):
                 try:
                     self.extract_action(act)
                 except Exception as e:
-                    self.warn(f"An action could not be read: {e}")
+                    self._failed(f"An action could not be read: {e}")
             _objs = self.list_struct("Object")
             _parallel_done = False
             _jobs = _mp_resolve_jobs(self.options)
@@ -15642,7 +15692,7 @@ class BlendExporter:
                     try:
                         self.extract_object(o)
                     except Exception as e:
-                        self.warn(f"An object could not be read: {e}")
+                        self._failed(f"An object could not be read: {e}")
             # Other data-blocks that may not belong to an object
             for data_cls in ("Lamp", "Camera", "bArmature", "Armature",
                              "Mesh", "Curve", "Lattice", "MetaBall", "Volume",
@@ -15652,7 +15702,7 @@ class BlendExporter:
                     try:
                         self._extract_data(block, data_cls)
                     except Exception as e:
-                        self.warn(f"The data '{obj_name(block)}' ({data_cls}) "
+                        self._failed(f"The data '{obj_name(block)}' ({data_cls}) "
                                   f"could not be read completely: {e}")
             shown = {o.get("data_name") for o in self.objects_info
                      if o.get("data_class") == "Mesh"}
@@ -15665,19 +15715,19 @@ class BlendExporter:
                 self.declared = self._count_parts()
                 self._warn_not_converted()
             except Exception as e:
-                self.warn(f"The file could not be checked completely: {e}")
+                self._failed(f"The file could not be checked completely: {e}")
             try:
                 self.extract_collections()
             except Exception as e:
-                self.warn(f"Collections could not be read: {e}")
+                self._failed(f"Collections could not be read: {e}")
             try:
                 self.extract_scenes()
             except Exception as e:
-                self.warn(f"The scene could not be read: {e}")
+                self._failed(f"The scene could not be read: {e}")
             try:
                 self._collect_node_groups()
             except Exception as e:
-                self.warn(f"Node groups could not be read: {e}")
+                self._failed(f"Node groups could not be read: {e}")
         finally:
             self.close()
 
@@ -16719,45 +16769,13 @@ class BlendExporter:
                 if gpoly == polysets:
                     return True
             # Tolerance for rounding at the 4th decimal: each generated vertex
-            # is matched with its nearest real vertex (search in a cell grid,
-            # tolerance 2.5e-4).
-            _tol2 = 2.5e-4 ** 2
-            _cell = 1e-3
-            _buckets = {}
-            for _ai, _av in enumerate(vs):
-                _ck = (int(_m.floor(_av[0] / _cell)),
-                       int(_m.floor(_av[1] / _cell)),
-                       int(_m.floor(_av[2] / _cell)))
-                _buckets.setdefault(_ck, []).append(_ai)
-            _used = [False] * nv
-            _amap = [None] * len(gen_verts)
-            for _gi, _gv in enumerate(gen_verts):
-                _gx, _gy, _gz = float(_gv[0]), float(_gv[1]), float(_gv[2])
-                _cx = int(_m.floor(_gx / _cell))
-                _cy = int(_m.floor(_gy / _cell))
-                _cz = int(_m.floor(_gz / _cell))
-                _best = None
-                _bestd = _tol2
-                for _dx in (-1, 0, 1):
-                    for _dy in (-1, 0, 1):
-                        for _dz in (-1, 0, 1):
-                            for _ai in _buckets.get((_cx + _dx, _cy + _dy,
-                                                     _cz + _dz), ()):
-                                if _used[_ai]:
-                                    continue
-                                _av = vs[_ai]
-                                _d = ((_av[0] - _gx) ** 2 + (_av[1] - _gy) ** 2
-                                      + (_av[2] - _gz) ** 2)
-                                if _d < _bestd:
-                                    _bestd = _d
-                                    _best = _ai
-                if _best is None:
-                    return False
-                _used[_best] = True
-                _amap[_gi] = _best
-            _gpoly = set(frozenset(keys[_amap[i]] for i in p)
-                         for p in gen_polys)
-            return _gpoly == polysets
+            # is matched with its nearest real vertex (see _nearest_matching)
+            amap = _nearest_matching(vs, gen_verts)
+            if amap is None:
+                return False
+            gpoly = set(frozenset(keys[amap[i]] for i in p)
+                        for p in gen_polys)
+            return gpoly == polysets
 
         def ring_fit(ring):
             n = len(ring)

@@ -294,6 +294,8 @@ Safety limits can be tuned without code changes:
 | `BLEND2CODE_JOBS` | all cores | Worker processes for parallel object extraction on large files (`0`/`off` = serial; CLI: `--jobs N`). |
 | `BLEND2CODE_MP_MIN_BYTES` | `4000000` | Minimum file size for parallel extraction (below that, process overhead would dominate). |
 | `BLEND2CODE_MP_CONTEXT` | automatic | How worker processes start: `fork`, `spawn` or `forkserver`. |
+| `BLEND2CODE_MAX_WAITING_MB` | `2048` | Most upload data that may wait in the web server at once (the page reports "too many files" beyond it). |
+| `BLEND2CODE_DEBUG` | off | `1` prints the traceback of every part of a file that could not be read (the warning is shown either way). |
 
 Example (larger machine, local use only):
 
@@ -319,6 +321,14 @@ pyflakes main.py tests/*.py tools/*.py    # what CI checks as well
 pip install bpy==5.3.*      # needs the matching Python: 3.13, or 3.11 for 4.2 to 5.0
 pytest                      # also builds scenes, converts them and compares
 ```
+
+On a minimal Linux machine `bpy` also needs the system libraries it is linked
+against. Without them `import bpy` fails with "cannot open shared object file".
+The sonames it loads are `libXrender.so.1`, `libXi.so.6`, `libxkbcommon.so.0`,
+`libSM.so.6`, `libICE.so.6`, `libXfixes.so.3`, `libXxf86vm.so.1` and
+`libGL.so.1`; on Debian/Ubuntu these come from the packages `libxrender1`,
+`libxi6`, `libxkbcommon0`, `libsm6`, `libice6`, `libxfixes3`, `libxxf86vm1`
+and `libgl1`. (Names may differ on other distributions.)
 
 The tests build scenes in Blender, convert the saved file, run the generated
 code and compare the settings of both scenes.

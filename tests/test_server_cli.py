@@ -7,6 +7,7 @@ import json
 import math
 import os
 import pathlib
+import random
 import re
 import shutil
 import socket
@@ -323,6 +324,91 @@ def test_packed_png(high):
         assert unpack(b2c._packed_file(broken)) == broken
 
 
+# ------------------------------------------------------- reduced meshes
+def _uv_sphere(rings, seg, r=1.0):
+    pts = [(0.0, 0.0, r)]
+    for i in range(1, rings):
+        th = math.pi * i / rings
+        for j in range(seg):
+            ph = 2 * math.pi * j / seg
+            pts.append((r * math.sin(th) * math.cos(ph),
+                        r * math.sin(th) * math.sin(ph), r * math.cos(th)))
+    pts.append((0.0, 0.0, -r))
+    faces = [[0, 1 + j, 1 + (j + 1) % seg] for j in range(seg)]
+    for i in range(rings - 2):
+        a, b = 1 + i * seg, 1 + (i + 1) * seg
+        for j in range(seg):
+            faces.append([a + j, b + j, b + (j + 1) % seg, a + (j + 1) % seg])
+    bottom, base = len(pts) - 1, 1 + (rings - 2) * seg
+    faces += [[bottom, base + (j + 1) % seg, base + j] for j in range(seg)]
+    return pts, faces
+
+
+def _area(verts, polys):
+    total = 0.0
+    for p in polys:
+        a = verts[p[0]]
+        for k in range(1, len(p) - 1):
+            b, c = verts[p[k]], verts[p[k + 1]]
+            u = [b[i] - a[i] for i in range(3)]
+            w = [c[i] - a[i] for i in range(3)]
+            total += 0.5 * math.sqrt(sum(x * x for x in (
+                u[1] * w[2] - u[2] * w[1], u[2] * w[0] - u[0] * w[2],
+                u[0] * w[1] - u[1] * w[0])))
+    return total
+
+
+@pytest.mark.parametrize("target, radius, area", [(800, 0.99, 0.98),
+                                                  (300, 0.98, 0.97)])
+def test_reduced_sphere_keeps_its_shape(target, radius, area):
+    """Measured: at 300 of 2500 vertices the radius stays within 1 % and the
+    surface within 3 %. A reduction that drifts would show here."""
+    points, faces = _uv_sphere(40, 64)
+    verts, polys = b2c._decimate_geometry(points, faces, None, None, [],
+                                          target)[:2]
+    assert 0 < len(verts) <= target
+    assert min(math.sqrt(sum(c * c for c in v)) for v in verts) >= radius
+    assert _area(verts, polys) >= area * _area(points, faces)
+
+
+_FUZZ_BASE = None
+
+
+def _fuzz_base():
+    global _FUZZ_BASE
+    if _FUZZ_BASE is None:
+        raw = (ROOT / "tests" / "files" / "old_file.blend").read_bytes()
+        _FUZZ_BASE = b2c.decompress_blend(raw)
+    return _FUZZ_BASE
+
+
+def _mutate(rng, data):
+    data = bytearray(data)
+    for _ in range(rng.randint(1, 8)):
+        i = rng.randrange(len(data))
+        pick = rng.random()
+        if pick < 0.6:
+            data[i] = rng.randrange(256)
+        elif pick < 0.8:
+            data[i:i + 4] = rng.randrange(2 ** 32).to_bytes(4, "little")
+        else:
+            del data[i:i + rng.randint(1, 64)]
+    return bytes(data)
+
+
+def test_damaged_blend_files_are_refused_politely():
+    """Random damage to a real file: the reader may refuse it, and must
+    say why with BlendExportError, never with another exception."""
+    rng = random.Random(20261225)
+    refused = 0
+    for _ in range(150):
+        try:
+            b2c.analyze_blend(_mutate(rng, _fuzz_base()), filename="f.blend")
+        except b2c.BlendExportError:
+            refused += 1
+    assert refused > 0  # the damage is really there
+
+
 # -------------------------------------------------------------------- zstd
 @pytest.mark.parametrize("data", [
     "28b52ffd0000", "28b52ffd", "28b52ffd2005", "28b52ffd200529000068656c",
@@ -410,6 +496,34 @@ def test_the_page_comes_packed_for_browsers_that_take_it(server):
         con.close()
         assert answer.getheader("Content-Encoding") == "gzip"
         assert gzip.decompress(body) == plain
+
+
+def test_a_failed_part_is_named_and_traced(monkeypatch, capsys):
+    exp = b2c.BlendExporter(b"", filename="x.blend", options={})
+    try:
+        raise ValueError("boom")
+    except ValueError as e:
+        exp._failed("A material could not be read: boom", e)
+        exp._failed("A material could not be read: boom", e)  # once only
+    assert exp.warnings == ["A material could not be read: boom"]
+    assert "Traceback" not in capsys.readouterr().err  # no debug switch
+    monkeypatch.setenv("BLEND2CODE_DEBUG", "1")
+    try:
+        raise ValueError("boom")
+    except ValueError as e:
+        exp._failed("again", e)
+    assert "Traceback" in capsys.readouterr().err
+
+
+def test_nearest_matching_of_rounded_vertices():
+    real = [(0.0, 0.0, 0.0), (1.0, 0.0, 0.0), (0.0, 1.0, 0.0)]
+    # rounding at the 4th decimal is accepted, a far vertex is not
+    assert b2c._nearest_matching(real, [(1e-4, 0.0, 0.0), (1.0, 0.0, 1e-4),
+                                        (0.0, 1.0, 0.0)]) == [0, 1, 2]
+    assert b2c._nearest_matching(real, [(0.5, 0.5, 0.5)]) is None
+    # each real vertex is used once
+    assert b2c._nearest_matching(real, [(0.0, 0.0, 0.0),
+                                        (0.0, 0.0, 0.0)]) is None
 
 
 def test_pages(server):
